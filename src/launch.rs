@@ -7,7 +7,7 @@ use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU32, Ordering
 type Set = &'static [(&'static str, Option<&'static str>)];
 struct Row { name: &'static str, help: &'static str, choices: &'static [(&'static str, Set)] }
 /// `None` is what the title itself does. width=wide stands for the width that suits the height.
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 8] = [
     Row { name: "Sharpness", help: "How many rows of points the scene has. The console drew 1080.", choices: &[
         ("Original, 1080 rows", &[("height", None), ("upscale", None), ("filter", None), ("stretch", None)]),
         ("Sharp, 1440 rows", &[("height", Some("1440")), ("upscale", None), ("filter", Some("16")), ("stretch", Some("1"))]),
@@ -19,6 +19,8 @@ const ROWS: [Row; 7] = [
         ("Off", &[("fog", None)]), ("Thin", &[("fog", Some("15"))]), ("Medium", &[("fog", Some("30"))]), ("Thick", &[("fog", Some("60"))])] },
     Row { name: "Movement blur", help: "The console smears what moves fast. Off is clearer when you turn the camera.", choices: &[
         ("As on the console", &[("smear", None)]), ("Off", &[("smear", Some("0"))])] },
+    Row { name: "Colour fringes", help: "The console pulls colours apart towards the sides, like a cheap lens. Off is cleaner.", choices: &[
+        ("As on the console", &[("fringe", None)]), ("Off", &[("fringe", Some("0"))])] },
     Row { name: "Shape", help: "A wide picture shows more at both sides. Only for wide screens.", choices: &[
         ("Normal, 16:9", &[("width", None)]), ("Wide, 21:9", &[("width", Some("wide"))])] },
     Row { name: "Pictures per second", help: "60 is an experiment: every second picture is ours, with ragged edges in fast turns. Needs 4K upscaling.", choices: &[
@@ -31,7 +33,7 @@ const ROWS: [Row; 7] = [
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> { text.lines().map(|l| l.split('#').next().unwrap()).flat_map(str::split_whitespace).filter_map(|w| w.split_once('=')).filter(|w| w.0 == key).last().map(|w| w.1) }
 /// What a setting is, in the words of ROWS.
 fn chosen<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    match (key, value(text, key)) { ("smear", Some("0")) => Some("0"), ("smear", _) => None, (_, None | Some("0")) | ("height", Some("1080")) | ("frames", Some("30")) => None, ("width", Some(_)) => Some("wide"), (_, v) => v }
+    match (key, value(text, key)) { ("smear" | "fringe", Some("0")) => Some("0"), ("smear" | "fringe", _) => None, (_, None | Some("0")) | ("height", Some("1080")) | ("frames", Some("30")) => None, ("width", Some(_)) => Some("wide"), (_, v) => v }
 }
 fn choice(text: &str, row: &Row) -> Option<usize> { row.choices.iter().position(|c| c.1.iter().all(|(k, v)| chosen(text, k) == *v)) }
 /// Writes one setting into the text and leaves the rest, remarks too, as it stands. A line of a setting that is switched off stays as a remark.
@@ -65,7 +67,7 @@ fn choose(text: &str, row: usize, to: usize) -> String {
     let mut set = |s: Set| for (k, v) in s { t = put(&t, k, *v); };
     set(ROWS[row].choices[to].1);
     // what needs another one takes it along
-    match row { 2 if to > 0 => set(ROWS[1].choices[3].1), 1 if to < 3 => set(ROWS[2].choices[0].1), 5 if to > 0 => set(ROWS[0].choices[2].1), 0 if to != 2 => set(ROWS[5].choices[0].1), _ => {} }
+    match row { 2 if to > 0 => set(ROWS[1].choices[3].1), 1 if to < 3 => set(ROWS[2].choices[0].1), 6 if to > 0 => set(ROWS[0].choices[2].1), 0 if to != 2 => set(ROWS[6].choices[0].1), _ => {} }
     if chosen(&t, "width").is_some() { let w = match value(&t, "height") { Some("1440") => "3440", Some("2160") => "5120", _ => "2560" }; t = put(&t, "width", Some(w)); }
     t
 }
@@ -173,7 +175,7 @@ const QUIET: Rgb = [158.0, 160.0, 170.0];
 /// The parts that can be clicked: a row (its left arrow, its right one), the folder, Play. In this order they are also gone through with the keys.
 const FOLDER: usize = ROWS.len();
 const PLAY: usize = FOLDER + 1;
-fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], r => [620.0, 112.0 + 46.0 * r as f32, 340.0, 36.0] } }
+fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], r => [620.0, 112.0 + 40.0 * r as f32, 340.0, 34.0] } }
 
 struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, /** the menu in the running game */ inside: bool }
 unsafe impl Send for Launch {}
@@ -436,21 +438,23 @@ mod tests {
     fn settings_into_the_text() {
         let t = "# How it looks\nheight=1440     # rows\nupscale=2160    # ours\nfilter=16\nstretch=1\nrays=3          # rays\n# frames=60     # experiment\n# width=3440    # wide\n";
         let now = |t: &str| ROWS.iter().map(|r| choice(t, r)).collect::<Vec<_>>();
-        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0].map(Some));
-        let a = choose(t, 5, 1);
-        assert!(a.contains("\nframes=60     # experiment\n") && now(&a)[5] == Some(1), "{a}");
+        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0, 0].map(Some));
+        let a = choose(t, 6, 1);
+        assert!(a.contains("\nframes=60     # experiment\n") && now(&a)[6] == Some(1), "{a}");
         let a = choose(&a, 0, 0); // without upscaling there are no pictures in between
-        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0].map(Some), "{a}");
+        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0, 0].map(Some), "{a}");
         assert_eq!(now(&choose(&a, 0, 2)), now(t));
-        let a = choose(&choose(t, 4, 1), 0, 3);
-        assert!(value(&a, "width") == Some("5120") && now(&a)[4] == Some(1), "{a}");
+        let a = choose(&choose(t, 5, 1), 0, 3);
+        assert!(value(&a, "width") == Some("5120") && now(&a)[5] == Some(1), "{a}");
         let a = choose(&choose(t, 1, 0), 2, 2); // fog brings all rays with it, and they take it away again
         assert_eq!(now(&a)[1..3], [Some(3), Some(2)], "{a}");
         assert_eq!(now(&choose(&a, 1, 1))[1..3], [Some(1), Some(0)]);
         assert_eq!(put("height=1440 filter=16 # x\n", "height", Some("2160")), "height=2160 filter=16 # x\n");
-        assert_eq!(now(""), [Some(0); 7]);
+        assert_eq!(now(""), [Some(0); 8]);
         let a = choose(t, 3, 1);
         assert!(a.contains("smear=0") && now(&a)[3] == Some(1) && now(&choose(&a, 3, 0)) == now(t), "{a}");
+        let a = choose(t, 4, 1);
+        assert!(a.contains("fringe=0") && now(&a)[4] == Some(1) && now(&choose(&a, 4, 0)) == now(t), "{a}");
         assert_eq!(now("height=1800")[0], None);
         assert_eq!(now(&choose("", 0, 2))[0], Some(2));
     }

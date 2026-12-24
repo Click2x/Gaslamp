@@ -26,11 +26,26 @@ pub struct Looks {
     pub full: bool,
     /// what moves fast is smeared, as the title does it
     pub smear: bool,
+    /// red, green and blue drift apart towards the sides, as through a cheap lens; so the title does it
+    pub fringe: bool,
 }
-const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true };
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true, fringe: true };
 /// The title's programs for that, and for soft edges in the finished scene (as `upscale::MOVES`).
 pub const SMEAR: u64 = 0xf36e_5b34_d991_e017;
 pub const SOFTEN: u64 = 0x71f0_24b3_9a37_a0a0;
+/// The one for corners that lays the picture over itself three times, once for each colour, each a little narrower.
+pub const FRINGE: u64 = 0x88be_cc84_16c9_ee8e;
+/// Where its three places stand among its numbers, in words: four rows of four each.
+pub const FRINGES: [u32; 3] = [0x380, 0x390, 0x3a0];
+/// Gives green and blue the size of red. Only where the three differ in nothing but size: the same program could also serve for something else.
+pub fn together(red: [u32; 16], other: [u32; 16]) -> Option<[u32; 16]> {
+    let wide = |m: &[u32; 16]| [f32::from_bits(m[0]), f32::from_bits(m[5])];
+    let (a, b) = (wide(&red), wide(&other));
+    let near = (0..2).all(|k| a[k] == 1.0 && (0.9..=1.0).contains(&b[k])) && a != b;
+    // what is narrower is so round the middle: half of what is missing lies on each side
+    let round = [(3, 0), (7, 1)].iter().all(|&(k, n)| f32::from_bits(red[k]) == 0.0 && (f32::from_bits(other[k]) - (1.0 - b[n]) / 2.0).abs() < 1e-4);
+    (near && round).then_some(red)
+}
 
 fn read(s: &str) -> (Looks, Vec<String>) {
     let (mut l, mut odd, mut width) = (ORIGINAL, vec![], None);
@@ -46,6 +61,7 @@ fn read(s: &str) -> (Looks, Vec<String>) {
             Some(("fog", v)) if v <= 100 => l.fog = v,
             Some(("full", v)) if v < 2 => l.full = v == 1,
             Some(("smear", v)) if v < 2 => l.smear = v == 1,
+            Some(("fringe", v)) if v < 2 => l.fringe = v == 1,
             _ => odd.push(w.to_string()),
         }
     }
@@ -77,7 +93,7 @@ pub fn change(text: &str) -> bool {
     let (was, l) = (*looks(), read(text).0);
     // without rays at the start the card was not made ready for them; and the shade in corners cannot be handed back to the title
     let rays = was.rays > 0 && l.rays > 0;
-    let now = Looks { smear: l.smear, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
+    let now = Looks { smear: l.smear, fringe: l.fringe, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
     NEXT.store(Box::into_raw(Box::new(now)), Ordering::Release); // a few bytes for each press, never given back: others may still read the old ones
     now == l
 }
@@ -119,6 +135,17 @@ pub fn of_screen(width: u32, height: u32) -> bool { width >= 960 && (height * 16
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn colours_stay_together() {
+        let place = |x: f32, y: f32, right: f32, down: f32| { let mut m = [0f32; 16]; (m[0], m[3], m[5], m[7], m[10], m[15]) = (x, right, y, down, 1.0, 1.0); m.map(f32::to_bits) };
+        let red = place(1.0, 1.0, 0.0, 0.0);
+        assert_eq!(together(red, place(0.994, 1.0, 0.003, 0.0)), Some(red));
+        assert_eq!(together(red, red), None, "nothing to do");
+        assert_eq!(together(red, place(1.0, 1.0, 0.003, 0.0)), None, "moved, not narrower: something else");
+        assert_eq!(together(red, place(0.5, 0.5, 0.25, 0.25)), None, "far too small for a lens");
+        assert_eq!(together(place(0.5, 1.0, 0.0, 0.0), place(0.994, 1.0, 0.003, 0.0)), None);
+        assert!(!read("fringe=0").0.fringe && read("fringe=2").1.len() == 1);
+    }
     #[test]
     fn settings_and_shapes() {
         assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, ..ORIGINAL }, vec![]));

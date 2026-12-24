@@ -79,7 +79,7 @@ struct Layer { /** the picture of the title that waits for scene and layer to be
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
 struct Code { /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften }
+enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften, /** pulls the colours apart at the sides */ Fringe }
 struct Bound { module: u64, code: usize, own: u64, pictures: Vec<usize>, known: Known, /** its lamps send rays */ lamps: bool, /** the places that go from corners to points */ passes: u32 }
 
 /// Memory that waiting work writes, to be found quickly: small pieces by stretches of 256 bytes, others by pages of 4 KB, each with
@@ -573,7 +573,7 @@ impl State {
         let runs = needs.iter().map(|n: &Need| match &n.from[0] { From::Memory(b, off) if n.from.iter().enumerate().all(|(i, f)| matches!(f, From::Memory(c, o) if c == b && *o == off + 4 * i as u32)) => Some(*off), _ => None }).collect();
         let number = self.codes.len() + self.pipes.len() * 1000;
         let lit = if stage == Stage::Pixel { gcn::lamps_given(&ins, &which, &fixed) } else { vec![] };
-        let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR => Known::Smear, crate::looks::SOFTEN => Known::Soften, _ => Known::Other };
+        let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR => Known::Smear, crate::looks::SOFTEN => Known::Soften, crate::looks::FRINGE => Known::Fringe, _ => Known::Other };
         let passes = shade::passes(&ins, stage);
         self.codes.insert(key, Code { passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins, which, facts: Arc::new(Facts { needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
         Ok(key)
@@ -689,6 +689,13 @@ impl State {
             _ => None
         };
         if let Some((k, v)) = other { for f in fixed.iter().filter(|f| f.base.2 == 0xffff && f.off / 4 == k) { own[from + f.slot as usize..from + (f.slot + f.words) as usize].fill(v.to_bits()); count("programs that take sharpness away, made to do nothing"); } }
+        if c.known == Known::Fringe && !crate::looks::looks().fringe {
+            let place = crate::looks::FRINGES.map(|o| fixed.iter().find(|f| f.base.2 == 0xffff && f.off / 4 == o && f.words == 16).map(|f| from + f.slot as usize));
+            if let [Some(red), Some(green), Some(blue)] = place {
+                let get = |own: &[u32], p: usize| -> [u32; 16] { own[p..p + 16].try_into().unwrap() };
+                for p in [green, blue] { if let Some(m) = crate::looks::together(get(&own, red), get(&own, p)) { own[p..p + 16].copy_from_slice(&m); count("colours kept together"); } }
+            }
+        }
         let module = if let Some(m) = c.made.get(&ask) { *m } else {
             count("programs made");
             let _t = took("making programs");
@@ -1208,10 +1215,14 @@ impl State {
         self.close();
         let (b, key) = self.bind(a & 0xff_ffff_ffff, user, ask)?;
         if let Some(q) = self.open().filter(|q| b.pictures.contains(q)) { self.whole(q)?; return self.compute(r, groups, size_at); }
+        // The title's particles stand in two lists: large programs add new ones to the next list, or take each from this list, move it and put it
+        // into the next if it lives on. One of them keeps the driver busy for 8 seconds the first time. Left out until then, particles only stand
+        // still or come late: what is not taken stays in its list. The small program that sets the lists up always runs, and so does all else.
+        let particles = { let c = &self.codes[&key].ins; c.len() > 1000 && c.iter().any(|n| matches!(n.what, gcn::Do::Share(61 | 62))) };
         let k = vec![0, b.module as u32, (b.module >> 32) as u32];
         if !self.pipes.contains_key(&k) {
             let (c, device, cache, layout, module) = (self.g.c, self.g.device, self.g.cache, self.g.layout, b.module);
-            self.pipes.insert(k.clone(), crate::ahead::Pipe::from(move || {
+            self.pipes.insert(k.clone(), (if particles { crate::ahead::Pipe::slowly } else { crate::ahead::Pipe::from })(move || {
                 let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout, base_pipeline_index: -1, ..Default::default() };
                 let (mut p, began) = (0, std::time::Instant::now());
                 ok(unsafe { (c.create_compute_pipelines)(device, cache, 1, &i, std::ptr::null(), &mut p) }, "a compute program")?;
@@ -1219,10 +1230,6 @@ impl State {
                 Ok(p)
             }));
         }
-        // The title's particles stand in two lists: large programs add new ones to the next list, or take each from this list, move it and put it
-        // into the next if it lives on. One of them keeps the driver busy for 8 seconds the first time. Left out until then, particles only stand
-        // still or come late: what is not taken stays in its list. The small program that sets the lists up always runs, and so does all else.
-        let particles = { let c = &self.codes[&key].ins; c.len() > 1000 && c.iter().any(|n| matches!(n.what, gcn::Do::Share(61 | 62))) };
         let one = self.pipes.get_mut(&k).unwrap();
         let pipe = match one.ready()? { Some(p) => p, None if particles => { count("compute left out: its program is still being made"); return Ok(()) } None => { let _t = took("making compute programs"); one.get(false, self.frame, &mut self.patience)?.unwrap() } };
         let (g, push) = (&self.g, [self.g.table.card, self.g.title.card, b.own, 0u64]);

@@ -27,6 +27,10 @@
   {"name": "yharnam", "what": "Outdoors at the lantern of Central Yharnam: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
    "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-193.4, -28.646, 68.5]},
    "fast": "8:sprj_xm24.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm24.fsb+100:lookright*160 sprj_xm24.fsb+270:forward*240 sprj_xm24.fsb+520:lookright*120 sprj_xm24.fsb+650:forward*200",
-   "pictures": "sprj_xm24.fsb+90/60<sprj_xm24.fsb+880", "measure": "sprj_xm24.fsb+90"}
+   "pictures": "sprj_xm24.fsb+90/60<sprj_xm24.fsb+880", "measure": "sprj_xm24.fsb+90"},
+
+  {"name": "dream", "what": "The Hunter's Dream: look at the stairs and the doll, then walk along the fence", "tried": true, "save": "logs/save-user", "seconds": 50, "moves": true,
+   "fast": "8:sprj_xm21.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm21.fsb+100:lookright*160 sprj_xm21.fsb+270:forward*240 sprj_xm21.fsb+520:lookright*120 sprj_xm21.fsb+650:forward*200",
+   "pictures": "sprj_xm21.fsb+90/60<sprj_xm21.fsb+880", "measure": "sprj_xm21.fsb+90"}
  ]
 }

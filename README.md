@@ -26,6 +26,7 @@ Set in the launcher, in the menu over the running game (F1, or both sticks press
 - **Ultra wide:** more to see at the sides, menus in their right shape
 - **Ray tracing:** shade in corners, shadows from lamps, reflections. It makes the scene somewhat darker than the original
 - **Clearer in movement:** the console's movement blur can be switched off
+- **No colour fringes:** the console pulls red, green and blue apart towards the sides, like a cheap lens; that can be switched off too
 - **Fog in the light (off):** lamps light up the air around them, and what stands in between throws a shadow into it
 - **Pictures in between (experiment, off):** shows close to 60 pictures per second in most scenes, with visible faults at edges in fast camera turns
 

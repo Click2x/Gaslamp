@@ -5,6 +5,7 @@ filter=16       # floors and walls at a slant stay sharp
 stretch=1       # clean fit into the window
 rays=3          # ray tracing: 1 shade in corners, 2 lamp shadows too, 3 reflections too
 smear=0         # what moves fast stays clear; 1 smears it, as on the console
+fringe=0        # red, green and blue stay together at the sides; 1 pulls them apart, as on the console
 # frames=60     # experiment: our own pictures between the game's, about 60 a second; ragged edges in fast turns
 # width=3440    # wide picture (21:9): only for a wide screen
 # fog=30        # light hangs in the air around lamps, 0 to 100; needs rays=3

@@ -48,10 +48,14 @@ impl Pipe {
     /// Gives the work to the threads.
     pub fn new(job: Job) -> Pipe { Pipe::from(move || job.make()) }
     /// The same for anything the driver is to make.
-    pub fn from(make: impl FnOnce() -> Res<u64> + Send + 'static) -> Pipe {
+    pub fn from(make: impl FnOnce() -> Res<u64> + Send + 'static) -> Pipe { Pipe::by(0, make) }
+    /// For what may take many seconds and nobody waits for. It has threads of its own: four such programs at once once held all the others,
+    /// and every drawing program behind them came 7 to 9 seconds late.
+    pub fn slowly(make: impl FnOnce() -> Res<u64> + Send + 'static) -> Pipe { Pipe::by(2, make) }
+    fn by(who: usize, make: impl FnOnce() -> Res<u64> + Send + 'static) -> Pipe {
         let (to, answer) = channel();
         // should no thread be left, asking for the answer says so
-        let _ = hands(0).lock().unwrap().send(Box::new(move || {
+        let _ = hands(who).lock().unwrap().send(Box::new(move || {
             let t = Instant::now();
             let made = make();
             if t.elapsed() > MOMENT { crate::gpu::count("programs new to the driver"); }
@@ -151,9 +155,9 @@ impl Family {
     }
 }
 type Work = Box<dyn FnOnce() + Send>;
-/// Threads for work beside: 0 what a draw waits for, 1 what may be needed later.
+/// Threads for work beside: 0 what a draw waits for, 1 what may be needed later, 2 what takes very long.
 fn hands(which: usize) -> &'static Mutex<Sender<Work>> {
-    static ALL: [OnceLock<Mutex<Sender<Work>>>; 2] = [OnceLock::new(), OnceLock::new()];
+    static ALL: [OnceLock<Mutex<Sender<Work>>>; 3] = [const { OnceLock::new() }; 3];
     ALL[which].get_or_init(|| {
         let (to, from) = channel::<Work>();
         let from = Arc::new(Mutex::new(from));
@@ -177,6 +181,16 @@ mod tests {
         let t = Instant::now();
         while p.ready() == Ok(None) { assert!(t.elapsed().as_secs() < 5); std::thread::yield_now(); }
         assert_eq!(p.ready(), Ok(Some(5)));
+    }
+    #[test]
+    fn slow_ones_do_not_hold_up_the_others() {
+        let (go, wait) = channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let mut slow: Vec<Pipe> = (0..2 * HANDS).map(|_| { let w = wait.clone(); Pipe::slowly(move || { w.lock().unwrap().recv().unwrap(); Ok(1) }) }).collect();
+        let Pipe::Coming(quick) = Pipe::from(|| Ok(2)) else { unreachable!() };
+        assert_eq!(quick.recv_timeout(Duration::from_secs(5)), Ok(Ok(2)));
+        assert!(slow.iter_mut().all(|p| p.ready() == Ok(None)));
+        for _ in &slow { go.send(()).unwrap(); }
     }
     #[test]
     fn a_picture_waits_only_a_moment() {
