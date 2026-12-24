@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The console's decoder for compressed sound. The title packs jobs one behind the other and starts them as a batch. Here
-//! every count is right (bytes read, samples made, start and end cut off), but the sound itself is silence for now.
-use crate::ours::note;
+//! the counting is done (bytes read, samples made, start and end cut off); `at9.rs` makes the sound.
+use crate::{at9::Decoder, ours::note};
 use std::{collections::HashMap, sync::Mutex};
 
 const NO_MEMBER: i32 = 0x8093_0003u32 as i32;
@@ -11,22 +11,23 @@ const AT9: u32 = 1;
 
 /// How a stream is cut into pieces, read from its four bytes of settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shape { pub block: u32, pub parts: u32, pub samples: u32, pub channels: u32, pub rate: u32 }
+pub struct Shape { pub block: u32, pub parts: u32, pub samples: u32, pub channels: u32, pub rate: u32, /** both as they stand in the settings */ pub rate_step: u32, pub layout: u32 }
+impl Shape { pub fn decoder(&self) -> Option<Decoder> { Decoder::new(self.rate_step as usize, self.layout as usize, self.samples as usize) } }
 pub fn shape(c: [u8; 4]) -> Option<Shape> {
     const RATE: [u32; 16] = [11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000];
     const POWER: [u32; 16] = [6, 6, 7, 7, 7, 8, 8, 8, 6, 6, 7, 7, 7, 8, 8, 8];
     let v = u32::from_be_bytes(c);
     let (rate, channels, part, parts) = (v >> 20 & 15, v >> 17 & 7, (v >> 5 & 0x7ff) + 1, 1 << (v >> 3 & 3));
     if v >> 24 != 0xfe || v >> 16 & 1 != 0 { return None; }
-    Some(Shape { block: part * parts, parts, samples: 1 << POWER[rate as usize], channels: *[1, 2, 2, 6, 8, 4].get(channels as usize)?, rate: RATE[rate as usize] })
+    Some(Shape { block: part * parts, parts, samples: 1 << POWER[rate as usize], channels: *[1, 2, 2, 6, 8, 4].get(channels as usize)?, rate: RATE[rate as usize], rate_step: rate, layout: channels })
 }
 
 #[derive(Default, Clone)]
-struct Stream { shape: Option<Shape>, total: u32, skip: u32, made: u64, cut: u32, /** since the start, for `busy` */ jobs: u64, read: u64, given: u64, rounds: u32, last: (u64, u64, u64, u32, u32) }
+struct Stream { shape: Option<Shape>, decoder: Option<Decoder>, /** one block of sound */ sound: Vec<f32>, wrong: u64, total: u32, skip: u32, made: u64, cut: u32, /** since the start, for `busy` */ jobs: u64, read: u64, given: u64, rounds: u32, last: (u64, u64, u64, u32, u32) }
 static STREAMS: Mutex<(u32, Option<HashMap<u32, Stream>>)> = Mutex::new((0, None));
 
 impl Stream {
-    fn reset(&mut self) { self.made = 0; self.cut = self.skip; }
+    fn reset(&mut self) { self.made = 0; self.cut = self.skip; if let Some(d) = &mut self.decoder { d.reset(); } }
     /// Goes through whole blocks while there is room for what they give. Returns bytes read, bytes made, pieces done.
     fn run(&mut self, input: &[u8], out: &mut [u8], many: bool) -> (u32, u32, u32) {
         let Some(s) = self.shape else { return (0, 0, 0) };
@@ -40,7 +41,13 @@ impl Stream {
             let mut give = whole - cut;
             if self.total != 0 { give = give.min((self.total as u64 - self.made) as u32); }
             if made + give as usize * one > out.len() { break; }
-            out[made..made + give as usize * one].fill(0);
+            let from = &input[read..read + s.block as usize];
+            match self.decoder.as_mut().map(|d| d.block(from, s.parts as usize, &mut self.sound)) {
+                Some(Ok(())) => {}
+                // a block that is wrong is silent, and the next ones do not build on it
+                r => { if let Some(Err(e)) = r { if self.wrong == 0 { println!("NOTE  a sound that could not be decoded: {e}"); } } self.wrong += 1; self.sound.fill(0.0); if let Some(d) = &mut self.decoder { d.reset(); } }
+            }
+            for (to, v) in out[made..made + give as usize * one].chunks_exact_mut(2).zip(&self.sound[(cut * s.channels) as usize..]) { to.copy_from_slice(&((v * 32768.0).round() as i16).to_le_bytes()); }
             read += s.block as usize; made += give as usize * one; pieces += s.parts;
             self.cut -= cut; self.made += give as u64;
             if self.total != 0 && self.made == self.total as u64 { self.reset(); self.rounds += 1; break; } // the sound is over: from the start again
@@ -76,6 +83,8 @@ fn work(j: &Job, s: &mut Stream) {
         if j.flags & 0x4000 != 0 {
             s.shape = input.get(..4).and_then(|c| shape(c.try_into().unwrap()));
             if s.shape.is_none() { note("sound with settings that we cannot read"); say[0] = 2; }
+            s.decoder = s.shape.and_then(|x| x.decoder());
+            s.sound = vec![0.0; s.shape.map_or(0, |x| (x.samples * x.parts * x.channels) as usize)];
             (s.total, s.skip) = (0, 0);
         } else if j.flags >> 45 & 1 != 0 && input.len() >= 8 {
             s.total = u32::from_le_bytes(input[..4].try_into().unwrap());
@@ -88,7 +97,7 @@ fn work(j: &Job, s: &mut Stream) {
         s.jobs += 1; s.read += read as u64; s.given += made as u64; s.last = (j.flags, j.input_size, j.out_size, read, made);
         if j.flags >> 47 & 1 != 0 { say.extend(read.to_le_bytes()); say.extend(made.to_le_bytes()); say.extend(s.made.to_le_bytes()); }
         if j.flags & 0x800 != 0 {
-            let x = s.shape.unwrap_or(Shape { block: 0, parts: 0, samples: 0, channels: 0, rate: 0 });
+            let x = s.shape.unwrap_or(Shape { block: 0, parts: 0, samples: 0, channels: 0, rate: 0, rate_step: 0, layout: 0 });
             for v in [x.block, x.parts, x.block, x.samples] { say.extend(v.to_le_bytes()); }
         }
         if j.flags & 0x1000 != 0 { say.extend(pieces.to_le_bytes()); say.extend([0; 4]); }
@@ -128,7 +137,7 @@ pub fn busy() {
     for (k, s) in l.iter().take(3) { println!("SOUND stream {k:x}: {} jobs, {} KB read, {} KB given, {} times to its end, {} of {} samples, the last job (flags, room in, room out, read, given) {:x?}, {:?}", s.jobs, s.read >> 10, s.given >> 10, s.rounds, s.made, s.total, s.last, s.shape); }
 }
 
-pub extern "sysv64" fn initialize(_room: i64, out: *mut u32) -> i32 { note("compressed sound is counted right, but it is silent for now"); unsafe { *out = 1 }; 0 }
+pub extern "sysv64" fn initialize(_room: i64, out: *mut u32) -> i32 { unsafe { *out = 1 }; 0 }
 pub extern "sysv64" fn finalize(_with: u32) -> i32 { 0 }
 pub extern "sysv64" fn module(_with: u32, codec: u32, _room: i64) -> i32 { if codec == AT9 { 0 } else { println!("NOTE  a sound decoder that is not written: {codec}"); BAD } }
 pub extern "sysv64" fn module_end(_with: u32, _codec: u32) -> i32 { 0 }
@@ -151,12 +160,12 @@ mod tests {
     fn settings_of_a_stream() {
         // 48000 a second, two channels, 192 bytes a piece, four pieces a block
         let v: u32 = 0xfe << 24 | 7 << 20 | 2 << 17 | 191 << 5 | 2 << 3;
-        assert_eq!(shape(v.to_be_bytes()), Some(Shape { block: 768, parts: 4, samples: 256, channels: 2, rate: 48000 }));
+        assert_eq!(shape(v.to_be_bytes()), Some(Shape { block: 768, parts: 4, samples: 256, channels: 2, rate: 48000, rate_step: 7, layout: 2 }));
         assert_eq!((shape([0; 4]), shape((v | 1 << 16).to_be_bytes()), shape((v | 7 << 17).to_be_bytes())), (None, None, None));
     }
     #[test]
     fn a_sound_with_one_channel_fits_its_room() {
-        let mut s = Stream { shape: shape((0xfeu32 << 24 | 7 << 20 | 39 << 5 | 2 << 3).to_be_bytes()), total: 31744, skip: 256, ..Default::default() };
+        let mut s = Stream { shape: shape((0xfeu32 << 24 | 7 << 20 | 39 << 5 | 2 << 3).to_be_bytes()), total: 31744, skip: 256, sound: vec![0.0; 1024], ..Default::default() };
         s.reset();
         let mut out = [1u8; 2048];
         assert_eq!(s.run(&[1; 320], &mut out, true), (160, 1536, 4));

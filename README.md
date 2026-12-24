@@ -11,7 +11,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 
 | Works | Not yet |
 |---|---|
-| Title screen, menus, character creator, opening scene | Sound and films |
+| Title screen, menus, character creator, opening scene | Films; sound is new and was only tried for minutes |
 | Saving, and going on with a save | Most places: only the first room, a part of Central Yharnam and the Hunter's Dream were visited, and nobody has played for long |
 | Walking and looking around in those three places | Graphics cards other than the RTX 3090 are untested |
 | 29 to 30 pictures per second (the game's own limit is 30) | Typing a name, mouse, vibration on PlayStation controllers |
@@ -53,7 +53,7 @@ Saves go into `play-saves`, and are copied before each start. The first minutes 
 ## Rules
 
 - No game files in this repository, in issues or in pull requests: no programs, pictures, sounds or saves
-- No code from other PS4 projects, and we do not read their source. Facts come from AMD's public documents, the Khronos registry, the ELF and System V documents, published papers and our own runs
+- No code from other PS4 projects, and we do not read their source. One exception that is not a PS4 project: how the console's compressed sound (ATRAC9) is laid out was learned from [FFmpeg](https://ffmpeg.org)'s decoder by Rostislav Pehlivanov (LGPL 2.1 or later), and the format's number tables in `src/at9_tables.rs` are taken from there. The decoder itself is our own. Facts come from AMD's public documents, the Khronos registry, the ELF and System V documents, published papers and our own runs
 - Written with the help of an AI (Claude)
 
 Licence: [GPL-3.0-or-later](LICENSE). This is a fan project. It is not connected with or endorsed by Sony Interactive Entertainment or FromSoftware; Bloodborne is a trademark of its owner.

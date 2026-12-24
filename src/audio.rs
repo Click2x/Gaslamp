@@ -1,25 +1,126 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sound output. Each port takes a piece of sound and comes back when the piece before it would have been played, so the
-//! title's sound threads keep real time. Nothing is played yet.
+//! title's sound threads keep real time. All ports are mixed into two channels and played by Windows (`waveOut`).
 use crate::ours::note;
-use std::{sync::Mutex, time::{Duration, Instant}};
+use std::{collections::VecDeque, io::Write, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 const NO_PORT: i32 = 0x8026_0003u32 as i32;
 const BAD_SIZE: i32 = 0x8026_0006u32 as i32;
 const FULL: i32 = 0x8026_0007u32 as i32;
 
-#[derive(Clone, Copy)]
-struct Port { kind: i32, format: u32, piece: Duration, free: Instant }
+/// Pieces of sound go to Windows in blocks of so many samples (10 ms), so many of them on the way at once.
+const BLOCK: usize = 480;
+const BLOCKS: usize = 4;
+/// So much lies ready before a port begins to play, and is kept ready after that: 21 ms.
+const READY: usize = 1024;
+/// More than this is never kept; the oldest goes.
+const MOST: usize = 4800;
+
+struct Port { kind: i32, format: u32, samples: u32, piece: Duration, free: Instant, /** how loud each channel is */ loud: [f32; 8], waiting: VecDeque<[f32; 2]>, playing: bool }
+/// Channels and whether the numbers are broken ones, for each of the eight forms.
+fn form(f: u32) -> (usize, bool) { match f & 0xff { 0 => (1, false), 1 => (2, false), 2 | 6 => (8, false), 3 => (1, true), 4 => (2, true), _ => (8, true) } }
+/// Up to eight speakers made into two: front left and right, middle, the deep one, then the pairs at the sides and behind.
+/// The middle and the pairs come with 0.7 of their loudness, the deep one is left out, as is usual.
+fn two(c: &[f32], loud: &[f32; 8]) -> [f32; 2] {
+    let v = |k: usize| c[k] * loud[k];
+    match c.len() { 1 => [v(0); 2], 2 => [v(0), v(1)], _ => { const L: f32 = std::f32::consts::FRAC_1_SQRT_2; [v(0) + L * (v(2) + v(4) + v(6)), v(1) + L * (v(2) + v(5) + v(7))] } }
+}
+impl Port {
+    fn take(&mut self, from: *const u8) {
+        let (n, broken) = form(self.format);
+        for k in 0..self.samples as usize {
+            let mut c = [0f32; 8];
+            for (i, c) in c[..n].iter_mut().enumerate() { unsafe { *c = if broken { (from as *const f32).add(k * n + i).read_unaligned() } else { (from as *const i16).add(k * n + i).read_unaligned() as f32 / 32768.0 } }; }
+            self.waiting.push_back(two(&c[..n], &self.loud));
+        }
+        while self.waiting.len() > MOST { self.waiting.pop_front(); }
+    }
+    /// The card's clock and ours are never quite the same. A piece lasts up to 0.4 % longer or shorter, so that about as much as wished lies ready.
+    fn lasts(&self) -> Duration { self.piece.mul_f64(1.0 + 0.004 * ((self.waiting.len() as f64 - READY as f64) / READY as f64).clamp(-1.0, 1.0)) }
+    /// Adds the next block to what the others gave. One that ran dry begins again when enough lies ready.
+    fn give(&mut self, to: &mut [[f32; 2]]) {
+        if !self.playing && self.waiting.len() < READY.max(to.len()) { return; }
+        self.playing = true;
+        for t in to { let Some(x) = self.waiting.pop_front() else { self.playing = false; crate::gpu::count("sound ran dry"); return }; t[0] += x[0]; t[1] += x[1]; }
+    }
+}
+/// Quiet sounds stay as they are; from 0.8 on they bend towards 1 instead of being cut off.
+fn whole(x: f32) -> i16 { let a = x.abs(); let a = if a > 0.8 { 0.8 + 0.2 * ((a - 0.8) / 0.2).tanh() } else { a }; (a.copysign(x) * 32767.0) as i16 }
+
+/// Whether anything is to be heard: always in `play`, in a test run only with BB_SOUND=1. BB_HEAR=file keeps what is played, as plain samples (two channels, 48000 a second).
+fn sounding() -> bool { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| aloud() || std::env::var_os("BB_HEAR").is_some()) }
+fn aloud() -> bool { std::env::args().nth(1).as_deref() == Some("play") || std::env::var("BB_SOUND").is_ok_and(|v| v == "1") }
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn waveOutOpen(out: *mut u64, device: u32, form: *const Wave, call: u64, given: u64, how: u32) -> u32;
+    fn waveOutPrepareHeader(w: u64, h: *mut Header, size: u32) -> u32;
+    fn waveOutUnprepareHeader(w: u64, h: *mut Header, size: u32) -> u32;
+    fn waveOutWrite(w: u64, h: *mut Header, size: u32) -> u32;
+    fn waveOutReset(w: u64) -> u32;
+    fn waveOutClose(w: u64) -> u32;
+}
+#[repr(C, packed)]
+struct Wave { tag: u16, channels: u16, rate: u32, bytes: u32, align: u16, bits: u16, more: u16 }
+#[repr(C)]
+struct Header { data: *mut u8, length: u32, recorded: u32, user: u64, flags: u32, loops: u32, next: u64, reserved: u64 }
+
+/// Windows' place for sound, with the blocks that are on their way. The one for whatever the user has chosen (device -1).
+struct Out { w: u64, blocks: Vec<(Box<Header>, Box<[[i16; 2]]>)>, next: usize }
+impl Out {
+    fn new() -> Option<Out> {
+        let f = Wave { tag: 1, channels: 2, rate: 48000, bytes: 192_000, align: 4, bits: 16, more: 0 };
+        let mut w = 0;
+        if unsafe { waveOutOpen(&mut w, u32::MAX, &f, 0, 0, 0) } != 0 { return None; }
+        let blocks = (0..BLOCKS).map(|_| {
+            let mut b = vec![[0i16; 2]; BLOCK].into_boxed_slice();
+            let mut h = Box::new(Header { data: b.as_mut_ptr() as *mut u8, length: 4 * BLOCK as u32, recorded: 0, user: 0, flags: 0, loops: 0, next: 0, reserved: 0 });
+            unsafe { waveOutPrepareHeader(w, &mut *h, size_of::<Header>() as u32) };
+            (h, b)
+        }).collect();
+        Some(Out { w, blocks, next: 0 })
+    }
+    /// Whether the next block has been played (or was never given).
+    fn room(&self) -> bool { unsafe { (&raw const self.blocks[self.next].0.flags).read_volatile() & 0x10 == 0 } }
+    fn write(&mut self, x: &[[i16; 2]]) -> bool {
+        let (h, b) = &mut self.blocks[self.next];
+        b.copy_from_slice(x);
+        self.next = (self.next + 1) % BLOCKS;
+        unsafe { waveOutWrite(self.w, &mut **h, size_of::<Header>() as u32) == 0 }
+    }
+}
+impl Drop for Out { fn drop(&mut self) { unsafe { waveOutReset(self.w); for (h, _) in &mut self.blocks { waveOutUnprepareHeader(self.w, &mut **h, size_of::<Header>() as u32); } waveOutClose(self.w); } } }
+
+fn mix() -> Vec<[i16; 2]> {
+    let mut all = [[0f32; 2]; BLOCK];
+    for p in PORTS.lock().unwrap().iter_mut().flatten() { p.give(&mut all); }
+    all.iter().map(|x| x.map(whole)).collect()
+}
+/// The thread that plays. Without a place for sound it goes on by the clock and tries again each second: headphones may come later.
+fn player() {
+    let mut keep = std::env::var_os("BB_HEAR").and_then(|f| std::fs::File::create(f).ok());
+    let (mut out, mut asked, mut clock) = (None::<Out>, None::<Instant>, Instant::now());
+    loop {
+        if out.is_none() && aloud() && asked.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            out = Out::new(); asked = Some(Instant::now());
+            if out.is_none() { note("Windows has no place for sound at the moment"); }
+        }
+        match &out { Some(o) => if !o.room() { std::thread::sleep(Duration::from_millis(1)); continue; }, None => { clock += Duration::from_millis(10); std::thread::sleep(clock.saturating_duration_since(Instant::now())); } }
+        let x = mix();
+        if let Some(f) = &mut keep { let b: Vec<u8> = x.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(); if f.write_all(&b).is_err() { keep = None; } }
+        if out.as_mut().is_some_and(|o| !o.write(&x)) { out = None; clock = Instant::now(); }
+    }
+}
 static PORTS: Mutex<Vec<Option<Port>>> = Mutex::new(vec![]);
 
 pub extern "sysv64" fn open(_user: i32, kind: i32, _index: i32, samples: u32, rate: u32, format: u32) -> i32 {
     if samples == 0 || samples % 256 != 0 || samples > 2048 || rate != 48000 { return BAD_SIZE; }
     println!("      sound port: kind {kind}, {samples} samples a piece, form {:#x}", format & 0xff);
-    note("sound output keeps time but plays nothing yet");
+    if sounding() { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| { std::thread::spawn(player); }); }
     let mut p = PORTS.lock().unwrap();
     let i = p.iter().position(Option::is_none).unwrap_or(p.len());
     if i == 25 { return FULL; }
-    let new = Some(Port { kind, format, piece: Duration::from_nanos(samples as u64 * 1_000_000_000 / rate as u64), free: Instant::now() });
+    let new = Some(Port { kind, format, samples, loud: [1.0; 8], waiting: VecDeque::new(), playing: false, piece: Duration::from_nanos(samples as u64 * 1_000_000_000 / rate as u64), free: Instant::now() });
     if i == p.len() { p.push(new) } else { p[i] = new }
     i as i32 + 1
 }
@@ -29,12 +130,17 @@ pub extern "sysv64" fn output(port: i32, from: u64) -> i32 {
     let until = with(port, |p| {
         let now = Instant::now();
         let until = p.free.max(now);
-        if from != 0 { p.free = until + p.piece; }
+        if from != 0 {
+            if sounding() { p.take(from as *const u8); p.free = until + p.lasts(); } else { p.free = until + p.piece; }
+        }
         until
     });
     match until { Ok(t) => { std::thread::sleep(t.saturating_duration_since(Instant::now())); 0 } Err(e) => e }
 }
-pub extern "sysv64" fn volume(port: i32, _channels: u32, _loud: *const i32) -> i32 { with(port, |_| ()).err().unwrap_or(0) }
+/// One number for each channel whose bit is set; 32768 leaves it as it is.
+pub extern "sysv64" fn volume(port: i32, channels: u32, loud: *const i32) -> i32 {
+    with(port, |p| if !loud.is_null() { for k in (0..8).filter(|k| channels >> k & 1 != 0) { p.loud[k] = (unsafe { loud.add(k).read_unaligned() } as f32 / 32768.0).clamp(0.0, 1.0); } }).err().unwrap_or(0)
+}
 pub extern "sysv64" fn close(port: i32) -> i32 { PORTS.lock().unwrap().get_mut(port.wrapping_sub(1) as usize).and_then(Option::take).map_or(NO_PORT, |_| 0) }
 /// Where the port plays: 1 the main output (64 the controller's speaker), with its number of channels; then volume and room.
 pub extern "sysv64" fn state(port: i32, out: *mut [u16; 16]) -> i32 {
@@ -50,6 +156,35 @@ pub extern "sysv64" fn state(port: i32, out: *mut [u16; 16]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn port(format: u32, samples: u32) -> Port { Port { kind: 0, format, samples, piece: Duration::from_millis(10), free: Instant::now(), loud: [1.0; 8], waiting: VecDeque::new(), playing: false } }
+    #[test]
+    fn eight_speakers_become_two() {
+        let mut p = port(5, 2);
+        p.loud[1] = 0.5;
+        let x: [f32; 16] = [0.5, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.2, 0.0, 0.0];
+        p.take(x.as_ptr() as *const u8);
+        assert_eq!(p.waiting[0], [0.5, 0.25]); // the deep one is left out
+        assert!((p.waiting[1][0] - 0.0707).abs() < 1e-3 && (p.waiting[1][1] - 0.2121).abs() < 1e-3);
+        let mut p = port(0, 1);
+        p.take([-16384i16].as_ptr() as *const u8);
+        assert_eq!(p.waiting[0], [-0.5; 2]);
+        assert_eq!((whole(0.5), whole(-0.5), whole(0.0)), (16383, -16383, 0));
+        assert!(whole(9.0) == 32767 && whole(0.9) > whole(0.85) && whole(0.9) < 29491);
+    }
+    #[test]
+    fn a_port_plays_when_enough_lies_ready() {
+        let (mut p, x) = (port(4, 512), [0.25f32; 1024]);
+        let mut to = [[0f32; 2]; BLOCK];
+        p.take(x.as_ptr() as *const u8);
+        p.give(&mut to);
+        assert!(to[0] == [0.0; 2] && p.waiting.len() == 512 && p.lasts() < p.piece, "too little: it waits, and is asked for more a little faster");
+        p.take(x.as_ptr() as *const u8); p.give(&mut to);
+        assert!(to[BLOCK - 1] == [0.25; 2] && p.waiting.len() == 1024 - BLOCK);
+        p.give(&mut to); p.give(&mut to);
+        assert!(!p.playing && p.waiting.is_empty());
+        for _ in 0..20 { p.take(x.as_ptr() as *const u8); }
+        assert!(p.waiting.len() == MOST && p.lasts() > p.piece);
+    }
     #[test]
     fn a_port_keeps_time() {
         let p = open(255, 0, 0, 256, 48000, 1);

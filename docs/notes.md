@@ -2,11 +2,11 @@
 
 How it is built, every tool and setting, and what is known so far. The short version is the [README](../README.md).
 
-**State, 24 Dec 2026:** the clinic, a part of Central Yharnam and (with a save of the owner's) the Hunter's Dream run, with all ray tracing at about 30 pictures per second, in runs of at most 60 seconds; still without sound. What follows is the state of the day before.
+**State, 24 Dec 2026:** the clinic, a part of Central Yharnam and (with a save of the owner's) the Hunter's Dream run, with all ray tracing at about 30 pictures per second, in runs of at most 60 seconds; of the sound only a small part is heard. What follows is the state of the day before.
 
 **State, 23 Dec 2026, 13:58: steps 1 to 3 of 7 done, steps 4 and 5 begun.** The title goes through its whole start; we get through all menus with buttons, make a new save, go through the character creator with the hunter on screen, sign the contract, save, and go on with that save. The first room loads and is drawn as a finished picture: walls, furniture, light, the hunter on the table, the colours, the health bar. The opening scene in the clinic plays on the finished screen, with subtitles; Options skips it. The hunter then gets up from the table and walks through the room with the stick held forward, and the camera follows. The menu and the inventory open. All of this was done by planned buttons in runs of at most 60 seconds; no person has played yet, and nothing has run for longer than about two and a half minutes.
 
-There is a window, with controller and keyboard; there is no sound. Judged by eye only: nothing has been compared with the console's picture. The Vulkan checker had no complaint over the opening scene, getting up from the table and walking; the character creator was not run under it. The room runs at a steady 30 pictures per second in the window on an RTX 3090, as the original does; without a window the same walk reaches 27 to 28 (why is not known; perhaps Windows gives a program without a window less). Only this room was measured. The opening film is skipped.
+There is a window, with controller and keyboard; there was no sound then. Judged by eye only: nothing has been compared with the console's picture. The Vulkan checker had no complaint over the opening scene, getting up from the table and walking; the character creator was not run under it. The room runs at a steady 30 pictures per second in the window on an RTX 3090, as the original does; without a window the same walk reaches 27 to 28 (why is not known; perhaps Windows gives a program without a window less). Only this room was measured. The opening film is skipped.
 
 ## Playing
 
@@ -47,7 +47,7 @@ Controller: Xbox (shakes too), DualSense or DualShock 4 by cable or Bluetooth (n
 
 Not tested yet: a real controller in anybody's hands; closing in the middle of a save and going on with it; `Play.cmd` since it copies saves and program (before that it worked); any long session.
 
-Not there yet: sound, films (each is over at once), typing a name (it is always Hunter), the place of a finger on the touch pad, the mouse. The first minutes stutter while the driver makes the graphics programs; it keeps them for the next time.
+Not there yet: films (each is over at once), typing a name (it is always Hunter), the place of a finger on the touch pad, the mouse. The first minutes stutter while the driver makes the graphics programs; it keeps them for the next time.
 
 ## Commands
 
@@ -76,7 +76,7 @@ cargo run --release --offline -- shaders <folder>                 # translates g
 | `Play.cmd` | Starts it for playing |
 | `tools/peek.ps1`, `tools/type.ps1` | Save what our window shows; press keys in it, only while it is in front. Both leave a game started with `Play.cmd` alone unless told `-Play` |
 | `src/services.rs` | Installed parts, dates, dialogs, trophies, films, and "signed out" for all that is online |
-| `src/ajm.rs`, `src/audio.rs` | Compressed sound: counted right, silent. Sound output: keeps time, plays nothing |
+| `src/ajm.rs`, `src/at9.rs`, `src/at9_tables.rs`, `src/audio.rs` | Compressed sound: the title's jobs, our ATRAC9 decoder, the format's numbers. Sound output: all ports mixed into two channels and played by Windows |
 | `src/events.rs`, `src/video.rs` | Event queues; the screen's clock at 59.94 Hz and the pictures in line |
 | `src/gnm.rs`, `src/gpu.rs` | Writes the few graphics commands the driver writes; reads all of them, one thread per queue |
 | `src/looks.rs`, `src/stretch.rs`, `src/upscale.rs`, `src/between.rs`, `src/rays.rs`, `src/pen.rs` | What we draw better than the original: the settings, the stretch into the window, upscaling, pictures in between, rays; the small language our own graphics programs are written in |
@@ -145,6 +145,9 @@ The time limit is firm: the report begins up to 0.6 seconds before it, and at th
 - Cape and straps of the hunter were see-through, even when he stood still (mended 24 Dec 2026). They were drawn right; the title's own blur for movement smeared them. Their vertex program has an if and an else, and `gcn::needs` read on from the first half into the second as if both ran: a register that only the first half writes over counted as changed, the list of bones of one picture ago was not found, and all points came from one far place. What holds behind a jump that is always taken now comes from where it is jumped from.
 - Some pixel programs read more places than their vertex program writes. The console gives something, Vulkan allows none of it: we write 0 there (`missing` in `State::draw`).
 - The upscaling remembers how far away each point was, and lets go of old pictures where something else stood, or where all around became darker or brighter (`src/upscale.rs`).
+- *What is heard (24 Dec 2026).* Of 266 banks of sound 238 (928 of about 1,010 MB) are in the console's own ATRAC9, decoded by `src/at9.rs`. The rest the title decodes itself: Vorbis (11 banks, the background of places), plain samples and MPEG (some creatures). Test runs are silent unless `BB_SOUND=1`; `BB_HEAR=file` keeps what is played, as plain 16-bit samples, two channels, 48000 a second. `play` is always heard.
+- *How the decoder was checked (24 Dec 2026).* All 266 banks go through it without a block it refuses. Against FFmpeg 13 streams of 9 banks spread over all of them, up to 2 MB each: alike to 136 dB and more, which is rounding. One exception, on purpose: FFmpeg reads the values of the deep channel (six channels, three streams in the game) as never below zero. Read with a sign the peak is 1.02 and nothing lies below 20 Hz; without, 4.3 and a third of it does. Highs that are made of noise (ways 0 and 1 of `make_high`) use another noise than FFmpeg, so they would only be as loud, not alike; none was met in those streams. `bb-port at9 SETTINGS IN OUT` decodes a file of whole blocks. In a bank the start of a sound is kept divided by 32.
+- *How it keeps in step.* The title gives pieces of 256 samples and waits as long as each lasts. Windows' clock runs a little differently, so a piece lasts up to 0.4 % longer or shorter, by how much lies ready (`Port::lasts`). About 60 ms lie between the title and the speaker by design; not measured. Speakers at the sides and behind go into the two at 0.7, the deep one is left out.
 - A sound with one channel made the title hang for good, first seen in Yharnam: its decoders are made for two channels, we counted two, so nothing ever fitted and the title asked again and again while it held a lock. The sound's own settings say how many it has.
 - What the title's commands wait for is left to the card's own order where possible. In the room we now wait about twice per picture: for settings that the card makes, and at its end.
 - Tried and taken out again: letting the card copy those settings itself. It broke the draws into pieces and brought the room down to 9 pictures per second.
@@ -172,7 +175,7 @@ The time limit is firm: the report begins up to 0.6 seconds before it, and at th
 
 ## Next
 
-1. Real sound.
+1. Sound: whether it keeps step with the picture and how it sounds by ear, over a longer time.
 2. What it still lacks: finely divided surfaces, particle counters.
 3. Better than the original: [docs/looks.md](looks.md). Its table says which steps are built.
 

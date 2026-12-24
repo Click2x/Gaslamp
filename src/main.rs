@@ -3,6 +3,7 @@
 //! opens a window and has no limit. Without a word: the launcher.
 mod ahead; mod finer; mod fog;
 mod ajm;
+mod at9; mod at9_tables;
 mod arena;
 mod audio;
 mod between;
@@ -109,9 +110,10 @@ fn main() {
             }
         }),
         ["shaders", folder] => shade::offline(folder),
+        ["at9", settings, from, to] => at9::file(settings, from, to),
         [] | ["launch"] => launch::go_on(None),
         ["launch", picture] => launch::go_on(Some(picture)),
-        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>".into()),
+        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>; at9 <settings> <in> <out>".into()),
     };
     if let Err(e) = r { eprintln!("STOP  {e}"); std::process::exit(1); }
 }
