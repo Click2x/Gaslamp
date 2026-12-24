@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The controller: a PC controller through XInput, a DualSense or DualShock 4 (sony.rs), or the keyboard, all only while our window is in front. BB_KEYS presses buttons at
+//! set times for runs that nobody plays, e.g. BB_KEYS="5:options 8:cross 9.5:down"; with a p before it the number counts shown pictures: "p450:down".
+//! "NAME#2+30:up" is 30 pictures after the second time a file with NAME in its name was opened, "p800/22<NAME:cross" is every 22
+//! pictures from 800 on until such a file is opened. "NAME+40:forward*20" holds it for 20 pictures; without a number it is 5. Files are the surest clock: loading takes longer one time than another.
+use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock}};
+
+#[link(name = "xinput1_4", kind = "raw-dylib")]
+extern "system" { fn XInputGetState(n: u32, out: *mut XState) -> u32; fn XInputSetState(n: u32, v: *const [u16; 2]) -> u32; }
+#[link(name = "user32")]
+extern "system" { fn GetAsyncKeyState(key: i32) -> i16; fn GetForegroundWindow() -> u64; }
+#[repr(C)]
+#[derive(Default)]
+struct XState { packet: u32, buttons: u16, l2: u8, r2: u8, lx: i16, ly: i16, rx: i16, ry: i16 }
+
+/// Our window, when there is one.
+pub static WINDOW: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C)]
+struct Info { density: f32, touch: [u16; 2], dead: [u8; 2], kind: u8, times: u8, there: u8, class: i32, room: [u8; 8] }
+#[repr(C)]
+struct State { buttons: u32, sticks: [u8; 4], pulls: [u8; 2], turn: [f32; 4], push: [f32; 3], spin: [f32; 3], touch: [u32; 6], there: u8, time: u64, more: [u8; 16], times: u8, room: [u8; 15] }
+
+const NAMES: [(&str, u32); 16] = [("l3", 2), ("r3", 4), ("options", 8), ("up", 0x10), ("right", 0x20), ("down", 0x40), ("left", 0x80), ("l2", 0x100), ("r2", 0x200), ("l1", 0x400), ("r1", 0x800),
+    ("triangle", 0x1000), ("circle", 0x2000), ("cross", 0x4000), ("square", 0x8000), ("touch", 0x10_0000)];
+/// Sticks pushed all the way: which of the four directions of movement, and where to.
+const STICKS: [(&str, usize, u8); 8] = [("goleft", 0, 0), ("goright", 0, 255), ("forward", 1, 0), ("backward", 1, 255), ("lookleft", 2, 0), ("lookright", 2, 255), ("lookup", 3, 0), ("lookdown", 3, 255)];
+/// When a button goes down, in seconds or in shown pictures.
+#[derive(Clone, Debug, PartialEq)]
+enum When { Seconds(f32), Picture(u64), After(String, usize, u64) }
+/// A button, when, and perhaps again and again: every so many pictures, until something else happens.
+pub struct Press { button: u32, stick: Option<(usize, u8)>, long: u64, from: When, every: u64, until: Option<When> }
+fn when(s: &str) -> Option<When> {
+    if let Ok(t) = s.parse() { return Some(When::Seconds(t)); }
+    if let Some(n) = s.strip_prefix('p').and_then(|n| n.parse().ok()) { return Some(When::Picture(n)); }
+    let (name, more) = s.split_once('+').unwrap_or((s, "0"));
+    let (name, nth) = name.split_once('#').unwrap_or((name, "1"));
+    Some(When::After(name.into(), nth.parse().ok()?, more.parse().ok()?))
+}
+fn press(w: &str) -> Option<Press> {
+    let (t, b) = w.split_once(':')?;
+    let (b, long) = match b.split_once('*') { Some((b, n)) => (b, n.parse().ok()?), None => (b, 5) };
+    if let Some(s) = STICKS.iter().find(|s| s.0 == b) { return Some(Press { stick: Some((s.1, s.2)), long, ..moment(t)? }); }
+    Some(Press { button: NAMES.iter().find(|n| n.0 == b)?.1, long, ..moment(t)? })
+}
+/// The same way to say when, without a button: for pictures to save (BB_SHOTS) and pictures to time (BB_SLOW).
+pub fn moment(t: &str) -> Option<Press> {
+    let (t, until) = match t.split_once('<') { Some((t, u)) => (t, Some(when(u)?)), None => (t, None) };
+    let (t, every) = match t.split_once('/') { Some((t, n)) => (t, n.parse().ok()?), None => (t, 0) };
+    Some(Press { button: 0, stick: None, long: 5, from: when(t)?, every, until })
+}
+/// The files the title has opened, with the number of the picture then shown.
+static OPENED: Mutex<Vec<(String, u64)>> = Mutex::new(vec![]);
+/// How many pictures were shown since that moment, when it has come.
+pub fn since(p: &Press) -> Option<u64> { picture(&p.from, &OPENED.lock().unwrap()).and_then(|n| crate::video::shown().checked_sub(n)) }
+/// Whether the picture now shown is one of those.
+pub fn due(p: &Press) -> bool { since(p).is_some_and(|n| if p.every > 0 { n % p.every == 0 } else { n == 0 }) && !p.until.as_ref().and_then(|u| picture(u, &OPENED.lock().unwrap())).is_some_and(|u| crate::video::shown() >= u) }
+pub fn opened(name: &str) { static ASKED: OnceLock<bool> = OnceLock::new(); if *ASKED.get_or_init(|| ["BB_KEYS", "BB_SHOTS", "BB_SLOW", "BB_FAST", "BB_ALL", "BB_STEPS", "BB_WATCH"].iter().any(|v| std::env::var_os(v).is_some())) { OPENED.lock().unwrap().push((name.into(), crate::video::shown())); } }
+fn picture(w: &When, opened: &[(String, u64)]) -> Option<u64> { match w { When::Seconds(_) => None, When::Picture(n) => Some(*n), When::After(name, nth, more) => Some(opened.iter().filter(|o| o.0.contains(name.as_str())).nth(nth - 1)?.1 + more) } }
+fn plan() -> &'static [Press] {
+    static PLAN: OnceLock<Vec<Press>> = OnceLock::new();
+    PLAN.get_or_init(|| std::env::var("BB_KEYS").unwrap_or_default().split_whitespace().filter_map(|w| { let p = press(w); if p.is_none() { println!("NOTE  BB_KEYS: {w} is not understood"); } p }).collect())
+}
+fn down(p: &Press, now: f32, shown: u64, opened: &[(String, u64)]) -> bool {
+    if let When::Seconds(t) = p.from { return (t..t + 0.15).contains(&now); }
+    let Some(past) = picture(&p.from, opened).and_then(|from| shown.checked_sub(from)) else { return false };
+    if p.until.as_ref().and_then(|u| picture(u, opened)).is_some_and(|u| shown >= u) { return false; }
+    (if p.every > 0 { past % p.every } else { past }) < p.long
+}
+fn planned(now: f32, shown: u64) -> (u32, [u8; 4]) {
+    let mut sticks = [128; 4];
+    if plan().is_empty() { return (0, sticks); }
+    let opened = OPENED.lock().unwrap();
+    let mut buttons = 0;
+    for p in plan().iter().filter(|p| down(p, now, shown, &opened)) { buttons |= p.button; if let Some((i, v)) = p.stick { sticks[i] = v; } }
+    (buttons, sticks)
+}
+
+/// Two controllers at once: all buttons count, and of each direction the one that is pushed further.
+fn add(b: &mut u32, s: &mut [u8; 4], p: &mut [u8; 2], h: crate::sony::Hands) {
+    *b |= h.0;
+    for (s, n) in s.iter_mut().zip(h.1) { if n.abs_diff(128) > s.abs_diff(128) { *s = n; } }
+    for (p, n) in p.iter_mut().zip(h.2) { *p = (*p).max(n); }
+}
+/// Sticks of these controllers do not come back to the middle by themselves; `dead` is how far off they may rest. The console's
+/// do, and the title counts on it. From there on the way is even up to the edge.
+fn stick(x: i16, y: i16, dead: f32) -> [u8; 2] {
+    let (x, y) = (x as f32 / 32767.0, -(y as f32) / 32767.0);
+    let far = x.hypot(y);
+    if far <= dead { return [128; 2]; }
+    let k = ((far - dead) / (1.0 - dead)).min(1.0) / far;
+    [x, y].map(|v| (128.0 + v * k * 128.0).round().clamp(0.0, 255.0) as u8)
+}
+/// The same for Sony's own, which rest more exactly but not always.
+fn rested(s: [u8; 4]) -> [u8; 4] {
+    let far = |v: u8| ((v as i32 - 128) * 258).clamp(-32767, 32767) as i16;
+    let ([a, b], [c, d]) = (stick(far(s[0]), -far(s[1]), 0.08), stick(far(s[2]), -far(s[3]), 0.08));
+    [a, b, c, d]
+}
+/// The first controller of the four Windows knows. Asking for one that is not there takes long, so that is done once a second.
+static SLOT: Mutex<Option<(Option<u32>, std::time::Instant)>> = Mutex::new(None);
+fn xbox() -> Option<crate::sony::Hands> {
+    let mut at = SLOT.lock().unwrap();
+    let mut x = XState::default();
+    let mut ask = |n: u32| unsafe { XInputGetState(n, &mut x) } == 0;
+    let there = match *at { Some((Some(n), _)) if ask(n) => true, Some((None, t)) if t.elapsed().as_secs() < 1 => false, _ => { let n = (0..4).find(|n| ask(*n)); *at = Some((n, std::time::Instant::now())); n.is_some() } };
+    if !there { return None; }
+    let mut b = 0;
+    for (from, to) in [(1, 0x10), (2, 0x40), (4, 0x80), (8, 0x20), (0x10, 8), (0x20, 0x10_0000), (0x40, 2), (0x80, 4), (0x100, 0x400), (0x200, 0x800), (0x1000, 0x4000), (0x2000, 0x2000), (0x4000, 0x8000), (0x8000, 0x1000)] { if x.buttons & from != 0 { b |= to } }
+    let ([lx, ly], [rx, ry]) = (stick(x.lx, x.ly, 0.24), stick(x.rx, x.ry, 0.265));
+    Some((b, [lx, ly, rx, ry], [x.l2, x.r2]))
+}
+/// Stops the shaking, at the end.
+pub fn still() { shake_all([0, 0]); }
+fn shake_all(v: [u16; 2]) { if let Ok(s) = SLOT.lock() { if let Some((Some(n), _)) = *s { unsafe { XInputSetState(n, &v) }; } } }
+
+fn read() -> (u32, [u8; 4], [u8; 2]) {
+    let (mut b, mut s) = planned(crate::ours::world().began.elapsed().as_secs_f32(), crate::video::shown());
+    let mut p = [0u8; 2];
+    let w = WINDOW.load(Ordering::Relaxed);
+    let front = w == 0 || unsafe { GetForegroundWindow() } == w;
+    // real controllers stay out of runs that follow a plan, and of our title while another window is in front
+    if plan().is_empty() && front { for h in [xbox(), crate::sony::read().map(|(b, s, p)| (b, rested(s), p))].into_iter().flatten() { add(&mut b, &mut s, &mut p, h); } }
+    let key = |k: i32| unsafe { GetAsyncKeyState(k) } < 0;
+    if w != 0 && front && !key(0x12) { // with Alt held the keys are meant for Windows
+        // W A S D walk, I J K L look, arrows choose, Enter: cross, Backspace: circle, E: square, Q: triangle, Tab: options, 1 2: L1 L2, 3 4: R1 R2, F R: the sticks pressed, T: touch pad
+        for (k, to) in [(0x26, 0x10), (0x28, 0x40), (0x25, 0x80), (0x27, 0x20), (0x0d, 0x4000), (0x08, 0x2000), (0x45, 0x8000), (0x51, 0x1000), (0x09, 8), (0x31, 0x400), (0x33, 0x800), (0x54, 0x10_0000), (0x46, 2), (0x52, 4)] { if key(k) { b |= to } }
+        for (k, i) in [(0x32, 0), (0x34, 1)] { if key(k) { p[i] = 255 } }
+        for (less, more, i) in [(0x41, 0x44, 0), (0x57, 0x53, 1), (0x4a, 0x4c, 2), (0x49, 0x4b, 3)] { if key(less) { s[i] = 0 } if key(more) { s[i] = 255 } }
+    }
+    if p[0] > 30 || b & 0x100 != 0 { b |= 0x100; p[0] = p[0].max(255 * (p[0] == 0) as u8); }
+    if p[1] > 30 || b & 0x200 != 0 { b |= 0x200; p[1] = p[1].max(255 * (p[1] == 0) as u8); }
+    (b, s, p)
+}
+
+extern "sysv64" fn done() -> i32 { 0 }
+extern "sysv64" fn open(_user: i32, kind: i32, _index: i32, _with: u64) -> i32 { if kind == 0 { 1 } else { 0x8092_0008u32 as i32 } }
+extern "sysv64" fn state(_h: i32, out: *mut State) -> i32 {
+    let (buttons, sticks, pulls) = read();
+    unsafe { out.write(State { buttons, sticks, pulls, turn: [0.0, 0.0, 0.0, 1.0], push: [0.0, 1.0, 0.0], spin: [0.0; 3], touch: [0; 6], there: 1, time: crate::ours::passed().as_micros() as u64, more: [0; 16], times: 1, room: [0; 15] }) };
+    0
+}
+extern "sysv64" fn info(_h: i32, out: *mut Info) -> i32 { unsafe { out.write(Info { density: 44.86, touch: [1920, 942], dead: [2, 2], kind: 0, times: 1, there: 1, class: 0, room: [0; 8] }) }; 0 }
+extern "sysv64" fn shake(_h: i32, v: *const [u8; 2]) -> i32 { let [a, b] = unsafe { *v }; shake_all([a as u16 * 257, b as u16 * 257]); 0 }
+
+pub fn list(out: &mut HashMap<&'static str, u64>) {
+    macro_rules! add { ($($n:ident $f:expr,)*) => { $(out.insert(stringify!($n), $f as *const () as u64);)* } }
+    add![scePadInit done, scePadOpen open, scePadClose done, scePadReadState state, scePadGetControllerInformation info, scePadSetVibration shake, scePadResetOrientation done, scePadSetAngularVelocityDeadbandState done, scePadSetTiltCorrectionState done,];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+    #[test]
+    fn layouts_as_the_title_reads_them() {
+        assert_eq!((size_of::<State>(), offset_of!(State, turn), offset_of!(State, push), offset_of!(State, touch), offset_of!(State, there), offset_of!(State, time)), (0x78, 0xc, 0x1c, 0x34, 0x4c, 0x50));
+        assert_eq!((size_of::<Info>(), offset_of!(Info, dead), offset_of!(Info, there), offset_of!(Info, class)), (28, 8, 12, 16));
+    }
+    #[test]
+    fn sticks_at_rest_and_pushed() {
+        assert_eq!((stick(0, 0, 0.24), stick(7000, -3000, 0.24), stick(i16::MIN, 0, 0.24), stick(0, i16::MAX, 0.24), stick(0, i16::MIN, 0.24)), ([128; 2], [128; 2], [0, 128], [128, 0], [128, 255]));
+        assert!((130..136).contains(&stick(8800, 0, 0.24)[0]), "it begins gently");
+        assert_eq!((rested([128, 128, 133, 122]), rested([0, 128, 128, 255]), rested([255, 128, 128, 0])), ([128; 4], [0, 128, 128, 255], [255, 128, 128, 0]));
+        let (mut b, mut s, mut p) = (1, [128, 0, 128, 128], [0, 9]);
+        add(&mut b, &mut s, &mut p, (2, [255, 100, 128, 130], [7, 3]));
+        assert_eq!((b, s, p), (3, [255, 0, 128, 130], [7, 9]));
+    }
+    #[test]
+    fn a_plan_of_buttons() {
+        let files = vec![("/a/one.x".to_string(), 100), ("/a/two.x".into(), 150), ("/a/one.x".into(), 200)];
+        let at = |w: &str| { let p = press(w).unwrap(); (0..400).filter(|n| down(&p, 0.0, *n, &files)).collect::<Vec<u64>>() };
+        assert_eq!(at("p7:cross"), [7, 8, 9, 10, 11]);
+        assert_eq!(at("one.x#2+30:up"), [230, 231, 232, 233, 234]);
+        assert_eq!(at("one.x/40<two.x:cross"), [100, 101, 102, 103, 104, 140, 141, 142, 143, 144]);
+        assert_eq!(at("p7:forward*3"), [7, 8, 9]);
+        assert_eq!((press("p7:forward*3").unwrap().stick, press("p7:lookright").unwrap().stick, press("p7:cross*2").unwrap().button), (Some((1, 0)), Some((2, 255)), 0x4000));
+        assert!(at("three.x:cross").is_empty() && press("p7:nothing").is_none());
+        let p = press("5.5:options").unwrap();
+        assert_eq!((down(&p, 5.6, 0, &files), down(&p, 5.7, 0, &files), p.button), (true, false, 8));
+    }
+}

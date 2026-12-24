@@ -1,0 +1,1685 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Draws and compute work on the PC's graphics card: takes the console's registers as they are at a draw and does the same with
+//! Vulkan. Programs go through `shade`, memory is shared, pictures are kept on the card and taken from memory when they changed.
+use crate::{arena, gcn::{self, From, Need, Use}, gfx::{self, at, ok, Gfx}, gpu::{count, took, Regs, Work}, looks::{MORE, MOST}, ours::note, pad::{due, moment, since, Press}, shade::{self, Ask, Stage}, tile::{self, Order}, video::Picture, vk::*};
+use std::{collections::HashSet, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}, Mutex}};
+
+type Res<T> = Result<T, String>;
+/// Tables that are asked many thousand times for each picture: a quick mix of the key is enough, nobody chooses keys against us.
+#[derive(Default, Clone, Copy)]
+struct Mix(u64);
+impl std::hash::Hasher for Mix {
+    fn write(&mut self, b: &[u8]) { let mut c = b.chunks_exact(8); for w in &mut c { self.write_u64(u64::from_le_bytes(w.try_into().unwrap())); } let mut last = [0; 8]; last[..c.remainder().len()].copy_from_slice(c.remainder()); if !c.remainder().is_empty() { self.write_u64(u64::from_le_bytes(last)); } }
+    fn write_u8(&mut self, v: u8) { self.write_u64(v as u64); }
+    fn write_u32(&mut self, v: u32) { self.write_u64(v as u64); }
+    fn write_u64(&mut self, v: u64) { self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+    fn write_usize(&mut self, v: usize) { self.write_u64(v as u64); }
+    fn finish(&self) -> u64 { self.0 ^ self.0 >> 32 }
+}
+type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Mix>>;
+
+/// A picture on the card.
+struct Pic {
+    at: u64, bytes: u64, width: u32, height: u32, depth: u32, layers: u32, levels: u32, format: u32, order: Option<Order>, pitch: u32,
+    image: u64, memory: (u64, u64), views: HashMap<(u32, u32, u32, u32, u32, u32), (u64, u32)>,
+    /// the title draws into it or a program writes it: what is in memory is older
+    drawn: bool,
+    /// a program wrote the memory it stands for
+    stale: bool, looked: u64, sum: u64,
+    /// drawn into since the last wait
+    fresh: u64,
+    /// for depth: the small memory beside it. When the title fills that, all of the depth counts as cleared
+    beside: u64, wipe: bool,
+    /// its memory was filled with this one value and not touched since
+    filled: Option<u32>,
+    /// draws go into it
+    targeted: bool,
+    /// it has more points on the card than the title knows of (`looks`); width and height are the title's
+    big: u8,
+    /// how often in a row its memory was found unchanged, and what a few places of it held: calm ones are looked at whole more seldom
+    calm: u32, few: u64,
+}
+/// For our own upscaling (`upscale`).
+#[derive(Default)]
+struct Up {
+    /// from the title's program that works out movement: depth, movement of things, its numbers; and in which picture
+    moved: Option<(usize, usize, [f32; crate::upscale::MANY], u64)>,
+    /// where the last picture was drawn that menus may come over
+    last: u64,
+    /// the upscaling ran for the picture that is being drawn, and for the one before
+    done: bool, steady: bool, /** in which picture that last came about */ ended: u64,
+    /// which part of a point the camera is moved by
+    n: u32,
+    /// the pictures gathered so far, old and new, and the program
+    kept: Option<([usize; 2], u64)>,
+    /// pictures in their other size, by where they stand for
+    twins: Vec<(u64, usize)>,
+}
+/// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
+struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize> }
+struct Code { /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole }
+struct Bound { module: u64, code: usize, own: u64, pictures: Vec<usize>, known: Known, /** its lamps send rays */ lamps: bool }
+
+/// Memory that waiting work writes, to be found quickly: small pieces by stretches of 256 bytes, others by pages of 4 KB, each with
+/// a chain of the pieces in it; very large ones aside.
+/// In front of it a coarse map with one bit for each 64 KB: most questions end there.
+#[derive(Default)]
+struct Waiting { small: Chains<8>, all: Chains<12>, wide: Vec<(u64, u64)>, coarse: Vec<u64> }
+/// 2^17 bits: 8 GB, then it begins again from the front; two places that share a bit only cost a second look.
+const COARSE: u64 = 1 << 17;
+#[derive(Default)]
+struct Chains<const BY: u32> { list: Vec<(u64, u64, u32)>, first: HashMap<u64, u32> }
+impl<const BY: u32> Chains<BY> {
+    fn add(&mut self, a: u64, n: u64) {
+        for p in a >> BY..=(a + n - 1) >> BY {
+            let e = self.first.entry(p).or_insert(0);
+            if *e != 0 { let x = self.list[*e as usize - 1]; if x.0 <= a && a + n <= x.0 + x.1 { continue; } } // the same again
+            self.list.push((a, n, *e)); *e = self.list.len() as u32;
+        }
+    }
+    fn has(&self, a: u64, n: u64) -> bool {
+        if self.list.is_empty() { return false; }
+        let (from, to) = (a >> BY, (a + n - 1) >> BY);
+        if to - from > self.list.len() as u64 { return self.list.iter().any(|(q, m, _)| a < q + m && *q < a + n); }
+        (from..=to).any(|p| { let mut k = self.first.get(&p).copied().unwrap_or(0); while k != 0 { let (q, m, next) = self.list[k as usize - 1]; if a < q + m && q < a + n { return true; } k = next; } false })
+    }
+}
+impl Waiting {
+    fn add(&mut self, a: u64, n: u64) {
+        if self.coarse.is_empty() { self.coarse = vec![0; COARSE as usize / 64]; }
+        if (1..=0x100_0000).contains(&n) { for b in a >> 16..=(a + n - 1) >> 16 { let b = b % COARSE; self.coarse[b as usize / 64] |= 1 << (b % 64); } }
+        match n { 0 => {} 1..=0x400 => self.small.add(a, n), 0x401..=0x100_0000 => self.all.add(a, n), _ => self.wide.push((a, n)) }
+    }
+    fn has(&self, a: u64, n: u64) -> bool {
+        if n == 0 || self.coarse.is_empty() { return false; }
+        if self.wide.iter().any(|(p, k)| a < p + k && *p < a + n) { return true; }
+        let (from, to) = (a >> 16, (a + n - 1) >> 16);
+        if to - from < 256 && !(from..=to).any(|b| { let b = b % COARSE; self.coarse[b as usize / 64] >> (b % 64) & 1 == 1 }) { return false; }
+        self.small.has(a, n) || self.all.has(a, n)
+    }
+    fn clear(&mut self) { self.small.list.clear(); self.small.first.clear(); self.all.list.clear(); self.all.first.clear(); self.wide.clear(); self.coarse.fill(0); }
+    fn each(&self) -> impl Iterator<Item = (u64, u64)> + '_ { self.small.list.iter().chain(&self.all.list).map(|x| (x.0, x.1)).chain(self.wide.iter().copied()) }
+}
+#[test]
+fn waiting_writes_are_found() {
+    let mut w = Waiting::default();
+    w.add(0x1000, 0x10); w.add(0x1100, 0x2000); w.add(1 << 32, 64 << 20);
+    assert!(w.has(0x100f, 1) && !w.has(0x1010, 0xf0) && w.has(0x1010, 0xf1) && w.has(0x30ff, 4) && !w.has(0x3100, 4) && w.has((1 << 32) + 5, 1));
+    // over an edge of 64 KB, and two places that share a bit of the coarse map
+    w.add(0x1_fff0, 0x20); assert!(w.has(0x2_0000, 4) && w.has(0x1_0000, 0x2_0000) && !w.has(0x2_0010, 4) && !w.has((COARSE << 16) + 0x2_0000, 4));
+    w.clear(); assert!(!w.has(0x1000, 0x3000) && !w.has(0x2_0000, 4));
+    assert!(!Waiting::default().has(0, 8));
+}
+/// What was last set for draws.
+#[derive(Clone, Copy)]
+struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil: [u32; 2], bias: [u32; 3] }
+/// A block of the title's memory of 64 KB, for the mirror on the card.
+#[derive(Clone, Copy, Default)]
+struct Block { sum: u64, few: u64, /** the picture it was last looked at in */ looked: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool }
+const BLOCK: u64 = 1 << 16;
+/// The title's small program that fills memory with four words, by the sum of its words.
+const SISTER: u64 = 0x086e_1caf_bc33_3a51;
+pub struct State {
+    /// our window, when there is one
+    screen: Option<crate::screen::Screen>,
+    g: Gfx, table: &'static [AtomicU32], from: u64,
+    pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, u64>, frame: u64,
+    /// pictures that were replaced by another size, and in which picture of the title
+    gone: Vec<(usize, u64)>,
+    inside: Option<Vec<u32>>, said: HashSet<String>, asked: Option<(Stage, u64)>,
+    shot: Option<(String, Vec<Press>)>,
+    /// memory that compute work writes and that is not finished yet
+    pending: Waiting,
+    /// fills of memory that were put off: from, how much, with what
+    owed: Vec<(u64, u64, u32)>,
+    /// buffers that lie in `near` now
+    copies: HashMap<(u64, u64), (u32, u64)>, /** how often waiting work was written down */ wrote: u64,
+    /// the list `bind` builds a draw's numbers in
+    room: Vec<u32>, /** and the one for `draw`'s key */ key: Vec<u32>,
+    /// the mirror of the title's memory on the card, block by block; and what was found out for a buffer in this picture
+    last: Option<(u64, Set)>, blocks: Vec<Block>, still: HashMap<(u64, u64), (u64, u32, u32, u64)>, turn: u32,
+    /// work since the last time some was handed over
+    since: u32,
+    /// words the card will write as signs, in the order of its work
+    signs: HashMap<u64, u32>,
+    /// signs that are written at the next break: place in the title's memory, and the word
+    later: std::collections::BTreeMap<u64, u32>,
+    /// our own stretch into the window: for which sizes and form, for how many pictures that has held, picture and program
+    stretches: (((u32, u32), (u32, u32), u32), u32, Option<(usize, u64)>),
+    up: Up,
+    /// for rays: what they search, the camera of the picture, and how many corners each list of numbers names
+    rays: crate::rays::Rays, camera: Option<crate::rays::Camera>, /** the depth of this picture's scene */ behind: Option<(usize, u64)>, counted: HashMap<(u64, u32), u32>,
+    /// for BB_STEPS: the number of the step and the targets it draws into
+    step: (u32, Vec<u32>),
+}
+static STATE: Mutex<Option<Result<Box<State>, ()>>> = Mutex::new(None);
+
+fn show_here_once() { println!("{}", std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("bb_port")).skip(2).take(5).map(|l| l.trim()).collect::<Vec<_>>().join(" < ")); }
+/// Sets the card up, which takes seconds: called on its own thread while the title loads its first files.
+pub fn ready() { with(|_| Ok(())); }
+fn with(f: impl FnOnce(&mut State) -> Res<()>) {
+    let mut s = STATE.lock().unwrap();
+    let s = s.get_or_insert_with(|| if std::env::var("BB_DRAW").is_ok_and(|v| v == "0") { Err(()) } else { State::new().map_err(|e| println!("NOTE  no pictures: {e}")) });
+    if let Ok(s) = s { if let Err(e) = f(s) { let what = s.asked.take(); s.say(&match what { Some((w, a)) => format!("{w:?} program {a:x}: {e}"), None => e }); } }
+}
+pub fn work(r: &Regs, w: Work, _name: Option<String>) { let _t = took(match w { Work::Dispatch { .. } => "all of compute", _ => "all of drawing" }); with(|s| {
+    let slow = SLOW_ON.load(Ordering::Relaxed);
+    if slow { s.finish()?; }
+    let began = std::time::Instant::now();
+    s.since += if matches!(w, Work::Dispatch { .. }) { 8 } else { 1 };
+    if s.since > 60 { s.since = 0; s.close(); s.g.send()?; count("handed over in between"); }
+    if CARD_ON.load(Ordering::Relaxed) {
+        s.next()?; s.g.begin()?;
+        let f = s.frame;
+        s.g.mark(|| match w { Work::Dispatch { groups, .. } => format!("{f} compute {:x} groups {groups:?}", r.sh[0x20c]), Work::Draw { count, .. } => format!("{f} pixel {:x} vertex {:x} target {:x} size {:x} depth {:x} corners {} times {}", r.sh[8], r.sh[0x48], r.context[0x318], r.context[0x319], r.context[0x12], count, r.index.instances) });
+    }
+    match w { Work::Dispatch { groups, .. } => s.compute(r, groups, None), Work::Draw { count, first, indexed } => s.draw(r, count, first, indexed) }?;
+    if stepping() { s.stepped(r, &w)?; }
+    if slow { let made = began.elapsed(); s.finish()?; println!("SLOW  {} made {:.2} ms, with the card {:.2} ms: {w:?} pixel {:x} vertex {:x} compute {:x} target {:x} size {:x}", s.frame, made.as_secs_f64() * 1e3, began.elapsed().as_secs_f64() * 1e3, r.sh[8], r.sh[0x48], r.sh[0x20c], r.context[0x318], r.context[0x319]); }
+    Ok(())
+}) }
+/// BB_SLOW=p900, or a moment as in BB_KEYS: from then on each draw is finished on its own and its time is written down.
+static SLOW_ON: AtomicBool = AtomicBool::new(false);
+static CARD_ON: AtomicBool = AtomicBool::new(false);
+/// Whether BB_CARD looks at this picture: then each wait for a word in memory is told as well.
+pub fn watched() -> bool { CARD_ON.load(Ordering::Relaxed) }
+/// BB_CARD=MOMENT: six pictures from there on, how long the card itself takes for each piece.
+fn card_from() -> Option<&'static Press> { static N: std::sync::OnceLock<Option<Press>> = std::sync::OnceLock::new(); N.get_or_init(|| moment(&std::env::var("BB_CARD").ok()?)).as_ref() }
+fn slow_from() -> Option<&'static Press> { static N: std::sync::OnceLock<Option<Press>> = std::sync::OnceLock::new(); N.get_or_init(|| moment(&std::env::var("BB_SLOW").ok()?)).as_ref() }
+fn c_user(r: &Regs) -> Vec<u32> { r.sh[0x240..0x250].to_vec() }
+/// BB_STEPS=moment: of that one picture every target is saved each time the title goes on to another one, with a line for each draw.
+/// From one finished picture to the next, once the moment has come. The screen's clock counts pictures elsewhere, in the middle of one.
+fn stepping() -> bool { STEPS.load(Ordering::Relaxed) == 1 }
+static STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The title has handed over a whole picture.
+pub fn flipped() {
+    // looked up once for each picture: the list of opened files is long
+    SLOW_ON.store(slow_from().is_some_and(|p| since(p).is_some()), Ordering::Relaxed);
+    CARD_ON.store(card_from().is_some_and(|p| since(p).is_some_and(|n| n < 6)), Ordering::Relaxed);
+    // BB_ALL=moment: every large picture that draws go into, as it stands on the card at that moment, once
+    static ALL: std::sync::OnceLock<Option<Press>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ALL.get_or_init(|| moment(&std::env::var("BB_ALL").ok()?)).as_ref().is_some_and(|p| since(p).is_some()) && !DONE.swap(true, Ordering::Relaxed) {
+        if let Some(Ok(s)) = &mut *STATE.lock().unwrap() {
+            let folder = s.shot.as_ref().map_or("logs".into(), |s| s.0.clone());
+            let list: Vec<usize> = (0..s.pics.len()).filter(|k| { let p = &s.pics[*k]; p.targeted && p.at > 1 && p.width >= 640 }).collect();
+            for k in list { let (at, w, h, f) = { let p = &s.pics[k]; (p.at, p.width, p.height, p.format) }; if let Err(e) = s.save(k, &format!("{folder}/all{k:04}_{at:x}_{w}x{h}_{f}.png")) { println!("ALL   not saved: {e}"); } }
+        }
+    }
+    match STEPS.load(Ordering::Relaxed) { 0 if steps_at().is_some_and(|p| since(p).is_some()) => STEPS.store(1, Ordering::Relaxed), 1 => STEPS.store(2, Ordering::Relaxed), _ => {} }
+}
+fn steps_at() -> Option<&'static Press> { static N: std::sync::OnceLock<Option<Press>> = std::sync::OnceLock::new(); N.get_or_init(|| moment(&std::env::var("BB_STEPS").ok()?)).as_ref() }
+/// Comes back when everything so far is done and its results are in the title's memory.
+pub fn finish() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if let Err(e) = s.finish() { s.say(&e); } } }
+/// The same, and counts for the report why it was needed, if there was anything to wait for.
+pub fn finish_for(why: &'static str) { if STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open)) { count(why); let _t = took(why); finish(); return; } finish(); }
+/// Words to be written when all work so far is done. While work waits to be sent, the card writes them itself, in order, and
+/// nobody has to stop for it. `false`: nothing waits, or it cannot be done so; the caller finishes and writes.
+pub fn sign(at: u64, words: &[u32]) -> bool {
+    let mut s = STATE.lock().unwrap();
+    let Some(Ok(s)) = &mut *s else { return false };
+    if !s.g.open || at % 4 != 0 || words.is_empty() || words.len() > 64 { return false; }
+    let n = 4 * words.len() as u64;
+    let Some(place) = s.there(at, n) else { return false };
+    // drawing need not stop for it: they are written together at the next break
+    for (k, w) in words.iter().enumerate() { s.later.insert(place + 4 * k as u64, *w); s.signs.insert(at + 4 * k as u64, *w); }
+    s.writes(at, n);
+    s.touched(at, n);
+    count("signs written by the card");
+    true
+}
+/// What a word will be once the work that waits to be sent is done, if that work writes it as a sign.
+pub fn signed(at: u64) -> Option<u32> { if let Some(Ok(s)) = &*STATE.lock().unwrap() { s.signs.get(&at).copied() } else { None } }
+/// Someone outside is about to read or write there.
+pub fn wanted(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if let Err(e) = s.settle(at, n) { s.say(&e); } } }
+/// A copy, or one word written all over, in the order of the card's work. False when nothing waits or it cannot be done so: the caller finishes and does it.
+pub fn carry(from: u64, to: u64, n: u64) -> bool { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.g.open && s.carry(&[(from, to, n)]).unwrap_or(false) } else { false } }
+pub fn blank(to: u64, n: u64, word: u32) -> bool { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.g.open && to % 4 == 0 && n % 4 == 0 && n > 0 && s.blank(to, n, word).unwrap_or(false) } else { false } }
+/// Compute work whose size work before it writes: the card reads it itself. False when that cannot be done so.
+pub fn measured(r: &Regs, at: u64) -> bool {
+    let mut done = false;
+    with(|s| {
+        let Some(p) = s.there(at, 12).filter(|_| at % 4 == 0) else { return Ok(()) };
+        let a = ((r.sh[0x20c] as u64) << 8 | (r.sh[0x20d] as u64 & 0xff) << 40) & 0xff_ffff_ffff;
+        // the title's small programs for memory are done in another way, and that needs the size
+        if [(12, 0x80fc_c2ca_35a7_6c37), (19, 0xa0ab_731e_a857_a3ac), (13, SISTER), (26, 0x7692_4985_57c1_5fea)].iter().any(|(n, h)| s.sum(a, *n) == *h) || stepping() { return Ok(()); }
+        done = true;
+        count("compute work whose size the card made");
+        s.since += 8;
+        s.compute(r, [1; 3], Some(p))
+    });
+    done
+}
+/// Whether waiting work may still write there.
+pub fn writing(at: u64, n: u64) -> bool { STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open && (s.busy(at, n) || s.signs.keys().any(|k| *k >= at && *k < at + n)))) }
+/// For a look: what waiting work writes there.
+pub fn writer(at: u64) -> String { STATE.lock().unwrap().as_ref().and_then(|s| s.as_ref().ok()).map_or(String::new(), |s| format!("{:x?} of {}", s.pending.each().filter(|p| p.0 <= at && at < p.0 + p.1).collect::<Vec<_>>(), s.pending.each().count())) }
+/// Finishes only if waiting work may still write there.
+pub fn finish_if(at: u64, n: u64, why: &'static str) { if writing(at, n) { finish_for(why); } }
+/// The title's memory was changed by a copy.
+pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.touched(at, n); } }
+pub fn show(p: Picture) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; s.spare(); if let Err(e) = s.shoot(p.at) { s.say(&e); } if let Err(e) = s.present(&p) { s.say(&e); } } }
+
+/// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
+fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
+    let f = |v: [u32; 6], n: u32| Some((match number { 0 => v[0], 1 | 6 => v[1], 4 => v[2], 5 => v[3], 7 => v[4], 9 => v[5], _ => return None }, n, 1)).filter(|x| x.0 != 0);
+    let b = |a: u32, c: u32, n: u32| Some((if number == 9 { c } else { a }, n, 4));
+    match data {
+        1 => f([FORMAT_R8_UNORM, FORMAT_R8_SNORM, FORMAT_R8_UINT, FORMAT_R8_SINT, 0, FORMAT_R8_SRGB], 1),
+        2 => f([FORMAT_R16_UNORM, FORMAT_R16_SNORM, FORMAT_R16_UINT, FORMAT_R16_SINT, FORMAT_R16_SFLOAT, 0], 2),
+        3 => f([FORMAT_R8G8_UNORM, FORMAT_R8G8_SNORM, FORMAT_R8G8_UINT, FORMAT_R8G8_SINT, 0, FORMAT_R8G8_SRGB], 2),
+        4 => f([0, 0, FORMAT_R32_UINT, FORMAT_R32_SINT, FORMAT_R32_SFLOAT, 0], 4),
+        5 => f([FORMAT_R16G16_UNORM, FORMAT_R16G16_SNORM, FORMAT_R16G16_UINT, FORMAT_R16G16_SINT, FORMAT_R16G16_SFLOAT, 0], 4),
+        6 | 7 => Some((FORMAT_B10G11R11_UFLOAT_PACK32, 4, 1)),
+        8 | 9 => f([FORMAT_A2B10G10R10_UNORM_PACK32, FORMAT_A2B10G10R10_SNORM_PACK32, FORMAT_A2B10G10R10_UINT_PACK32, 0, 0, 0], 4),
+        10 => f([FORMAT_R8G8B8A8_UNORM, FORMAT_R8G8B8A8_SNORM, FORMAT_R8G8B8A8_UINT, FORMAT_R8G8B8A8_SINT, 0, FORMAT_R8G8B8A8_SRGB], 4),
+        11 => f([0, 0, FORMAT_R32G32_UINT, FORMAT_R32G32_SINT, FORMAT_R32G32_SFLOAT, 0], 8),
+        12 => f([FORMAT_R16G16B16A16_UNORM, FORMAT_R16G16B16A16_SNORM, FORMAT_R16G16B16A16_UINT, FORMAT_R16G16B16A16_SINT, FORMAT_R16G16B16A16_SFLOAT, 0], 8),
+        14 => f([0, 0, FORMAT_R32G32B32A32_UINT, FORMAT_R32G32B32A32_SINT, FORMAT_R32G32B32A32_SFLOAT, 0], 16),
+        16 => Some((FORMAT_B5G6R5_UNORM_PACK16, 2, 1)), 17 => Some((FORMAT_A1R5G5B5_UNORM_PACK16, 2, 1)),
+        34 => Some((FORMAT_E5B9G9R9_UFLOAT_PACK32, 4, 1)),
+        35 => b(FORMAT_BC1_RGBA_UNORM_BLOCK, FORMAT_BC1_RGBA_SRGB_BLOCK, 8), 36 => b(FORMAT_BC2_UNORM_BLOCK, FORMAT_BC2_SRGB_BLOCK, 16), 37 => b(FORMAT_BC3_UNORM_BLOCK, FORMAT_BC3_SRGB_BLOCK, 16),
+        38 => Some((if number == 1 { FORMAT_BC4_SNORM_BLOCK } else { FORMAT_BC4_UNORM_BLOCK }, 8, 4)), 39 => Some((if number == 1 { FORMAT_BC5_SNORM_BLOCK } else { FORMAT_BC5_UNORM_BLOCK }, 16, 4)),
+        40 => Some((if number == 1 { FORMAT_BC6H_SFLOAT_BLOCK } else { FORMAT_BC6H_UFLOAT_BLOCK }, 16, 4)), 41 => b(FORMAT_BC7_UNORM_BLOCK, FORMAT_BC7_SRGB_BLOCK, 16),
+        _ => None,
+    }
+}
+/// The size on the card of a picture the title knows as so large.
+fn points(w: u32, h: u32, big: u8) -> (u32, u32) { if big > 0 { crate::looks::larger(w, h, big) } else { (w, h) } }
+fn wants_more(w: u32, h: u32) -> bool { crate::looks::more() && crate::looks::of_screen(w, h) }
+fn pressed(f: u32) -> bool { (FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&f) }
+fn kind_of(number: u32) -> u32 { match number { 4 => 1, 5 => 2, _ => 0 } }
+fn fl(v: u32) -> f32 { f32::from_bits(v) }
+
+/// What a picture's description says.
+struct Told { at: u64, data: u32, number: u32, width: u32, height: u32, depth: u32, layers: u32, base_layer: u32, base: u32, levels: u32, all_levels: u32, pitch: u32, mode: u32, ty: u32, choice: u32 }
+fn told(d: &[u32]) -> Told {
+    let ty = d[3] >> 28;
+    let (last, first) = (d[5] >> 13 & 0x1fff, d[5] & 0x1fff);
+    // some surroundings of six sides name 36 as their number of layers, but the next picture lies right after the sixth
+    let last = if ty == 11 && first == 0 && last == 35 { count("surroundings with 36 layers taken as 6"); 5 } else { last };
+    let many = matches!(ty, 11 | 12 | 13);
+    let (b, l) = (d[3] >> 12 & 15, d[3] >> 16 & 15);
+    Told { at: ((d[1] as u64 & 0xff) << 32 | d[0] as u64) << 8 & 0xff_ffff_ffff, data: d[1] >> 20 & 63, number: d[1] >> 26 & 15, width: (d[2] & 0x3fff) + 1, height: if ty == 8 || ty == 12 { 1 } else { (d[2] >> 14 & 0x3fff) + 1 }, depth: if ty == 10 { (d[4] & 0x1fff) + 1 } else { 1 },
+        layers: if many { last.max(first) + 1 } else { 1 }, base_layer: if many { first } else { 0 }, base: b, levels: l.max(b) - b + 1, all_levels: l.max(b) + 1, pitch: (d[4] >> 13 & 0x3fff) + 1, mode: d[3] >> 20 & 31, ty, choice: d[3] & 0xfff }
+}
+
+impl State {
+    fn new() -> Res<Box<State>> {
+        let (table, view, from) = { let a = arena::arena().lock().unwrap(); let (t, v) = a.for_card(); (t, v, a.from) };
+        if view == 0 { return Err("Windows shows the title's memory only once".into()); }
+        shade::FIRST.store((from >> shade::TABLE_SHIFT) as u32, Ordering::Relaxed);
+        let began = std::time::Instant::now();
+        let g = Gfx::new((view, arena::WHOLE), (table.as_ptr() as u64, table.len() as u64 * 4))?;
+        println!("      the graphics card is ready; that took {:.1} s", began.elapsed().as_secs_f32());
+        let shot = std::env::var("BB_SHOT").ok().map(|f| { let _ = std::fs::create_dir_all(&f); let t: Vec<Press> = std::env::var("BB_SHOTS").unwrap_or_else(|_| "10 60 120 200 300 400 500".into()).split_whitespace().filter_map(|x| moment(&if x.parse::<u64>().is_ok() { format!("p{x}") } else { x.into() })).collect(); (f, t) });
+        let window = crate::pad::WINDOW.load(Ordering::Relaxed);
+        let screen = if window != 0 { Some(crate::screen::Screen::new(&g, window)?) } else { None };
+        let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
+        Ok(Box::new(State { screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+    }
+    fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
+
+    /// Where an address lies in the block, and whether it is there at all.
+    fn place(&self, a: u64) -> Option<u64> { let p = self.table.get((a.checked_sub(self.from)? / 0x4000) as usize)?.load(Ordering::Acquire); (p < arena::NOWHERE).then(|| p as u64 * 0x4000 + a % 0x4000) }
+    /// Whether all of it is there, one after the other.
+    fn there(&self, a: u64, n: u64) -> Option<u64> { let first = self.place(a)?; let mut k = 0x4000 - a % 0x4000; while k < n { if self.place(a + k)? != first + k { return None; } k += 0x4000; } Some(first) }
+    fn word(&self, a: u64) -> u32 {
+        if a & 3 != 0 { return 0; }
+        match self.place(a & 0xff_ffff_ffff) { Some(p) => unsafe { ((self.g.title.seen + p) as *const u32).read_volatile() }, None => 0 }
+    }
+    /// The same for words one after the other: where they lie is looked up once for each stretch of 16 KB.
+    fn words(&self, a: u64, to: &mut [u32]) {
+        if a & 3 != 0 { to.fill(0); return; }
+        let mut k = 0;
+        while k < to.len() {
+            let x = (a + 4 * k as u64) & 0xff_ffff_ffff;
+            let n = (((0x4000 - x % 0x4000) / 4) as usize).min(to.len() - k);
+            match self.place(x) { Some(p) => for (i, w) in to[k..k + n].iter_mut().enumerate() { *w = unsafe { ((self.g.title.seen + p) as *const u32).add(i).read_volatile() } }, None => to[k..k + n].fill(0) }
+            k += n;
+        }
+    }
+    fn part(&self, a: u64, n: u64) -> Option<&'static [u8]> { let p = self.there(a, n)?; Some(unsafe { std::slice::from_raw_parts((self.g.title.seen + p) as *const u8, n as usize) }) }
+
+    /// Ends a stretch of draws, and writes the signs that waited for that.
+    fn close(&mut self) {
+        let inside = self.inside.take().is_some();
+        if inside { unsafe { (self.g.c.cmd_end_rendering)(self.g.commands) }; }
+        if inside || !self.later.is_empty() { self.g.barrier(); }
+        if self.later.is_empty() { return; }
+        let mut run: (u64, Vec<u32>) = (0, vec![]);
+        let write = |run: &(u64, Vec<u32>)| if !run.1.is_empty() { unsafe { (self.g.c.cmd_update_buffer)(self.g.commands, self.g.title.buffer, run.0, 4 * run.1.len() as u64, run.1.as_ptr() as *const _) } };
+        for (at, w) in std::mem::take(&mut self.later) {
+            if run.0 + 4 * run.1.len() as u64 != at || run.1.len() == 16384 { write(&run); run = (at, vec![]); }
+            run.1.push(w);
+        }
+        write(&run);
+        self.g.barrier();
+    }
+    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.since = 0; self.pending.clear(); self.signs.clear(); self.sweep(); Ok(()) }
+    /// The card is done with everything: replaced pictures go. A draw in the making may still name those of this picture, so they stay a little.
+    /// Long sessions: when pictures take much of the card, those that only stand for memory and were not used for 20 seconds go.
+    /// They are read again from there if they are needed. BB_KEEP=600: already from so many MB on, and after 2 seconds, for tests.
+    fn spare(&mut self) {
+        if self.frame % 32 != 0 { return; }
+        static LESS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let (most, age) = match LESS.get_or_init(|| std::env::var("BB_KEEP").ok()?.parse().ok()) { Some(mb) => (mb << 20, 60), None => (6 << 30, 600) };
+        if self.g.held < most && self.g.places() < gfx::IMAGES / 2 { return; }
+        let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.looked + age < self.frame }).collect();
+        for p in old { self.replaced(p); count("pictures given back unused"); }
+    }
+    fn sweep(&mut self) {
+        let frame = self.frame;
+        let (old, young): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone).into_iter().partition(|g| g.1 + 1 < frame);
+        self.gone = young;
+        for (p, _) in old {
+            let x = &mut self.pics[p];
+            let views = std::mem::take(&mut x.views);
+            self.g.drop_image((std::mem::take(&mut x.image), x.memory.0, x.memory.1), views.into_iter().map(|(k, (v, n))| (v, (k.1 != 99).then_some((if k.1 >> 8 & 1 == 1 { 2 } else { 0 }, n)))));
+            count("replaced pictures given back");
+        }
+    }
+    /// Before a draw: our own numbers may only be written over when the card is done with them, and never within a draw.
+    fn next(&mut self) -> Res<()> { if self.g.full() { self.finish()?; } if !self.g.open { self.g.used = 0; self.g.used_near = 0; self.copies.clear(); } Ok(()) }
+    /// Fills that were put off, now that someone wants to read or change a part of that memory.
+    fn settle(&mut self, a: u64, n: u64) -> Res<()> {
+        while let Some(i) = self.owed.iter().position(|o| a < o.0 + o.1 && o.0 < a + n) {
+            let (to, n, word) = self.owed.swap_remove(i);
+            let Some(place) = self.there(to, n) else { continue };
+            self.close();
+            self.g.begin()?;
+            self.g.barrier();
+            unsafe { (self.g.c.cmd_fill_buffer)(self.g.commands, self.g.title.buffer, place, n, word) };
+            self.g.barrier();
+            self.writes(to, n);
+            count("fills caught up");
+        }
+        Ok(())
+    }
+    /// A copy of a buffer in the card's own memory: where in `near`. One for each stretch of work; nothing when the card itself still writes it.
+    fn near(&mut self, a: u64, n: u64) -> Option<u32> {
+        if a & 3 != 0 { return None; }
+        let had = self.copies.get(&(a, n)).copied();
+        if let Some((p, w)) = had { if w == self.wrote { return Some(p); } }
+        if self.busy(a, n) { return None; }
+        if let Some((p, _)) = had { self.copies.insert((a, n), (p, self.wrote)); return Some(p); }
+        let from = self.part(a, n)?;
+        let p = self.g.room_near(n + 32)?;
+        unsafe { let to = (self.g.near.seen + p) as *mut u8; std::ptr::copy_nonoverlapping(from.as_ptr(), to, n as usize); std::ptr::write_bytes(to.add(n as usize), 0, 32); }
+        count("buffers copied to the card"); if n > 4096 { count("of these larger than 4 KB"); }
+        self.copies.insert((a, n), (p as u32, self.wrote)); Some(p as u32)
+    }
+    /// Where a buffer lies for the card when it is in one piece: in the mirror on the card if all of it stays the same, else in the title's memory.
+    /// (offset, whether in the mirror)
+    fn still(&mut self, a: u64, n: u64) -> Option<(u64, bool)> {
+        if a & 3 != 0 || n == 0 || n > 512 << 20 { return None; }
+        let changes = arena::CHANGES.load(Ordering::Acquire);
+        let place = match self.still.get(&(a, n)) {
+            Some((frame, c, turn, p)) if *c == changes => { if *frame == self.frame && *turn == self.turn { return Some((p >> 1, p & 1 == 1)); } p >> 1 }
+            _ => self.there(a, n)?,
+        };
+        let mut all = !self.blocks.is_empty() && !self.busy(a, n);
+        if all {
+            let (first, last) = (place / BLOCK, (place + n - 1) / BLOCK);
+            let mut new: Vec<(u64, u64)> = vec![];
+            for b in first..=last { match self.block(b) { None => all = false, Some(false) => {} Some(true) => match new.last_mut() { Some(x) if x.1 == b => x.1 += 1, _ => new.push((b, b + 1)) } } }
+            if !new.is_empty() {
+                self.close(); self.g.begin().ok()?; self.g.barrier();
+                self.counted.retain(|(p, n), _| new.iter().all(|(from, to)| p + (n >> 1) as u64 * 4 <= from * BLOCK || *p >= to * BLOCK));
+                for (from, to) in new {
+                    let c = BufferCopy { src_offset: from * BLOCK, dst_offset: from * BLOCK, size: (to - from) * BLOCK };
+                    unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.still.buffer, 1, &c) };
+                    crate::gpu::add("blocks copied to the mirror", to - from);
+                }
+                self.g.barrier();
+            }
+        }
+        self.still.insert((a, n), (self.frame, changes, self.turn, place << 1 | all as u64));
+        Some((place, all))
+    }
+    /// Whether the mirror has this block: no, yes, or yes once it is copied now.
+    fn block(&mut self, b: u64) -> Option<bool> {
+        let frame = self.frame + 1;
+        let x = self.blocks.get_mut(b as usize)?;
+        if x.looked == frame { return x.there.then_some(false); }
+        x.looked = frame;
+        if x.rest > 0 { x.rest -= 1; return None; }
+        let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) };
+        let few = (0..8).fold(1u64, |h, k| { let at = k * 8192 + (k * 1160 & 0x1ff8); (h ^ u64::from_le_bytes(m[at..at + 8].try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23) });
+        // still for long: only a few places are looked at each time, all of it every 32nd time
+        if x.there && x.calm > 16 && x.few == few && (frame + b) % 32 != 0 { return Some(false); }
+        let sum = quick(m);
+        if sum == x.sum {
+            (x.calm, x.few) = (x.calm.saturating_add(1), few);
+            if x.there { return Some(false); }
+            if x.calm < 2 { return None; }
+            (x.there, x.changed) = (true, 0);
+            return Some(true);
+        }
+        if x.sum != 0 { x.changed = (x.changed + 1).min(6); if x.changed > 2 { x.rest = 1 << x.changed; } }
+        (x.sum, x.few, x.calm, x.there) = (sum, few, 0, false);
+        None
+    }
+    /// The first picture at this address that fits.
+    fn find(&self, a: u64, fits: impl Fn(&Pic) -> bool) -> Option<usize> { self.by.get(&a)?.iter().copied().find(|k| fits(&self.pics[*k])) }
+    /// A picture was replaced: it stays for what already uses it, but is found no more.
+    fn replaced(&mut self, p: usize) { let (a, n) = (self.pics[p].at, self.pics[p].bytes); if n > 0 { for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get_mut(&page) { l.retain(|k| *k != p); } } } let a = std::mem::replace(&mut self.pics[p].at, 1); if let Some(l) = self.by.get_mut(&a) { l.retain(|k| *k != p); } self.gone.push((p, self.frame)); }
+    /// Whether work that is not finished yet may write there.
+    fn busy(&self, a: u64, n: u64) -> bool {
+        self.pending.has(a, n)
+    }
+    /// Remembers that waiting work writes there.
+    fn writes(&mut self, a: u64, n: u64) {
+        self.pending.add(a, n); self.wrote += 1;
+        // what the card writes is not in the mirror
+        if n <= 64 << 20 && !self.blocks.is_empty() { if let Some(p) = self.there(a, n.max(1)) { for b in p / BLOCK..=(p + n.max(1) - 1) / BLOCK { if let Some(x) = self.blocks.get_mut(b as usize) { if x.there { self.turn += 1; } (x.there, x.calm, x.sum, x.rest) = (false, 0, 0, 1); } } } }
+    }
+    /// Memory was written: pictures that stand for it are taken from there again.
+    fn touched(&mut self, a: u64, n: u64) {
+        for k in self.pics_over(a, n) { let p = &mut self.pics[k]; p.stale = true; p.drawn = false; p.filled = None; }
+        for k in &self.besides { let p = &mut self.pics[*k]; if p.beside != 0 && a <= p.beside && p.beside < a + n { p.wipe = true; } }
+    }
+    /// The pictures that lie over a stretch of memory, in the order they were made.
+    fn pics_over(&self, a: u64, n: u64) -> Vec<usize> {
+        let mut o = vec![];
+        if n == 0 { return o; }
+        for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get(&page) { o.extend(l.iter().copied().filter(|k| { let p = &self.pics[*k]; a < p.at + p.bytes && p.at < a + n })); } }
+        o.sort_unstable(); o.dedup(); o
+    }
+
+    // ---- programs
+    fn code(&mut self, a: u64, stage: Stage, user: &[u32]) -> Res<(u64, u64)> {
+        // the part that fetches vertices belongs to the program
+        let fetch = if stage == Stage::Vertex { user[0] as u64 | (user[1] as u64 & 0xff) << 32 } else { 0 };
+        let same = |s: &State, c: &Code| c.words.iter().all(|(a, w)| w.iter().enumerate().all(|(k, v)| s.word(a + 4 * k as u64) == *v));
+        for key in [(a, 0), (a, fetch)] { if let Some(c) = self.codes.get(&key) { if c.seen == self.frame { return Ok(key); } if same(self, c) { let f = self.frame; self.codes.get_mut(&key).unwrap().seen = f; return Ok(key); } self.codes.remove(&key); } }
+        let called = std::cell::Cell::new(0);
+        let ins = shade::whole(|x| self.word(x), a, |r| { let v = user.get(r as usize)?; let h = user.get(r as usize + 1)?; let x = *v as u64 | (*h as u64 & 0xff) << 32; called.set(x); Some(x & !3) })?;
+        let (needs, which, fixed) = gcn::needs(&ins);
+        let writes = ins.iter().zip(&which).filter(|(n, _)| matches!(n.what, gcn::Do::Buffer(4..=7 | 24..=64) | gcn::Do::Typed(4..=7))).map(|(_, w)| w[0]).collect();
+        let long = |s: &State, a: u64| -> Vec<u32> { let n = gcn::read(|i| s.word(a + 4 * i as u64)).map_or(0, |c| c.last().unwrap().place + 1); (0..n as u64).map(|k| s.word(a + 4 * k)).collect() };
+        let mut words = vec![(a, long(self, a))];
+        if called.get() != 0 { words.push((called.get() & !3, long(self, called.get() & !3))); }
+        if let Ok(f) = std::env::var("BB_LOOK") { let _ = std::fs::create_dir_all(&f); for (a, w) in &words { let _ = std::fs::write(format!("{f}/{stage:?}_{a:x}.bin"), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()); } }
+        let key = (a, if called.get() != 0 { fetch } else { 0 });
+        let runs = needs.iter().map(|n: &Need| match &n.from[0] { From::Memory(b, off) if n.from.iter().enumerate().all(|(i, f)| matches!(f, From::Memory(c, o) if c == b && *o == off + 4 * i as u32)) => Some(*off), _ => None }).collect();
+        let number = self.codes.len() + self.pipes.len() * 1000;
+        let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, _ => Known::Other };
+        self.codes.insert(key, Code { known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins, which, facts: Arc::new(Facts { needs, runs, fixed, writes }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
+        Ok(key)
+    }
+
+    /// Gets a program ready: finds all it uses, translates it when it is new, and writes our numbers for it.
+    fn bind(&mut self, a: u64, user: &[u32], mut ask: Ask) -> Res<(Bound, (u64, u64))> {
+        self.asked = Some((ask.stage, a));
+        let key = self.code(a, ask.stage, user)?;
+        // nothing is changed for a program that then does not run
+        if self.codes[&key].hopeless { return Err("cannot be translated yet".into()); }
+        if ask.stage == Stage::Pixel { ask.record &= self.codes[&key].lamps; }
+        let lamps = ask.stage == Stage::Pixel && ask.record;
+        let facts = self.codes[&key].facts.clone();
+        let Facts { needs, runs, fixed, writes } = &*facts;
+        // the same list is used again and again: nothing is asked of Windows for each draw
+        let (mut own, mut pictures) = (std::mem::take(&mut self.room), Vec::with_capacity(needs.len()));
+        own.clear(); own.resize(16 + 2 * needs.len(), 0);
+        ask.forms.reserve_exact(needs.len());
+        for (k, v) in user.iter().take(16).enumerate() { own[k] = *v; }
+        let mut close = vec![]; // numbers that say where a copy lies
+        for (k, n) in needs.iter().enumerate() {
+            let get = |f: &From| gcn::value(f, user, &|a| self.word(a));
+            let mut d = [0u32; 8];
+            let mut known = 0;
+            if let (Some(off), From::Memory(b, _)) = (runs[k], &n.from[0]) {
+                // all its words stand one after the other: the way there is followed once
+                if let (Some(lo), Some(hi)) = (get(&b.0), get(&b.1)) { let at = (((hi & b.2) as u64) << 32 | lo as u64 & !3) + off as u64; self.words(at, &mut d[..n.from.len()]); known = n.from.len(); }
+            } else { for (w, f) in d.iter_mut().zip(&n.from) { match get(f) { Some(v) => *w = v, None => break } known += 1; } }
+            if known < n.from.len() { if n.kind != Use::Buffer && known >= 4 { d[4..].fill(0); } else { return Err(format!("a {:?} whose description cannot be found before the program runs", n.kind)); } }
+            match n.kind {
+                Use::Buffer => { if !self.owed.is_empty() { self.settle((d[1] as u64 & 0xff) << 32 | d[0] as u64, (d[2] as u64 * (d[1] >> 16 & 0x3fff).max(1) as u64).max(1))?; } ask.forms.push(d[3] & 0x7_ffff | (d[3] >> 19 & 15) << 19 | (d[1] >> 31) << 31);
+                    // tables that every point reads, such as lights: once over the slow way, not millions of times
+                    let size = d[2] as u64 * match d[1] >> 16 & 0x3fff { 0 => 1, s => s as u64 };
+                    if ask.stage == Stage::Pixel && (1..=128 << 10).contains(&size) && !writes.contains(&k) {
+                        if let Some(p) = self.near((d[1] as u64 & 0xff) << 32 | d[0] as u64, size) { *ask.forms.last_mut().unwrap() |= 1 << 23; own[16 + k] = p; close.push(16 + k); }
+                    } else if size > 0 && !writes.contains(&k) {
+                        if let Some((p, mirror)) = self.still((d[1] as u64 & 0xff) << 32 | d[0] as u64, size) {
+                            *ask.forms.last_mut().unwrap() |= 1 << 24;
+                            let p = p + if mirror { self.g.still.card } else { self.g.title.card };
+                            (own[16 + k], own[16 + needs.len() + k]) = (p as u32, (p >> 32) as u32);
+                        }
+                    } }
+                Use::Sampler => { ask.forms.push(0); own[16 + k] = self.sampler([d[0], d[1], d[2], d[3]])?; }
+                Use::Image | Use::Store => {
+                    let t = told(&d);
+                    let steps = stepping();
+                    if t.at == 0 { ask.forms.push(9); own[16 + k] = self.empty()?; continue; }
+                    let known = self.pics.len();
+                    let (p, slot, kind) = self.picture(&t, n.kind == Use::Store)?;
+                    if steps { let x = &self.pics[p]; println!("STEP    {:?} reads {k}: {:x} {}x{} form {}/{} type {} order {:?} parts {:o} levels {}..{} -> picture {p}{} form {} {}{}", ask.stage, t.at, t.width, t.height, t.data, t.number, t.ty, tile::order(t.mode), t.choice, t.base, t.all_levels, if p >= known { " (new)" } else { "" }, x.format, if x.drawn { "drawn" } else { "from memory" }, if x.sum == 1 { ", empty" } else { "" }); }
+                    ask.forms.push(t.ty | kind << 4 | self.pics[p].big as u32 * shade::BIG);
+                    own[16 + k] = slot;
+                    pictures.push(p);
+                }
+            }
+        }
+        // the title's place for reflections, if it has none of its own there
+        if self.codes[&key].known == Known::First && needs.len() > crate::rays::SLOT && pictures.len() > 6 && self.pics[pictures[6]].width == 1 {
+            if let Some(out) = self.rays.mirror.as_ref().filter(|m| m.ready == self.frame).map(|m| m.out[0]) { own[16 + crate::rays::SLOT] = self.view(out, FORMAT_R16G16B16A16_SFLOAT, 9, 0xfac, 0, 0, 1, false)?.1; }
+        }
+        // words it loads from fixed places: read here, once, and not by each point over the slow way to the title's memory
+        let from = own.len();
+        let mut late = false;
+        for f in fixed {
+            let get = |f: &From| gcn::value(f, user, &|a| self.word(a));
+            let (Some(lo), Some(hi)) = (get(&f.base.0), get(&f.base.1)) else { return Err("a load whose place cannot be found".into()) };
+            let at = (((hi & f.base.2) as u64) << 32 | lo as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
+            late |= self.busy(at, 4 * f.words as u64);
+            own.resize(from + (f.slot + f.words) as usize, 0);
+            self.words(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
+        }
+        // BB_GIVEN=program: what one program is given, each time that changes
+        static GIVEN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let follow = *GIVEN.get_or_init(|| std::env::var("BB_GIVEN").ok().and_then(|v| u64::from_str_radix(&v, 16).ok())) == Some(a);
+        if follow || ask.stage == Stage::Pixel && stepping() {
+            let all: Vec<String> = fixed.iter().filter(|f| f.base.2 == 0xffff || !follow || f.words < 16).map(|f| format!("{:x}:{:?}", f.off / 4, (0..f.words).map(|k| fl(own[from + (f.slot + k) as usize])).collect::<Vec<_>>())).collect();
+            let line = format!("{:?} {a:x} is given {}{}", ask.stage, all.join(" "), if late { " (before the card made them)" } else { "" });
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            let mut last = LAST.lock().unwrap();
+            // BB_PEEK="5465ed0 6ac 944": numbers of the title behind a pointer in its first program, beside each such line
+            let peek = std::env::var("BB_PEEK").ok().filter(|_| follow).map(|v| { let n: Vec<u64> = v.split_whitespace().filter_map(|x| u64::from_str_radix(x, 16).ok()).collect(); let b = crate::ours::world().linked.modules[0].block.base;
+                n.split_first().map_or(vec![], |(p, r)| { let o = unsafe { ((b + p) as *const u64).read_volatile() }; if o < 0x1_0000 { vec![] } else { r.iter().map(|k| { let w = unsafe { ((o + k) as *const u32).read_volatile() }; format!("{k:x}={}/{w:x}", fl(w)) }).collect() } }) });
+            let line = format!("{line} {}", peek.unwrap_or_default().join(" "));
+            if !follow || *last != line { println!("STEP    picture {}: {line}", crate::video::shown()); *last = line; }
+        }
+        if late {
+            // work before this one writes them. One wait serves the hundreds of draws that use the same settings
+            count("waits: for settings the card makes"); self.finish()?;
+            for f in fixed {
+                let get = |f: &From| gcn::value(f, user, &|a| self.word(a)).unwrap_or(0);
+                let at = (((get(&f.base.1) & f.base.2) as u64) << 32 | get(&f.base.0) as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
+                self.words(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
+            }
+        }
+        let c = self.codes.get_mut(&key).unwrap();
+        let module = if let Some(m) = c.made.get(&ask) { *m } else {
+            count("programs made");
+            let _t = took("making programs");
+            let r = shade::make(&c.ins, &c.which, &ask);
+            let m = match r {
+                Ok(s) => { if let Ok(f) = std::env::var("BB_LOOK") { let _ = std::fs::write(format!("{f}/{:?}_{a:x}_{}.spv", ask.stage, c.made.len()), s.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()); }
+                    for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } Some(self.g.program(&s.words)?) }
+                Err(e) => { c.made.insert(ask, None); c.hopeless = true; return Err(e); }
+            };
+            c.made.insert(ask, m); m
+        };
+        let module = module.ok_or("cannot be translated yet")?;
+        let number = c.number;
+        let known = c.known;
+        let loaded = |k: usize| own.get(from + k).map_or(0.0, |w| fl(*w));
+        if known == Known::Moves && crate::looks::looks().upscale > 0 && pictures.len() == 2 && own.len() >= from + crate::upscale::FROM + crate::upscale::MANY {
+            self.up.moved = Some((pictures[0], pictures[1], std::array::from_fn(|k| loaded(crate::upscale::FROM + k)), self.frame));
+        }
+        if known == Known::Shade && self.g.rays { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.camera = crate::rays::Camera::from(&all); if self.camera.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
+        self.g.begin()?;
+        let bytes = own.len() as u64 * 4;
+        let place = self.g.room_near(bytes).ok_or("no room for our own numbers")?;
+        for k in close { own[k] = own[k].wrapping_sub(place as u32); }
+        unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (self.g.near.seen + place) as *mut u32, own.len()) };
+        self.room = own;
+        self.asked = None;
+        Ok((Bound { module, code: number, own: self.g.near.card + place, pictures, known, lamps }, key))
+    }
+
+    fn sampler(&mut self, d: [u32; 4]) -> Res<u32> {
+        if let Some(s) = self.samplers.get(&d) { return Ok(*s); }
+        let edge = |v: u32| match v & 7 { 0 => SAMPLER_ADDRESS_MODE_REPEAT, 1 => SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, 2 => SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 3 | 5 | 7 => SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, _ => SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER };
+        let (mag, min, mip) = (d[2] >> 20 & 3, d[2] >> 22 & 3, d[2] >> 26 & 3);
+        let bias = ((d[2] & 0x3fff) as i32) << 18 >> 18;
+        let compare = d[0] >> 12 & 7;
+        // many shifted pictures together show more than one: textures are taken as for the size after the upscaling
+        let l = crate::looks::looks();
+        let finer = if l.upscale > 0 && mip > 0 && compare == 0 { (l.height as f32 / l.upscale as f32).log2() } else { 0.0 };
+        let i = SamplerCreateInfo { mag_filter: mag & 1, min_filter: min & 1, mipmap_mode: (mip == 2) as u32, address_mode_u: edge(d[0]), address_mode_v: edge(d[0] >> 3), address_mode_w: edge(d[0] >> 6), mip_lod_bias: bias as f32 / 256.0 + finer,
+            anisotropy_enable: (mag >= 2 || min >= 2) as u32, max_anisotropy: (1 << (d[0] >> 9 & 7)) as f32, compare_enable: (compare != 0) as u32, compare_op: compare, min_lod: (d[1] & 0xfff) as f32 / 256.0, max_lod: if mip == 0 { 0.0 } else { (d[1] >> 12 & 0xfff) as f32 / 256.0 },
+            border_color: match d[3] >> 30 { 1 => BORDER_COLOR_FLOAT_OPAQUE_BLACK, 2 => BORDER_COLOR_FLOAT_OPAQUE_WHITE, _ => BORDER_COLOR_FLOAT_TRANSPARENT_BLACK }, ..Default::default() };
+        let i = SamplerCreateInfo { max_lod: i.max_lod.max(i.min_lod), ..i };
+        // surfaces seen at a slant stay sharp; only where the title mixes smoothly and has smaller copies to choose from
+        let most = crate::looks::looks().filter as f32;
+        let i = if most > i.max_anisotropy.max(1.0) && i.mag_filter == 1 && i.min_filter == 1 && i.max_lod > i.min_lod && compare == 0 { SamplerCreateInfo { anisotropy_enable: 1, max_anisotropy: most, ..i } } else { i };
+        let mut s = 0;
+        ok(unsafe { (self.g.c.create_sampler)(self.g.device, &i, std::ptr::null(), &mut s) }, "a sampler")?;
+        let k = self.g.choose(1, s)?;
+        self.samplers.insert(d, k);
+        Ok(k)
+    }
+    /// A picture of nothing, for places where the title has set none.
+    fn empty(&mut self) -> Res<u32> {
+        let p = match self.find(0, |_| true) { Some(p) => p, None => { let p = self.new_pic(0, 1, 1, 1, 1, 1, FORMAT_R8G8B8A8_UNORM, None, 1, 0, 0)?; self.clear(p, [0.0; 4]); p } };
+        self.view(p, FORMAT_R8G8B8A8_UNORM, 9, 0xfac, 0, 0, 1, false).map(|v| v.1)
+    }
+
+    // ---- pictures
+    #[allow(clippy::too_many_arguments)]
+    fn new_pic(&mut self, a: u64, width: u32, height: u32, depth: u32, layers: u32, levels: u32, format: u32, order: Option<Order>, pitch: u32, bytes: u64, big: u8) -> Res<usize> {
+        let deep = gfx::aspect(format) != IMAGE_ASPECT_COLOR_BIT;
+        let usage = IMAGE_USAGE_SAMPLED_BIT | IMAGE_USAGE_TRANSFER_SRC_BIT | IMAGE_USAGE_TRANSFER_DST_BIT | if deep { IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if pressed(format) || format == FORMAT_E5B9G9R9_UFLOAT_PACK32 { 0 } else { IMAGE_USAGE_COLOR_ATTACHMENT_BIT | IMAGE_USAGE_STORAGE_BIT };
+        let flags = if deep { 0 } else { IMAGE_CREATE_MUTABLE_FORMAT_BIT | IMAGE_CREATE_EXTENDED_USAGE_BIT };
+        let ty = if depth > 1 { IMAGE_TYPE_3D } else { IMAGE_TYPE_2D };
+        let i = ImageCreateInfo { flags, image_type: ty, format, extent: { let (width, height) = points(width, height, big); Extent3D { width, height, depth } }, mip_levels: levels, array_layers: layers, samples: 1, tiling: IMAGE_TILING_OPTIMAL, usage, ..Default::default() };
+        self.close();
+        let (image, memory, size) = self.g.image(&i)?;
+        count("pictures made");
+        self.by.entry(a).or_default().push(self.pics.len());
+        if bytes > 0 { for page in a >> 16..=(a + bytes - 1) >> 16 { self.over.entry(page).or_default().push(self.pics.len()); } }
+        self.pics.push(Pic { at: a, bytes, width, height, depth, layers, levels, format, order, pitch, image, memory: (memory, size), views: HashMap::default(), drawn: false, stale: true, looked: u64::MAX, sum: 0, fresh: 0, beside: 0, wipe: false, filled: None, targeted: false, big, calm: 0, few: 0 });
+        Ok(self.pics.len() - 1)
+    }
+    fn clear(&mut self, p: usize, color: [f32; 4]) {
+        self.close();
+        let r = gfx::whole(IMAGE_ASPECT_COLOR_BIT);
+        unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: color }, 1, &r) };
+        self.g.barrier();
+    }
+    /// A view: form, type as the title says it, order of the parts, first level, first layer. Gives the view and its number.
+    #[allow(clippy::too_many_arguments)]
+    fn view(&mut self, p: usize, form: u32, ty: u32, choice: u32, base: u32, layer: u32, levels: u32, store: bool) -> Res<(u64, u32)> {
+        let key = (form, ty | (store as u32) << 8, choice, base, layer, levels);
+        if let Some(v) = self.pics[p].views.get(&key) { return Ok(*v); }
+        let x = &self.pics[p];
+        let part = |k: u32| match choice >> (3 * k) & 7 { 0 => COMPONENT_SWIZZLE_ZERO, 1 => COMPONENT_SWIZZLE_ONE, 4 => COMPONENT_SWIZZLE_R, 5 => COMPONENT_SWIZZLE_G, 6 => COMPONENT_SWIZZLE_B, 7 => COMPONENT_SWIZZLE_A, _ => COMPONENT_SWIZZLE_ZERO };
+        let deep = gfx::aspect(x.format) != IMAGE_ASPECT_COLOR_BIT;
+        let (vt, n) = match ty { 10 => (IMAGE_VIEW_TYPE_3D, 1), 11..=13 => (IMAGE_VIEW_TYPE_2D_ARRAY, x.layers.saturating_sub(layer).max(1)), _ => (IMAGE_VIEW_TYPE_2D, 1) };
+        let use_ = ImageViewUsageCreateInfo { usage: if store { IMAGE_USAGE_STORAGE_BIT } else { IMAGE_USAGE_SAMPLED_BIT }, ..Default::default() };
+        let i = ImageViewCreateInfo { p_next: at(&use_), image: x.image, view_type: vt, format: if deep { x.format } else if store { plain(form) } else { form }, components: if store { Default::default() } else { ComponentMapping { r: part(0), g: part(1), b: part(2), a: part(3) } },
+            subresource_range: ImageSubresourceRange { aspect_mask: if deep { IMAGE_ASPECT_DEPTH_BIT } else { IMAGE_ASPECT_COLOR_BIT }, base_mip_level: base.min(x.levels - 1), level_count: if store { 1 } else { levels.min(x.levels - base.min(x.levels - 1)) }, base_array_layer: layer.min(x.layers - 1), layer_count: n }, ..Default::default() };
+        let v = self.g.view(&i)?;
+        let k = self.g.choose(if store { 2 } else { 0 }, v)?;
+        self.pics[p].views.insert(key, (v, k));
+        Ok((v, k))
+    }
+    /// The picture a description means: one that is on the card already, or a new one.
+    fn picture(&mut self, t: &Told, store: bool) -> Res<(usize, u32, u32)> {
+        let (form, size, side) = format(t.data, t.number).ok_or_else(|| format!("a picture of form {} with numbers {}", t.data, t.number))?;
+        // on the card already: drawn, or used before
+        let near = |a: u32, b: u32| a.abs_diff(b) < 64;
+        let hit = self.find(t.at, |p| if gfx::aspect(p.format) != IMAGE_ASPECT_COLOR_BIT { near(p.width, t.width) && !store && t.data != 1 } else { size_of_form(p.format) == size && family(p.format) == family(form) && p.depth == t.depth
+            && p.levels >= t.all_levels && p.layers >= t.layers && if p.drawn { near(p.width, t.width) && near(p.height, t.height) } else { p.width == t.width && p.height == t.height && p.pitch == t.pitch } });
+        // a target is only known by its room in memory, rounded up to whole tiles. What reads it names the true size, and
+        // places in a picture are fractions of that: so it is made anew in that size, with what was drawn
+        let hit = if let Some(p) = hit { if self.pics[p].drawn && (self.pics[p].width, self.pics[p].height) != (t.width, t.height) && self.pics[p].pitch == t.pitch { Some(self.cut(p, t.width, t.height)?) } else { Some(p) } } else if store { None } else {
+            match self.find(t.at, |p| p.drawn && !p.stale && p.pitch == t.pitch && p.depth == 1 && t.depth == 1 && p.levels == 1 && t.all_levels == 1 && p.layers >= t.layers && t.width <= p.width && t.height <= p.height
+                && if gfx::aspect(p.format) != IMAGE_ASPECT_COLOR_BIT { t.data != 1 && size == 4 || size == 2 && p.bytes < p.pitch as u64 * p.height as u64 * 4 } else { size_of_form(p.format) == size && family(p.format) == family(form) }) { Some(p) => Some(self.cut(p, t.width, t.height)?), None => None }
+        };
+        // the same picture, but it was made with fewer layers or levels: a program that fills one layer names only those up to it
+        let small = if hit.is_some() { None } else { self.find(t.at, |p| gfx::aspect(p.format) == IMAGE_ASPECT_COLOR_BIT && size_of_form(p.format) == size && family(p.format) == family(form)
+            && p.depth == t.depth && p.width == t.width && p.height == t.height && p.pitch == t.pitch && (p.levels < t.all_levels || p.layers < t.layers)) };
+        let hit = match small { Some(p) => Some(self.grow(p, t.layers, t.all_levels, side, size)?), None => hit };
+        let p = match hit { Some(p) => p, None => {
+            let order = tile::order(t.mode);
+            let all = tile::levels(order.unwrap_or(Order::Small { screen: false }), (t.width, t.height, t.pitch.max(t.width)), side, t.all_levels, size, (t.layers, t.depth)).1;
+            self.new_pic(t.at, t.width, t.height, t.depth, t.layers, t.all_levels, form, order, t.pitch, all, 0)?
+        } };
+
+        if store { if let Err(e) = self.refresh(p) { self.say(&e); } let x = &mut self.pics[p]; x.drawn = true; x.stale = false; x.fresh = self.stretch; x.sum = 0; } else { self.refresh(p)?; }
+        let v = self.view(p, form, t.ty, t.choice, t.base, t.base_layer, t.levels, store)?;
+        Ok((p, v.1, kind_of(t.number)))
+    }
+
+    /// Makes a drawn picture anew in another size.
+    fn cut(&mut self, old: usize, width: u32, height: u32) -> Res<usize> { count("pictures cut to size"); self.anew(old, width, height, self.pics[old].big) }
+    /// The same with more points, or with the title's own again.
+    fn sized(&mut self, old: usize, big: u8) -> Res<usize> {
+        count(match big { 0 => "pictures brought back to the title's points", _ => "pictures given another size" });
+        let x = &self.pics[old];
+        let (targeted, small, size) = (x.targeted, x.big == 0 || big == 0, (x.width, x.height));
+        if small { let p = self.anew(old, size.0, size.1, big)?; self.pics[p].targeted = targeted; return Ok(p); }
+        // between the size of the scene and that of the menus some go there and back in every picture: both stay
+        let p = self.twin(old, big)?;
+        self.across(old, p, size)?;
+        self.pics[p].targeted = targeted;
+        Ok(p)
+    }
+    /// The same picture in its other size, now found in place of this one; what it holds is not taken along.
+    fn twin(&mut self, old: usize, big: u8) -> Res<usize> {
+        let x = &self.pics[old];
+        let (a, w, h, form, order, pitch, bytes, beside, wipe) = (x.at, x.width, x.height, x.format, x.order, x.pitch, x.bytes, x.beside, x.wipe);
+        let kept = self.up.twins.iter().position(|(at, k)| { let y = &self.pics[*k]; *at == a && (y.width, y.height, y.format, y.pitch, y.bytes, y.big) == (w, h, form, pitch, bytes, big) });
+        let p = if let Some(k) = kept {
+            let p = self.up.twins.swap_remove(k).1;
+            self.pics[p].at = a;
+            self.by.entry(a).or_default().push(p);
+            if bytes > 0 { for page in a >> 16..=(a + bytes - 1) >> 16 { self.over.entry(page).or_default().push(p); } }
+            p
+        } else { self.new_pic(a, w, h, 1, 1, 1, form, order, pitch, bytes, big)? };
+        self.replaced(old);
+        self.gone.retain(|g| g.0 != old);
+        self.up.twins.push((a, old));
+        // so many are never needed at once: old ones go
+        if self.up.twins.len() > 24 { let (_, k) = self.up.twins.remove(0); self.gone.push((k, self.frame)); }
+        let x = &mut self.pics[p];
+        (x.beside, x.wipe, x.sum, x.filled, x.drawn, x.stale, x.targeted) = (beside, wipe, 0, None, true, false, true);
+        if beside != 0 && !self.besides.contains(&p) { self.besides.push(p); }
+        Ok(p)
+    }
+    fn anew(&mut self, old: usize, width: u32, height: u32, big: u8) -> Res<usize> {
+        let x = &self.pics[old];
+        let (a, d, layers, levels, form, order, pitch, bytes, was) = (x.at, x.depth, x.layers, x.levels, x.format, x.order, x.pitch, x.bytes, (x.width, x.height));
+        let (beside, wipe) = (x.beside, x.wipe);
+        let p = self.new_pic(a, width, height, d, layers, levels, form, order, pitch, bytes, big)?;
+        self.across(old, p, (was.0.min(width), was.1.min(height)))?;
+        self.replaced(old); // as in `grow`
+        let x = &mut self.pics[p];
+        (x.beside, x.wipe) = (beside, wipe);
+        if beside != 0 { self.besides.push(p); }
+        Ok(p)
+    }
+    /// Copies one picture into another of the same form; the second then counts as drawn.
+    fn across(&mut self, from: usize, to: usize, size: (u32, u32)) -> Res<()> {
+        self.close();
+        self.g.begin()?;
+        self.g.barrier();
+        let (x, y) = (&self.pics[from], &self.pics[to]);
+        for n in 0..x.levels.min(y.levels) {
+            let part = ImageSubresourceLayers { aspect_mask: gfx::aspect(x.format), mip_level: n, base_array_layer: 0, layer_count: x.layers.min(y.layers) };
+            if x.big != y.big { self.stretched(from, to, size); break; }
+            let size = points(size.0, size.1, x.big);
+            let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width: (size.0 >> n).max(1), height: (size.1 >> n).max(1), depth: (x.depth >> n).max(1) }, ..Default::default() };
+            unsafe { (self.g.c.cmd_copy_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+        }
+        self.g.barrier();
+        let x = &mut self.pics[to];
+        x.drawn = true; x.stale = false; x.wipe = false; x.filled = None; x.fresh = 0;
+        Ok(())
+    }
+
+    /// Copies a flat picture into one with more or fewer points.
+    fn stretched(&self, from: usize, to: usize, size: (u32, u32)) {
+        let (x, y) = (&self.pics[from], &self.pics[to]);
+        let part = ImageSubresourceLayers { aspect_mask: gfx::aspect(x.format), layer_count: 1, ..Default::default() };
+        let all = |big| { let (w, h) = points(size.0, size.1, big); [Offset3D::default(), Offset3D { x: w as i32, y: h as i32, z: 1 }] };
+        let b = ImageBlit { src_subresource: part, src_offsets: all(x.big), dst_subresource: part, dst_offsets: all(y.big) };
+        // whole numbers and depth cannot be mixed
+        let mixes = !matches!(x.format, FORMAT_D32_SFLOAT_S8_UINT | FORMAT_R8_UINT | FORMAT_R8_SINT | FORMAT_R16_UINT | FORMAT_R16_SINT | FORMAT_R8G8_UINT | FORMAT_R8G8_SINT | FORMAT_R32_UINT | FORMAT_R32_SINT | FORMAT_R16G16_UINT | FORMAT_R16G16_SINT | FORMAT_A2B10G10R10_UINT_PACK32 | FORMAT_R8G8B8A8_UINT | FORMAT_R8G8B8A8_SINT | FORMAT_R32G32_UINT | FORMAT_R32G32_SINT | FORMAT_R16G16B16A16_UINT | FORMAT_R16G16B16A16_SINT | FORMAT_R32G32B32A32_UINT | FORMAT_R32G32B32A32_SINT);
+        unsafe { (self.g.c.cmd_blit_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &b, if mixes { FILTER_LINEAR } else { FILTER_NEAREST }) };
+    }
+
+    /// Makes a picture anew with more layers or levels and takes along what programs have put into the old one.
+    fn grow(&mut self, old: usize, layers: u32, levels: u32, side: u32, size: u32) -> Res<usize> {
+        let old = if self.pics[old].big > 0 { self.sized(old, 0)? } else { old };
+        let x = &self.pics[old];
+        let (a, w, h, d, form, order, pitch, was, kept, image) = (x.at, x.width, x.height, x.depth, x.format, x.order, x.pitch, (x.layers, x.levels), x.drawn && !x.stale, x.image);
+        let (layers, levels) = (layers.max(was.0), levels.max(was.1));
+        let all = tile::levels(order.unwrap_or(Order::Small { screen: false }), (w, h, pitch.max(w)), side, levels, size, (layers, d)).1;
+        let p = self.new_pic(a, w, h, d, layers, levels, form, order, pitch, all, 0)?;
+        self.replaced(old); // no picture lies there (0 is the empty one), so it is found no more; what already uses it in this stretch of work keeps it
+        if kept {
+            // what programs wrote is only on the card: first memory for the new parts, then the old picture over it
+            if let Err(e) = self.refresh(p) { self.say(&e); }
+            self.close();
+            self.g.begin()?;
+            self.g.barrier();
+            for n in 0..was.1 {
+                let part = ImageSubresourceLayers { aspect_mask: gfx::aspect(form), mip_level: n, base_array_layer: 0, layer_count: was.0 };
+                let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width: (w >> n).max(1), height: (h >> n).max(1), depth: (d >> n).max(1) }, ..Default::default() };
+                unsafe { (self.g.c.cmd_copy_image)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+            }
+            self.g.barrier();
+            let x = &mut self.pics[p];
+            x.drawn = true; x.stale = false; x.fresh = self.stretch;
+        }
+        let (beside, wipe, targeted) = { let x = &self.pics[old]; (x.beside, x.wipe, x.targeted) };
+        { let x = &mut self.pics[p]; (x.beside, x.wipe, x.targeted) = (beside, wipe, targeted); }
+        if beside != 0 { self.besides.push(p); }
+        count("pictures grown");
+        Ok(p)
+    }
+
+    /// Brings what is in memory onto the card when it is newer.
+    fn refresh(&mut self, p: usize) -> Res<()> {
+        let x = &self.pics[p];
+        if x.at == 0 || x.drawn && !x.stale || !x.stale && x.looked == self.frame { return Ok(()); }
+        let (a, b) = (x.at, x.at + x.bytes);
+        let filled = self.pics[p].filled;
+        if filled.is_none() && !self.owed.is_empty() { self.settle(a, b - a)?; }
+        if stepping() && filled.is_none() { if let Some((q, n)) = self.pending.each().find(|(p, n)| a < p + n && *p < b) { let x = &self.pics[p]; println!("WHY   {a:x}..{b:x} {}x{}x{} levels {} form {} drawn {} stale {} targeted {} written {q:x}+{n:x}", x.width, x.height, x.layers, x.levels, x.format, x.drawn, x.stale, x.targeted); } }
+        if filled.is_none() && b > a && self.busy(a, b - a) { self.finish()?; } // the card may still be writing it
+        let x = &self.pics[p];
+        let frame = self.frame;
+        let value = filled.map(|v| { let v = v.to_le_bytes(); [v, v, v, v].concat() });
+        let m = if value.is_some() { &[] } else { match self.part(x.at, x.bytes) { Some(m) => m, None => { let a = x.at; self.pics[p].stale = false; self.pics[p].looked = frame; return Err(format!("a picture at {a:x} whose memory is not there")) } } };
+        let few = if value.is_some() { 0 } else { glance(m) };
+        // the title draws letters into plain pictures when it needs them: those are looked at in full each time
+        let plain_ = x.levels == 1 && !pressed(x.format) && x.bytes <= 8 << 20;
+        let calm = value.is_none() && !plain_ && !x.stale && x.sum != 0 && x.few == few && x.calm > 1 && (frame + p as u64) % (1 << x.calm.min(5)) != 0;
+        let sum = if value.is_some() { 0 } else if calm { x.sum } else { let _t = took("looking for changes"); look(m) };
+        let x = &mut self.pics[p];
+        x.few = few;
+        if !calm { x.calm = if sum == x.sum { x.calm + 1 } else { 0 }; }
+        x.looked = frame; x.stale = false; x.filled = None;
+        if sum == x.sum && x.sum != 0 { return Ok(()); }
+        x.sum = sum;
+        let _t = took("pictures to the card");
+        self.close();
+        self.g.begin()?;
+        if gfx::aspect(self.pics[p].format) != IMAGE_ASPECT_COLOR_BIT { return Ok(()); }
+        let f = self.pics[p].format;
+        let color = match filled {
+            Some(0) if !pressed(f) => Some([0.0; 4]),
+            Some(v) if f == FORMAT_R16G16_SFLOAT => Some([from_half(v as u16), from_half((v >> 16) as u16), 0.0, 0.0]),
+            // four bytes. For an sRGB picture Vulkan wants the value as light, not as it is stored
+            Some(v) if matches!(f, FORMAT_R8G8B8A8_UNORM | FORMAT_R8G8B8A8_SRGB | FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8A8_SRGB) => {
+                let part = |k: u32| { let c = (v >> (8 * k) & 0xff) as f32 / 255.0; if k == 3 || matches!(f, FORMAT_R8G8B8A8_UNORM | FORMAT_B8G8R8A8_UNORM) { c } else if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } };
+                Some(if matches!(f, FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8A8_SRGB) { [part(2), part(1), part(0), part(3)] } else { [part(0), part(1), part(2), part(3)] })
+            }
+            _ => None,
+        };
+        if let Some(c) = color { self.clear(p, c); count("pictures cleared"); return Ok(()); }
+        // the same value everywhere: any order of tiles gives the same
+        let first = match &value { Some(v) => &v[..], None => &m[..16.min(m.len())] };
+        let one = value.is_some() || m.len() >= 4096 && m.chunks(16).all(|c| c == &first[..c.len()]);
+        let x = &self.pics[p];
+        let (size, side) = (size_of_form(x.format), if pressed(x.format) { 4 } else { 1 });
+        let order = if one { Order::Rows } else { x.order.ok_or("a picture in an order that is not known")? };
+        let (levels, _) = tile::levels(order, (x.width, x.height, if one { x.width } else { x.pitch.max(x.width) }), side, x.levels, size, (x.layers, x.depth));
+        let (depth, mut image, width, height, big) = (x.depth, x.image, x.width, x.height, x.big);
+        let at_ = x.at;
+        // into a picture with more points it goes over one with the title's
+        let over = if big > 0 { let q = match self.find(1, |q| (q.width, q.height, q.format) == (width, height, f) && !q.targeted && q.bytes == 0) { Some(q) => q, None => self.new_pic(1, width, height, 1, 1, 1, f, None, width, 0, 0)? }; self.g.begin()?; self.g.barrier(); image = self.pics[q].image; Some(q) } else { None };
+        for (n, l) in levels.iter().enumerate() { for k in 0..l.slices {
+            let data = if one { let len = (l.width * l.height * size) as usize; first.iter().cycle().take(len).copied().collect::<Vec<u8>>() } else {
+                let a = (l.at + l.slice * k as u64) as usize;
+                tile::rows(&m[a.min(m.len())..], order, l, size).ok_or_else(|| format!("a picture at {at_:x}, {width}x{height}, whose order of tiles is not written yet ({order:?})"))? };
+            let place = match self.g.room(data.len() as u64) { Some(p) => p, None => return Err("a picture is too large".into()) };
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.g.own.seen + place) as *mut u8, data.len()) };
+            let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, mip_level: n as u32, base_array_layer: if depth > 1 { 0 } else { k }, layer_count: 1 }, image_offset: Offset3D { x: 0, y: 0, z: if depth > 1 { k as i32 } else { 0 } }, image_extent: Extent3D { width: (width >> n).max(1), height: (height >> n).max(1), depth: 1 }, ..Default::default() };
+            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, self.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+        } }
+        self.g.barrier();
+        if let Some(q) = over { self.stretched(q, p, (width, height)); self.g.barrier(); count("pictures from memory given more points"); }
+        count("pictures taken from memory");
+        Ok(())
+    }
+
+    // ---- compute work
+    /// A program's words as one number, to know it again.
+    fn sum(&self, a: u64, words: u64) -> u64 { (0..words).fold(0xcbf2_9ce4_8422_2325u64, |h, k| (h ^ self.word(a + 4 * k) as u64).wrapping_mul(0x100_0000_01b3)) }
+    /// A third small program scatters many short pieces of memory (corners of moving things). It names a place of up to 2 GB to
+    /// write to; what it really writes stands in its list: for each group first word to, first word from, last word's number.
+    fn regions(&self, a: u64, user: &[u32], groups: [u32; 3]) -> Option<Vec<(u64, u64)>> {
+        if self.sum(a, 19) != 0xa0ab_731e_a857_a3ac { return None; }
+        let place = |d: &[u32]| d[0] as u64 | (d[1] as u64 & 0xff) << 32;
+        let (list, to) = (place(&user[8..12]), place(&user[12..16]));
+        let mut out: Vec<(u64, u64)> = vec![];
+        for g in 0..groups[0].min(user[10]) as u64 {
+            let (first, last) = (self.word(list + 12 * g), self.word(list + 12 * g + 8).min(63));
+            if first >= user[14] { continue; }
+            let (a, n) = (to + 4 * first as u64, 4 * (last as u64 + 1));
+            match out.last_mut() { Some(o) if o.0 + o.1 == a => o.1 += n, _ => out.push((a, n)) }
+        }
+        Some(out)
+    }
+    /// The card does the same in one go, without a program. False when anything about it is unusual.
+    fn scatter(&mut self, a: u64, user: &[u32], groups: [u32; 3]) -> Res<bool> {
+        if self.sum(a, 19) != 0xa0ab_731e_a857_a3ac || groups[1] != 1 || groups[2] != 1 { return Ok(false); }
+        let place = |d: &[u32]| d[0] as u64 | (d[1] as u64 & 0xff) << 32;
+        let (from, list, to) = (place(&user[4..8]), place(&user[8..12]), place(&user[12..16]));
+        let plain = |d: &[u32]| d[1] >> 16 & 0x3fff == 4 && d[3] >> 15 & 15 == 4 && d[3] & 7 == 4 && d[1] >> 31 == 0;
+        let count_ = groups[0].min(user[10]) as u64;
+        if !plain(&user[4..8]) || !plain(&user[12..16]) || user[9] >> 16 & 0x3fff != 12 || count_ == 0 || self.busy(list, 12 * count_) { return Ok(false); }
+        let mut parts: Vec<(u64, u64, u64)> = vec![]; // from, to, how much
+        for g in 0..count_ {
+            let [t, f, last] = std::array::from_fn(|k| self.word(list + 12 * g + 4 * k as u64) as u64);
+            if t >= user[14] as u64 { continue; }
+            let n = (last.min(63) + 1).min(user[14] as u64 - t);
+            if f + n > user[6] as u64 { return Ok(false); }
+            match parts.last_mut() { Some(p) if p.0 + p.2 == from + 4 * f && p.1 + p.2 == to + 4 * t => p.2 += 4 * n, _ => parts.push((from + 4 * f, to + 4 * t, 4 * n)) }
+        }
+        self.carry(&parts)
+    }
+    /// Copies pieces of the title's memory in the order of the card's work: from, to, how much.
+    fn carry(&mut self, parts: &[(u64, u64, u64)]) -> Res<bool> {
+        let mut c = Vec::with_capacity(parts.len());
+        for (from, to, n) in parts {
+            if (from | to | n) & 3 != 0 { return Ok(false); }
+            let (Some(f), Some(t)) = (self.there(*from, *n), self.there(*to, *n)) else { return Ok(false) };
+            c.push(BufferCopy { src_offset: f, dst_offset: t, size: *n });
+        }
+        if c.is_empty() { return Ok(true); }
+        // no piece may be read that another one writes
+        let ends = |k: fn(&BufferCopy) -> u64| (c.iter().map(k).min().unwrap(), c.iter().map(|x| k(x) + x.size).max().unwrap());
+        let (f, t) = (ends(|x| x.src_offset), ends(|x| x.dst_offset));
+        if f.0 < t.1 && t.0 < f.1 && c.iter().any(|x| c.iter().any(|y| x.src_offset < y.dst_offset + y.size && y.dst_offset < x.src_offset + x.size)) { return Ok(false); }
+        if !self.owed.is_empty() { for (from, to, n) in parts { self.settle(*from, *n)?; self.settle(*to, *n)?; } }
+        self.close(); self.g.begin()?; self.g.barrier();
+        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
+        self.g.barrier();
+        for (_, to, n) in parts {
+            self.writes(*to, *n);
+            if !self.signs.is_empty() { self.signs.retain(|s, _| *s < *to || *s >= *to + *n); }
+            self.touched(*to, *n);
+        }
+        crate::gpu::add("pieces of memory copied by the card", c.len() as u64);
+        Ok(true)
+    }
+    /// Another small program of the title copies memory word by word. When a picture lies there that was drawn, only the card
+    /// has it, so the picture is copied. True when this was such a copy and it is done.
+    fn copy(&mut self, a: u64, user: &[u32], groups: [u32; 3]) -> Res<bool> {
+        if groups[1] != 1 || groups[2] != 1 || self.sum(a, 12) != 0x80fc_c2ca_35a7_6c37 { return Ok(false); }
+        let place = |d: &[u32]| (d[0] as u64 | (d[1] as u64 & 0xff) << 32, (d[1] >> 16 & 0x3fff) as u64 * d[2] as u64);
+        let ((from, n), (to, m)) = (place(&user[4..8]), place(&user[8..12]));
+        let n = n.min(m).min(groups[0] as u64 * 256);
+        let Some(p) = self.find(from, |p| p.drawn && !p.stale) else { return Ok(false) };
+        let x = &self.pics[p];
+        let (order, bytes, w, h, d, layers, levels, form, pitch, big) = (x.order, x.bytes, x.width, x.height, x.depth, x.layers, x.levels, x.format, x.pitch, x.big);
+        if n + n / 8 < bytes { self.say("a part of a drawn picture is copied as memory"); return Ok(false); }
+        self.touched(to, n);
+        // the copy may have been cut to its true size already
+        // a copy moves plain memory: the order of the parts (RGBA or BGRA) may differ. The first one that fits is also the one a later reader finds
+        let alike = |f: u32| f == form || gfx::aspect(f) == IMAGE_ASPECT_COLOR_BIT && gfx::aspect(form) == IMAGE_ASPECT_COLOR_BIT && family(f) == family(form) && size_of_form(f) == size_of_form(form);
+        let q = match self.find(to, |q| (q.pitch, q.depth, q.layers, q.levels) == (pitch, d, layers, levels) && alike(q.format)) { Some(q) => q, None => self.new_pic(to, w, h, d, layers, levels, form, order, pitch, bytes, big)? };
+        let q = if self.pics[q].big != big { self.sized(q, big)? } else { q };
+        self.across(p, q, (w.min(self.pics[q].width), h.min(self.pics[q].height)))?;
+        count("pictures copied");
+        Ok(true)
+    }
+    /// The title clears its pictures with a small program that fills memory with one value. The card has
+    /// one command for that, and it is many times as fast. True when this was such a fill and it is done.
+    fn fill(&mut self, a: u64, user: &[u32], groups: [u32; 3]) -> Res<bool> {
+        let d = &user[4..8];
+        if groups[1] != 1 || groups[2] != 1 { return Ok(false); }
+        if self.sum(a, 13) == SISTER {
+            // its sister: four whole words for each step, one step for each of 64 threads
+            let from = user[8] as u64 | (user[9] as u64 & 0xff) << 32;
+            let v: [u32; 4] = std::array::from_fn(|k| self.word(from + 4 * k as u64));
+            let (to, n) = (d[0] as u64 | (d[1] as u64 & 0xff) << 32, 16 * (groups[0] as u64 * 64).min(d[2] as u64));
+            if self.busy(from, 16) || v.iter().any(|x| *x != v[0]) || d[1] >> 16 & 0x3fff != 16 || d[3] >> 15 & 15 != 14 || d[3] & 0xfff != 0xfac || n == 0 || to % 4 != 0 { return Ok(false); }
+            return self.blank(to, n, v[0]);
+        }
+        if self.sum(a, 26) != 0x7692_4985_57c1_5fea { return Ok(false); }
+        let from = user[8] as u64 | (user[9] as u64 & 0xff) << 32;
+        let v: [u32; 4] = std::array::from_fn(|k| self.word(from + 4 * k as u64));
+        // the value as one word of memory: nothing at all, or four bytes of which the first three are alike (so their order does not matter)
+        let word = if v == [0; 4] { 0 } else if d[3] >> 12 & 0x7f == 10 << 3 && v[0] == v[1] && v[1] == v[2] && d[3] >> 9 & 7 == 7 {
+            let byte = |v: u32| (fl(v).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            byte(v[3]) << 24 | byte(v[0]) * 0x01_0101
+        } else if d[3] >> 12 & 0x7f == 10 << 3 && d[3] & 0xfff == 0xfac { // four bytes in their usual order
+            (0..4).fold(0, |w, k| w | ((fl(v[k]).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << (8 * k))
+        } else if d[3] & 63 == 0o54 && d[3] >> 12 & 0x7f == 5 << 3 | 7 { // two half-size floats, x and y in their usual order
+            to_half(fl(v[0])) as u32 | (to_half(fl(v[1])) as u32) << 16
+        } else { return Ok(false) };
+        // 64 threads, each fills two steps
+        let (to, n) = (d[0] as u64 | (d[1] as u64 & 0xff) << 32, (d[1] >> 16 & 0x3fff) as u64 * (groups[0] as u64 * 128).min(d[2] as u64));
+        if n == 0 || to % 4 != 0 || n % 4 != 0 { return Ok(false); }
+        self.blank(to, n, word)
+    }
+    /// One word written all over a stretch of memory, in its turn.
+    fn blank(&mut self, to: u64, n: u64, word: u32) -> Res<bool> {
+        let Some(place) = self.there(to, n) else { return Ok(false) };
+        // exactly one layer of a picture that is drawn into, such as a side of a surrounding: only that one is cleared, on the card
+        let here = self.pics_over(to, n);
+        let one = here.iter().copied().find(|k| { let p = &self.pics[*k]; (word == 0 || p.format == FORMAT_R16G16_SFLOAT) && p.targeted && p.drawn && !p.stale && p.layers > 1 && p.levels == 1 && p.depth == 1 && p.at <= to && gfx::aspect(p.format) == IMAGE_ASPECT_COLOR_BIT
+            && [8, 64].iter().any(|k| n == (p.pitch as u64 * p.height.next_multiple_of(*k) as u64 * size_of_form(p.format) as u64).next_multiple_of(256)) && (to - p.at) % n == 0 && (to - p.at) / n < p.layers as u64 });
+        if stepping() { println!("FILL  {to:x}+{n:x} word {word:x} one {one:?}: {:?}", self.pics.iter().filter(|p| p.at < to + n && to < p.at + p.bytes).map(|p| (format!("{:x}", p.at), p.width, p.height, p.pitch, p.layers, p.format, p.targeted, p.drawn, p.stale)).collect::<Vec<_>>()); }
+        self.touched(to, n);
+        self.owed.retain(|o| o.0 < to || o.0 + o.1 > to + n);
+        self.settle(to, n)?;
+        if let Some(k) = one {
+            let p = &mut self.pics[k]; (p.drawn, p.stale) = (true, false);
+            let r = ImageSubresourceRange { aspect_mask: IMAGE_ASPECT_COLOR_BIT, level_count: 1, base_array_layer: ((to - p.at) / n) as u32, layer_count: 1, ..Default::default() };
+            let image = p.image;
+            self.close(); self.g.begin()?; self.g.barrier();
+            unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [from_half(word as u16), from_half((word >> 16) as u16), 0.0, 0.0] }, 1, &r) };
+            self.g.barrier();
+            self.owed.push((to, n, word)); count("single layers cleared");
+            return Ok(true);
+        }
+        // memory that belongs to a picture on the card is seldom read by anyone: it is only filled when that happens
+        if here.iter().map(|k| &self.pics[*k]).any(|p| p.targeted && p.at >= to && p.at + p.bytes <= to + n && p.bytes + p.bytes / 4 >= n) { self.owed.push((to, n, word)); count("fills put off"); } else {
+            self.close();
+            self.g.begin()?;
+            unsafe { (self.g.c.cmd_fill_buffer)(self.g.commands, self.g.title.buffer, place, n, word) };
+            self.g.barrier();
+            self.writes(to, n);
+        }
+        for k in here { let p = &mut self.pics[k]; if to <= p.at && p.at + p.bytes <= to + n { p.filled = Some(word); } }
+        count("fills");
+        Ok(true)
+    }
+    fn compute(&mut self, r: &Regs, groups: [u32; 3], size_at: Option<u64>) -> Res<()> {
+        self.next()?;
+        let a = (r.sh[0x20c] as u64) << 8 | (r.sh[0x20d] as u64 & 0xff) << 40;
+        let r2 = r.sh[0x213];
+        let user = &r.sh[0x240..0x250];
+        if size_at.is_none() && (self.fill(a & 0xff_ffff_ffff, user, groups)? || self.copy(a & 0xff_ffff_ffff, user, groups)? || self.scatter(a & 0xff_ffff_ffff, user, groups)?) { return Ok(()); }
+        let ask = Ask { stage: Stage::Compute, user: r2 >> 1 & 31, groups: r2 >> 7 & 7, locals: r2 >> 11 & 3, size: [r.sh[0x207] & 0xffff, r.sh[0x208] & 0xffff, r.sh[0x209] & 0xffff], rectangle: false, both_ways: false, record: false, inputs: 0, attributes: vec![], targets: [0; 8], depth: false, big: 0, forms: vec![] };
+        self.close();
+        let (b, key) = self.bind(a & 0xff_ffff_ffff, user, ask)?;
+        let k = vec![0, b.module as u32, (b.module >> 32) as u32];
+        let pipe = if let Some(p) = self.pipes.get(&k) { *p } else {
+            let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module: b.module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
+            let mut p = 0;
+            ok(unsafe { (self.g.c.create_compute_pipelines)(self.g.device, self.g.cache, 1, &i, std::ptr::null(), &mut p) }, "a compute program")?;
+            self.pipes.insert(k, p); p
+        };
+        let (g, push) = (&self.g, [self.g.table.card, self.g.title.card, b.own, 0u64]);
+        unsafe {
+            (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
+            (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+            match size_at { Some(p) => (g.c.cmd_dispatch_indirect)(g.commands, g.title.buffer, p), None => (g.c.cmd_dispatch)(g.commands, groups[0], groups[1], groups[2]) }
+        }
+        self.g.barrier();
+        // the memory it writes
+        let mut unknown = false;
+        let c = &self.codes[&key];
+        // (0, everything) when a place is not known before the program runs
+        let out: Vec<(u64, u64)> = c.facts.writes.iter().map(|w| { let d: Vec<u32> = c.facts.needs[*w].from.iter().map(|f| gcn::value(f, user, &|a| self.word(a))).collect::<Option<_>>()?; let step = (d[1] >> 16 & 0x3fff) as u64; Some((d[0] as u64 | (d[1] as u64 & 0xff) << 32, d[2] as u64 * step.max(1))) }).collect::<Vec<Option<(u64, u64)>>>().into_iter().map(|x| x.unwrap_or_else(|| { unknown = true; (0, 0) })).filter(|x| x.1 != 0).collect();
+        if unknown { self.writes(0, 1 << 40); self.signs.clear(); }
+        let out = if size_at.is_some() { out } else { self.regions(a & 0xff_ffff_ffff, user, groups).unwrap_or(out) };
+        for (a, n) in out {
+            self.writes(a, n);
+            if !self.signs.is_empty() { self.signs.retain(|s, _| *s < a || *s >= a + n); }
+            // so large a place is only "somewhere behind this address": nothing that was drawn is given up for that
+            if n > 64 << 20 { note("a program that may write more than 64 MB: drawn pictures there are kept as they are"); } else { self.touched(a, n); }
+        }
+        Ok(())
+    }
+
+    // ---- draws
+    /// A picture of the screen that is drawn into gets more points, if that is asked for.
+    fn enough(&mut self, p: usize) -> Res<usize> { let x = &self.pics[p]; if x.big == 0 && (x.layers, x.levels, x.depth) == (1, 1, 1) && wants_more(x.width, x.height) { self.sized(p, MORE) } else { Ok(p) } }
+    /// With upscaling: which size a draw's targets have. The scene has MORE; menus, and what is shown, have MOST. In between ours runs.
+    fn level(&mut self, colors: &mut [Option<(usize, u32)>; 8], depth: &mut Option<(usize, bool, u32)>, menu: bool) -> Res<()> {
+        let first = colors[0].map(|x| x.0).filter(|p| self.pics[*p].big > 0);
+        let shows = first.is_some_and(|p| { let a = self.pics[p].at; crate::video::pictures().iter().flatten().any(|x| x.at == a) });
+        let own = |s: &Self| colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)).all(|p| s.pics[p].big == MOST);
+        let want = if menu || shows || self.up.done && own(self) { MOST } else { MORE };
+        if want == MOST && !self.up.done && self.up.moved.is_some() {
+            if let Some(p) = self.find(self.up.last, |p| p.big == MORE && p.targeted).filter(|p| shows || first == Some(*p)) {
+                let q = self.upscale(p)?;
+                for x in colors.iter_mut().flatten() { if x.0 == p { x.0 = q; } }
+            }
+        }
+        for x in colors.iter_mut().flatten() { if ![0, want].contains(&self.pics[x.0].big) { x.0 = self.sized(x.0, want)?; } }
+        if let Some(d) = depth { if ![0, want].contains(&self.pics[d.0].big) { d.0 = self.sized(d.0, want)?; } }
+        if want == MORE { if let Some(x) = colors[0] { let y = &self.pics[x.0]; if y.big == MORE && (y.width, y.height) == (1920, 1080) && plain(y.format) == FORMAT_R8G8B8A8_UNORM { self.up.last = y.at; } } }
+        // the title may draw into what it shows more than once; only the first of them ends a picture
+        if shows { if self.up.done { (self.up.steady, self.up.ended) = (true, self.frame); self.up.n = self.up.n.wrapping_add(1); } else if self.up.ended + 1 < self.frame { self.up.steady = false; } self.up.done = false; self.up.moved = None; }
+        Ok(())
+    }
+    /// Runs our upscaling on a finished picture of the scene; gives the larger one that now stands in its place.
+    fn upscale(&mut self, p: usize) -> Res<usize> {
+        let (depth, moved, title, frame) = self.up.moved.take().unwrap();
+        self.up.done = true;
+        let q = self.twin(p, MOST)?;
+        let [w, h] = crate::looks::screen(MOST);
+        let mut fresh = !self.up.steady || frame + 1 < self.frame;
+        if self.up.kept.is_none() {
+            let mut two = [0; 2];
+            for k in &mut two { *k = self.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0)?; self.g.begin()?; self.clear(*k, [0.0; 4]); }
+            let module = self.g.program(&crate::upscale::program())?;
+            let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
+            let mut pipe = 0;
+            ok(unsafe { (self.g.c.create_compute_pipelines)(self.g.device, self.g.cache, 1, &i, std::ptr::null(), &mut pipe) }, "the upscaling")?;
+            self.up.kept = Some((two, pipe));
+            fresh = true;
+        }
+        let ([old, new], pipe) = self.up.kept.unwrap();
+        self.up.kept = Some(([new, old], pipe));
+        let look = |s: &mut Self, p: usize, store: bool| { let f = plain(s.pics[p].format); s.view(p, f, 9, 0xfac, 0, 0, 1, store).map(|v| v.1) };
+        let whole = |v: [u32; 2]| v.map(|x| x as f32);
+        // mixed between points, nothing beyond the edge
+        let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
+        let given = crate::upscale::Given { color: look(self, p, false)?, depth: look(self, depth, false)?, moved: look(self, moved, false)?, before: look(self, old, false)?, keep: look(self, new, true)?, out: look(self, q, true)?, sampler,
+            fresh: fresh as u32 as f32, shift: if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] }, from: whole(crate::looks::screen(MORE)), to: whole([w, h]), title };
+        self.close();
+        self.next()?;
+        self.g.begin()?;
+        let n = std::mem::size_of_val(&given) as u64;
+        let place = self.g.room_near(n).ok_or("no room for our own numbers")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(&given as *const _ as *const u8, (self.g.near.seen + place) as *mut u8, n as usize);
+            self.g.barrier();
+            let g = &self.g;
+            let push = [g.near.card + place, 0u64, 0, 0];
+            (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
+            (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+            (g.c.cmd_dispatch)(g.commands, w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.g.barrier();
+        count("pictures upscaled");
+        Ok(q)
+    }
+    /// The picture for a colour target.
+    fn target(&mut self, r: &Regs, k: usize) -> Res<(usize, u32, u32, u32)> {
+        let c = &r.context[0x318 + 15 * k..0x327 + 15 * k];
+        let info = c[4];
+        let (data, number, swap) = (info >> 2 & 31, info >> 8 & 7, info >> 11 & 3);
+        // numbers of kind 6 are sRGB here
+        let number = if number == 6 { 9 } else { number };
+        let (mut form, size, _) = format(data, number).ok_or_else(|| format!("a target of form {data} with numbers {number}"))?;
+        form = match (form, swap) { (_, 0) => form, (FORMAT_R8G8B8A8_UNORM, 1) => FORMAT_B8G8R8A8_UNORM, (FORMAT_R8G8B8A8_SRGB, 1) => FORMAT_B8G8R8A8_SRGB, (FORMAT_A2B10G10R10_UNORM_PACK32, 1) => FORMAT_A2R10G10B10_UNORM_PACK32, (f, _) => { if self.said.insert(format!("swap {f} {swap}")) { println!("NOTE  picture: a target whose parts stand in another order ({f}, {swap}) is drawn without it"); } form } };
+        // a picture may have several layers, for example the six sides of a surrounding: one of them is drawn into
+        let layer = c[3] & 0x7ff;
+        if c[3] >> 13 & 0x7ff != layer { return Err("a target that is several layers at once".into()); }
+        let a = (c[0] as u64) << 8 & 0xff_ffff_ffff;
+        let width = ((c[1] & 0x7ff) + 1) * 8;
+        let rows = ((c[2] & 0x3f_ffff) + 1) * 64 / width;
+        let used = r.context[0x110..0x114].iter().map(|v| fl(*v)).collect::<Vec<_>>();
+        let high = (used[2].abs() * 2.0) as u32;
+        let height = if high < rows && rows - high < 64 && high > 0 { high } else { rows };
+        let fits = |h: u32| h <= rows && rows - h <= 128;
+        let p = match self.find(a, |p| size_of_form(p.format) == size && p.pitch == width && p.width <= width && fits(p.height) && p.depth == 1) { Some(p) => p, None => {
+            let order = tile::order(c[5] & 31);
+            self.new_pic(a, width, height, 1, 1, 1, form, order, width, width as u64 * rows as u64 * size as u64, wants_more(width, height) as u8)?
+        } };
+        let p = self.enough(p)?;
+        if self.pics[p].stale || !self.pics[p].drawn { if let Err(e) = self.refresh(p) { self.say(&e); } }
+        let p = if layer < self.pics[p].layers { p } else { self.grow(p, (layer + 1).next_multiple_of(6), 1, 1, size)? };
+        let x = &mut self.pics[p];
+        // the sum is that of memory it no longer shows: when the title fills that memory with the same again, it must be taken again
+        x.drawn = true; x.stale = false; x.targeted = true; x.sum = 0;
+        Ok((p, form, kind_of(number), layer))
+    }
+    fn deep(&mut self, r: &Regs) -> Res<Option<(usize, bool, u32)>> {
+        let (z, s) = (r.context[0x10], r.context[0x11]);
+        if z & 3 == 0 && s & 1 == 0 { return Ok(None); }
+        let layer = r.context[2] & 0x7ff;
+        let a = (if z & 3 != 0 { r.context[0x12] } else { r.context[0x13] } as u64) << 8 & 0xff_ffff_ffff;
+        let width = ((r.context[0x16] & 0x7ff) + 1) * 8;
+        let rows = ((r.context[0x17] & 0x3f_ffff) + 1) * 64 / width;
+        let high = (fl(r.context[0x111]).abs().max(fl(r.context[0x112]).abs()) * 2.0) as u32;
+        let height = if high < rows && rows - high < 64 && high > 0 { high } else { rows };
+        let fits = |h: u32| h <= rows && rows - h <= 128;
+        let p = match self.find(a, |p| p.pitch == width && p.width <= width && fits(p.height) && gfx::aspect(p.format) != IMAGE_ASPECT_COLOR_BIT) { Some(p) => p, None => {
+            let p = self.new_pic(a, width, height, 1, 1, 1, FORMAT_D32_SFLOAT_S8_UINT, None, width, width as u64 * rows as u64 * if z & 3 == 1 { 2 } else { 4 }, wants_more(width, height) as u8)?;
+            self.pics[p].stale = false; self.pics[p].wipe = true; p
+        } };
+        let p = self.enough(p)?;
+        let p = if layer < self.pics[p].layers { p } else { self.grow(p, (layer + 1).next_multiple_of(6), 1, 1, if z & 3 == 1 { 2 } else { 4 })? };
+        self.pics[p].drawn = true; self.pics[p].stale = false;
+        // bit 29: the small memory beside the depth is in use
+        if !self.besides.contains(&p) { self.besides.push(p); }
+        self.pics[p].beside = if z >> 29 & 1 == 1 { (r.context[5] as u64) << 8 & 0xff_ffff_ffff } else { 0 };
+        // or the title draws once over all of it with "clear" switched on
+        if r.context[0] & 1 == 1 || self.pics[p].wipe {
+            if stepping() { println!("STEP  depth {a:x} cleared to {}: control {:x}, filled {}", fl(r.context[0xb]), r.context[0], self.pics[p].wipe); }
+            self.pics[p].wipe = false;
+            self.close(); self.g.begin()?;
+            let v = ClearDepthStencilValue { depth: fl(r.context[0xb]).clamp(0.0, 1.0), stencil: r.context[0xa] & 255 };
+            let a = if r.context[0] & 1 == 1 && self.pics[p].layers > 1 { ImageSubresourceRange { aspect_mask: IMAGE_ASPECT_DEPTH_BIT | IMAGE_ASPECT_STENCIL_BIT, level_count: 1, base_array_layer: layer, layer_count: 1, ..Default::default() } } else { gfx::whole(IMAGE_ASPECT_DEPTH_BIT | IMAGE_ASPECT_STENCIL_BIT) };
+            unsafe { (self.g.c.cmd_clear_depth_stencil_image)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, &v, 1, &a) };
+            self.g.barrier();
+        }
+        Ok(Some((p, s & 1 != 0, layer)))
+    }
+
+    fn draw(&mut self, r: &Regs, count_: u32, first: u32, indexed: bool) -> Res<()> {
+        let c = &r.context;
+        if c[0x2d5] & 0x7f != 0 { return Err(format!("draws with more kinds of programs than two: {:x}, kind {}", c[0x2d5], r.user[0x242])); }
+        let mode = c[0x202] >> 4 & 7;
+        if mode > 1 { return Ok(()); } // only tidies what the console keeps beside its pictures
+        self.next()?;
+        let va = (r.sh[0x48] as u64) << 8 | (r.sh[0x49] as u64 & 0xff) << 40;
+        let pa = (r.sh[8] as u64) << 8 | (r.sh[9] as u64 & 0xff) << 40;
+        let mask = if mode == 1 && pa != 0 { c[0x8e] & c[0x8f] } else { 0 };
+        let (dc, prim) = (c[0x200], r.user[0x242]);
+        let has_depth = dc & 0x3 != 0 || dc & 1 != 0;
+        if mask == 0 && !has_depth { return Ok(()); }
+        let rectangle = prim == 0x11;
+        if rectangle && (indexed || count_ != 3 || r.user[0x102].max(c[0x102]) != 0) { return Err("rectangles that are numbered or more than one".into()); }
+        if c[0x206] != 0 && c[0x206] & 1 == 0 { return Err("corners that are given in points of the target".into()); }
+
+        // targets first: a program may read what was drawn before
+        let (mut colors, mut targets, mut layers) = ([None; 8], [0u8; 8], [0u32; 8]);
+        for k in 0..8 { if mask >> (4 * k) & 15 != 0 && c[0x31c + 15 * k] >> 2 & 31 != 0 { let (p, f, n, l) = self.target(r, k)?; colors[k] = Some((p, f)); layers[k] = l; targets[k] = 1 + n as u8; } }
+        let mut depth = if has_depth { self.deep(r)? } else { None };
+        if crate::looks::looks().upscale > 0 { self.level(&mut colors, &mut depth, (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5))?; }
+        // all targets of a draw have the same points
+        let all: Vec<u8> = colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)).map(|p| self.pics[p].big).collect();
+        let mut big = all.first().copied().unwrap_or(0);
+        if all.iter().any(|b| *b != big) {
+            big = 0;
+            for x in colors.iter_mut().flatten() { if self.pics[x.0].big > 0 { x.0 = self.sized(x.0, 0)?; } }
+            if let Some(d) = &mut depth { if self.pics[d.0].big > 0 { d.0 = self.sized(d.0, 0)?; } }
+        }
+        if colors.iter().all(Option::is_none) && depth.is_none() { return Ok(()); }
+
+        let ask = Ask { stage: Stage::Vertex, user: r.sh[0x4b] >> 1 & 31, groups: 0, locals: 0, size: [0; 3], rectangle, both_ways: c[0x204] >> 19 & 1 == 0, record: false, inputs: 0, attributes: vec![], targets: [0; 8], depth: false, big: 0, forms: vec![] };
+        let vask = ask.clone();
+        // a solid object of the scene: rays are to find it too
+        let solid = self.g.rays && big == MORE && indexed && prim == 4 && r.index.instances <= 1 && dc & 6 == 6 && c[0x203] & 0x40 == 0 && colors.iter().flatten().count() >= 4;
+        // lamps ask what stands between
+        let world = self.rays.world(self.frame).filter(|_| big == MORE && !solid && crate::looks::looks().rays >= 2);
+        let p = if pa != 0 && (mask != 0 || c[0x203] & 0x41 != 0) {
+            let n = (c[0x1b6] & 63) as usize;
+            let (a, user) = (pa & 0xff_ffff_ffff, &r.sh[0xc..0x1c]);
+            let ask = Ask { stage: Stage::Pixel, user: r.sh[0xb] >> 1 & 31, rectangle: false, both_ways: false, inputs: c[0x1b4], attributes: c[0x191..0x191 + n.min(32)].iter().map(|a| a & 0x73f).collect(), targets, depth: c[0x203] & 1 != 0, big, record: world.is_some(), ..ask };
+            // reflections are worked out just before the first light, which takes them up; its own pictures say of what
+            if crate::looks::looks().rays >= 3 && world.is_some() {
+                let key = self.code(a, Stage::Pixel, user)?;
+                if self.codes[&key].known == Known::First { let b = self.bind(a, user, ask.clone())?.0; if b.pictures.len() > 6 { self.reflect(b.pictures[0], b.pictures[1], b.pictures[2])?; } }
+            }
+            Some(self.bind(a, user, ask)?.0)
+        } else { None };
+
+        let (v, _) = self.bind(va & 0xff_ffff_ffff, &r.sh[0x4c..0x5c], Ask { record: solid, ..vask })?;
+
+        // the pipeline
+        let colors_n = colors.iter().rposition(Option::is_some).map_or(0, |k| k + 1);
+        let mut key = std::mem::take(&mut self.key); key.clear();
+        key.extend([1, v.module as u32, (v.module >> 32) as u32, p.as_ref().map_or(0, |p| p.module as u32), p.as_ref().map_or(0, |p| (p.module >> 32) as u32), prim, mask, c[0x205] & 0x3fff, depth.is_some() as u32, if depth.is_some() { dc } else { 0 }, if depth.is_some() && dc & 1 != 0 { c[0x10b] } else { 0 }, c[0x204] >> 27 & 1, c[0x2a5] & 1]);
+        for k in 0..colors_n { key.push(colors[k].map_or(0, |x| x.1)); key.push(c[0x1e0 + k]); }
+        let pipe = match self.pipes.get(&key) { Some(p) => *p, None => { let _t = took("making pipelines"); let made = self.pipe(r, &v, p.as_ref(), &colors[..colors_n], depth.is_some(), mask)?; count("pipelines made"); self.pipes.insert(key.clone(), made); made } };
+        self.key = key;
+
+        let still_index = if indexed && prim != 0x13 { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
+
+        let mut corners = (0u64, 0u32);
+        // only lists that stay as they are: one that changes could name corners there is no room for
+        if solid && !still_index.is_some_and(|s| s.1) { count("objects rays do not find: their list changes"); }
+        if let (true, Some((p, true))) = (solid, still_index) {
+            let wide = r.index.kind & 3 == 1;
+            let n = self.corners(r.index.at + first as u64 * if wide { 4 } else { 2 }, p, count_, wide);
+            let card = p + self.g.still.card;
+            match self.rays.add(&self.g, card, wide, count_, n, self.frame) { Some(to) => corners = (to, n), None => count("objects rays do not find: no room") }
+        }
+        // where it is drawn. A picture that is read must not be one of the targets of the same stretch.
+        let mut now: Vec<u32> = colors[..colors_n].iter().zip(&layers).map(|(x, l)| x.map_or(0, |x| x.0 as u32 + 1 | l << 20)).collect(); // picture, and above it the layer
+        now.push(depth.map_or(0, |d| d.0 as u32 + 1 | d.2 << 20));
+        let reads: Vec<usize> = v.pictures.iter().chain(p.iter().flat_map(|p| &p.pictures)).copied().collect();
+        if self.inside.as_ref() != Some(&now) || reads.iter().any(|x| self.pics[*x].fresh == self.stretch) { self.close(); self.stretch += 1; }
+        if reads.iter().any(|x| now.iter().any(|n| n & 0xf_ffff == *x as u32 + 1)) && self.said.insert("feedback".into()) { println!("NOTE  picture: a draw reads the picture it draws into; what it sees is not certain"); }
+        self.g.begin()?;
+        let (mut width, mut height) = (16384, 16384);
+        for x in colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)) { width = width.min(self.pics[x].width); height = height.min(self.pics[x].height); }
+        if self.inside.is_none() {
+            let mut a = vec![];
+            for (k, x) in colors[..colors_n].iter().enumerate() { a.push(match x { Some((p, f)) => { let v = self.target_view(*p, *f, layers[k])?; RenderingAttachmentInfo { image_view: v, image_layout: IMAGE_LAYOUT_GENERAL, load_op: ATTACHMENT_LOAD_OP_LOAD, store_op: ATTACHMENT_STORE_OP_STORE, ..Default::default() } } None => Default::default() }); }
+            let d = match depth { Some((p, _, l)) => { let f = self.pics[p].format; let v = self.target_view(p, f, l)?; RenderingAttachmentInfo { image_view: v, image_layout: IMAGE_LAYOUT_GENERAL, load_op: ATTACHMENT_LOAD_OP_LOAD, store_op: ATTACHMENT_STORE_OP_STORE, ..Default::default() } } None => Default::default() };
+            let i = RenderingInfo { render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: { let (width, height) = points(width, height, big); Extent2D { width, height } } }, layer_count: 1, color_attachment_count: a.len() as u32, p_color_attachments: at(&a[..]), p_depth_attachment: if depth.is_some() { at(&d) } else { 0 }, p_stencil_attachment: if depth.is_some() { at(&d) } else { 0 }, ..Default::default() };
+            self.g.barrier();
+            unsafe { (self.g.c.cmd_begin_rendering)(self.g.commands, &i) };
+            self.inside = Some(now);
+        }
+        for x in colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)) { self.pics[x].fresh = self.stretch; }
+
+        // numbers of corners
+        let quads = prim == 0x13;
+        let base = r.user[0x102].max(c[0x102]) as i32;
+        let mut index = None;
+        if quads {
+            let n = count_ / 4;
+            let place = self.g.room(n as u64 * 24).ok_or("no room for corners")?;
+            let to = unsafe { std::slice::from_raw_parts_mut((self.g.own.seen + place) as *mut u32, n as usize * 6) };
+            let one = |k: u32| if !indexed { k } else if r.index.kind & 3 == 0 { let a = r.index.at + 2 * (first + k) as u64; self.word(a & !3) >> (8 * (a & 2)) & 0xffff } else { self.word(r.index.at + 4 * (first + k) as u64) };
+            for q in 0..n { for (j, k) in [0, 1, 2, 0, 2, 3].iter().enumerate() { to[(q * 6) as usize + j] = one(4 * q + k); } }
+            index = Some((self.g.own.buffer, place, INDEX_TYPE_UINT32, n * 6, 0));
+        } else if indexed {
+            let wide = r.index.kind & 3 == 1;
+            let a = r.index.at + first as u64 * if wide { 4 } else { 2 };
+            let (buffer, place) = match still_index { Some((p, true)) => (self.g.still.buffer, p), Some((p, false)) => (self.g.title.buffer, p), None => (self.g.title.buffer, self.there(a, count_ as u64 * if wide { 4 } else { 2 }).ok_or("the numbers of corners are not in one piece in memory")?) };
+            index = Some((buffer, place, if wide { INDEX_TYPE_UINT32 } else { INDEX_TYPE_UINT16 }, count_, 0));
+        }
+        let (g, push) = (&self.g, [self.g.table.card, self.g.title.card, v.own, p.as_ref().map_or(0, |p| p.own)]);
+        let f = |k: usize| fl(c[k]);
+        // scale and place of the picture on the target
+        let (xs, xo, ys, yo, zs, zo) = (f(0x10f), f(0x110), f(0x111), f(0x112), f(0x113), f(0x114));
+        let (near, far) = if c[0x204] >> 19 & 1 == 0 { (zo - zs, zo + zs) } else { (zo, zo + zs) };
+        let view = if xs == 0.0 { Viewport { x: 0.0, y: 0.0, width: width as f32, height: height as f32, min_depth: 0.0, max_depth: 1.0 } } else { Viewport { x: xo - xs, y: yo - ys, width: 2.0 * xs, height: 2.0 * ys, min_depth: near.clamp(0.0, 1.0), max_depth: far.clamp(0.0, 1.0) } };
+        let (mut x0, mut y0, mut x1, mut y1) = (0i32, 0i32, width as i32, height as i32);
+        let w = if c[0x80] != 0 { (c[0x80] as i16 as i32, (c[0x80] >> 16) as i16 as i32) } else { (0, 0) };
+        for (k, moves) in [(0x0c, false), (0x81, true), (0x90, true), (0x94, true)] {
+            if k == 0x94 && c[0x292] & 2 == 0 { continue; }
+            let (a, b) = (c[k], c[k + 1]);
+            let o = if moves && a >> 31 == 0 { w } else { (0, 0) };
+            if b & 0x7fff_7fff == 0 && k != 0x94 { continue; }
+            x0 = x0.max((a & 0x7fff) as i32 + o.0); y0 = y0.max((a >> 16 & 0x7fff) as i32 + o.1); x1 = x1.min((b & 0x7fff) as i32 + o.0); y1 = y1.min((b >> 16 & 0x7fff) as i32 + o.1);
+        }
+        let mut view = view;
+        if big > 0 {
+            let [mut sx, sy] = crate::looks::scale(big);
+            // menus are the only draws whose depth runs to both sides of one half: in a wide picture they keep their shape, in its middle
+            let aside = match crate::looks::middle(big) { Some((from, w)) if (zs, zo) == (0.5, 0.5) => { sx = w / 1920.0; from } _ => 0.0 };
+            for v in [&mut view.x, &mut view.width] { *v *= sx; }
+            for v in [&mut view.y, &mut view.height] { *v *= sy; }
+            view.x += aside;
+            if big == MORE && !rectangle && dc & 2 != 0 && (zs, zo) == (1.0, 0.0) && self.up.steady {
+                let [w, h] = crate::looks::screen(MORE); let (a, b) = points(width, height, MORE);
+                let s = crate::upscale::shift(self.up.n);
+                view.x += s[0] * a as f32 / w as f32; view.y += s[1] * b as f32 / h as f32;
+            }
+            for v in [&mut x0, &mut x1] { *v = (*v as f32 * sx + aside).round() as i32; }
+            for v in [&mut y0, &mut y1] { *v = (*v as f32 * sy).round() as i32; }
+        }
+        let cut = Rect2D { offset: Offset2D { x: x0, y: y0 }, extent: Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
+        unsafe {
+            let b = g.commands;
+            // only what changed since the last draw of this line of commands
+            let v4 = [view.x, view.y, view.width, view.height, view.min_depth, view.max_depth].map(f32::to_bits);
+            let c4 = [cut.offset.x as u32, cut.offset.y as u32, cut.extent.width, cut.extent.height];
+            let now = Set { pipe, view: v4, cut: c4, blend: [c[0x105], c[0x106], c[0x107], c[0x108]], stencil: [c[0x10c], c[0x10d]], bias: [c[0x2e1], c[0x2df], c[0x2e0]] };
+            let was = std::mem::replace(&mut self.last, Some((g.line, now))).filter(|w| w.0 == g.line).map(|w| w.1);
+            if was.as_ref().map(|w| w.pipe) != Some(pipe) { (g.c.cmd_bind_pipeline)(b, PIPELINE_BIND_POINT_GRAPHICS, pipe); }
+            let mut push = [push[0], push[1], push[2], push[3], corners.0, base as u32 as u64 | (corners.1 as u64) << 32];
+            let lamps = p.as_ref().is_some_and(|p| p.lamps);
+            // one picture after another looks at another place of each lamp; without upscaling nothing brings them together, so edges are hard
+            if let (true, Some(w)) = (lamps, world) { let soft = self.up.steady; push[4] = w; push[5] = if soft { ((self.up.n % 32) as f32 * 0.618_034).fract().to_bits() as u64 | (0.1f32.to_bits() as u64) << 32 } else { 0 }; }
+            (g.c.cmd_push_constants)(b, g.layout, SHADER_STAGE_ALL, 0, if solid || lamps { 48 } else { 32 }, push.as_ptr() as *const _);
+            if was.as_ref().map(|w| w.view) != Some(v4) { (g.c.cmd_set_viewport)(b, 0, 1, &view); }
+            if was.as_ref().map(|w| w.cut) != Some(c4) { (g.c.cmd_set_scissor)(b, 0, 1, &cut); }
+            if was.as_ref().map(|w| w.blend) != Some(now.blend) { (g.c.cmd_set_blend_constants)(b, &[f(0x105), f(0x106), f(0x107), f(0x108)] as *const _ as *const f32); }
+            if was.as_ref().map(|w| w.stencil) != Some(now.stencil) { for (side, k) in [(STENCIL_FACE_FRONT_BIT, 0x10c), (STENCIL_FACE_BACK_BIT, 0x10d)] { (g.c.cmd_set_stencil_reference)(b, side, c[k] & 255); (g.c.cmd_set_stencil_compare_mask)(b, side, c[k] >> 8 & 255); (g.c.cmd_set_stencil_write_mask)(b, side, c[k] >> 16 & 255); } }
+            if was.as_ref().map(|w| w.bias) != Some(now.bias) { (g.c.cmd_set_depth_bias)(b, f(0x2e1), f(0x2df), f(0x2e0) / 16.0); }
+            let many = r.index.instances.max(1);
+            match index {
+                Some((i, place, ty, n, _)) => { (g.c.cmd_bind_index_buffer)(b, i, place, ty); (g.c.cmd_draw_indexed)(b, n, many, 0, base, 0); }
+                None => (g.c.cmd_draw)(b, if rectangle { 4 } else { count_ }, many, base as u32, 0),
+            }
+        }
+        count("drawn");
+        if let (Some(p), Some((to, _))) = (&p, colors[0]) { if p.known == Known::Shade && self.g.rays && p.pictures.len() >= 2 { let (depth, face) = (p.pictures[0], p.pictures[1]); self.shade(to, depth, face)?; self.behind = Some((depth, self.frame)); }
+            if p.known == Known::Whole && self.g.rays && crate::looks::looks().rays >= 3 { self.keep(to)?; } }
+        let _ = (v.code, p.map(|p| p.code));
+        Ok(())
+    }
+    /// How many corners a list of their numbers names. It is known until that part of the mirror (`place`) is copied anew.
+    fn corners(&mut self, a: u64, place: u64, count: u32, wide: bool) -> u32 {
+        let key = (place, count << 1 | wide as u32);
+        if let Some(n) = self.counted.get(&key) { return *n; }
+        let mut words = vec![0u32; if wide { count as usize } else { count as usize / 2 + 2 }];
+        self.words(a & !3, &mut words);
+        let n = if wide { words.iter().max().copied().unwrap_or(0) } else { let skip = (a >> 1 & 1) as usize; words.iter().flat_map(|w| [w & 0xffff, w >> 16]).skip(skip).take(count as usize).max().unwrap_or(0) }.min(1 << 22) + 1;
+        self.counted.insert(key, n);
+        n
+    }
+    /// The shade in corners, worked out with rays, in place of the title's own that was just drawn into `to`.
+    fn shade(&mut self, to: usize, depth: usize, face: usize) -> Res<()> {
+        let Some(camera) = self.camera else { return Ok(()) };
+        self.close(); self.next()?; self.g.begin()?;
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: what they search".into()); }
+        let Some(world) = self.rays.build(&mut self.g, &camera, self.frame)? else { return Ok(()) };
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: shade in corners".into()); }
+        let x = &self.pics[to];
+        let (w, h) = points(x.width, x.height, x.big);
+        if self.rays.shade.is_none() {
+            let q = self.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0)?;
+            self.rays.shade = Some((crate::rays::pipe(&self.g, &crate::rays::shade(6))?, crate::rays::pipe(&self.g, &crate::rays::smooth())?, q));
+            println!("      rays: {} triangles in {} objects", self.rays.triangles(), self.rays.objects());
+        }
+        let (trace, smooth, mid) = self.rays.shade.unwrap();
+        if [mid, depth, face].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        let look = |s: &mut Self, p: usize, store: bool| { let f = plain(s.pics[p].format); s.view(p, f, 9, 0xfac, 0, 0, 1, store).map(|v| v.1) };
+        let full = crate::looks::screen(MORE);
+        let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
+        let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
+        let given = crate::rays::Given { world: [world as u32, (world >> 32) as u32], open: camera.open, far: camera.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
+            depth: look(self, depth, false)?, face: look(self, face, false)?, old: look(self, to, false)?, mid: look(self, mid, true)?, mid_read: look(self, mid, false)?, out: look(self, to, true)?, turn: camera.turn, sampler, reach: 1.5, strength: 0.65 };
+        self.close();
+        crate::rays::run(&mut self.g, trace, &given, (w, h))?;
+        crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
+        count("pictures with shade from rays");
+        Ok(())
+    }
+    /// Numbers for the programs for reflections that all of them share.
+    fn seen(&mut self, w: u32, h: u32, depth: usize) -> Res<crate::rays::Seen> {
+        let c = self.camera.unwrap_or_default();
+        let full = crate::looks::screen(MORE);
+        let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
+        let turn_by = ((self.frame % 64) as f32 * 0.618_034).fract();
+        Ok(crate::rays::Seen { world: [0; 2], open: c.open, far: c.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
+            depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0 })
+    }
+    fn points(&self, p: usize) -> (u32, u32) { let x = &self.pics[p]; points(x.width, x.height, x.big) }
+    fn look(&mut self, p: usize, store: bool) -> Res<u32> { let f = plain(self.pics[p].format); self.view(p, f, 9, 0xfac, 0, 0, 1, store).map(|v| v.1) }
+    /// Keeps the scene that was just put together, for the mirrors of the next picture.
+    fn keep(&mut self, color: usize) -> Res<()> {
+        let (Some(camera), Some((depth, _))) = (self.camera, self.behind.filter(|b| self.frame <= b.1 + 1)) else { return Ok(()) };
+        let x = &self.pics[color];
+        let (w, h) = points(x.width, x.height, x.big);
+        self.close(); self.next()?; self.g.begin()?;
+        if self.rays.mirror.is_none() {
+            let mut pic = |s: &mut Self| s.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0);
+            let (scene, mid, out) = (pic(self)?, pic(self)?, [pic(self)?, pic(self)?]);
+            self.g.begin()?;
+            for k in out { self.clear(k, [0.0; 4]); }
+            self.rays.mirror = Some(crate::rays::Mirror { trace: crate::rays::pipe(&self.g, &crate::rays::mirror())?, smooth: crate::rays::pipe(&self.g, &crate::rays::mirror_smooth())?, keep: crate::rays::pipe(&self.g, &crate::rays::keep())?, scene, mid, out, camera, kept: 0, ready: u64::MAX });
+        }
+        let (pipe, scene) = { let m = self.rays.mirror.as_ref().unwrap(); (m.keep, m.scene) };
+        if [scene, depth].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        let given = crate::rays::Seen { color: self.look(color, false)?, mid: self.look(scene, true)?, ..self.seen(w, h, depth)? };
+        crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
+        let frame = self.frame;
+        let m = self.rays.mirror.as_mut().unwrap();
+        (m.camera, m.kept) = (camera, frame);
+        Ok(())
+    }
+    /// Reflections of this picture, out of the last one.
+    fn reflect(&mut self, gloss: usize, depth: usize, face: usize) -> Res<()> {
+        let (frame, Some(world), Some(_)) = (self.frame, self.rays.world(self.frame), self.camera) else { return Ok(()) };
+        let Some((trace, smooth, scene, mid, out, old)) = self.rays.mirror.as_ref().filter(|m| m.kept != 0 && m.kept + 2 >= frame && m.ready != frame).map(|m| (m.trace, m.smooth, m.scene, m.mid, m.out, m.camera)) else { return Ok(()) };
+        let [before, out] = out;
+        let (w, h) = (self.pics[out].width, self.pics[out].height);
+        if [gloss, depth, face].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        self.close(); self.next()?; self.g.begin()?;
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: reflections".into()); }
+        let given = crate::rays::Seen { world: [world as u32, (world >> 32) as u32], face: self.look(face, false)?, gloss: self.look(gloss, false)?, scene: self.look(scene, false)?, mid: self.look(mid, true)?, mid_read: self.look(mid, false)?, out: self.look(out, true)?,
+            old_turn: old.turn, old_place: old.place, old_open: old.open, before: self.look(before, false)?, ..self.seen(w, h, depth)? };
+        crate::rays::run(&mut self.g, trace, &given, (w, h))?;
+        crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
+        let m = self.rays.mirror.as_mut().unwrap();
+        (m.ready, m.out) = (frame, [out, before]);
+        count("pictures with reflections from rays");
+        if let (true, Ok(f)) = (stepping(), std::env::var("BB_SHOT")) { self.save(out, &format!("{f}/reflections.png"))?; self.save(scene, &format!("{f}/reflections-from.png"))?; }
+        Ok(())
+    }
+    fn target_view(&mut self, p: usize, form: u32, layer: u32) -> Res<u64> {
+        let key = (form, 99, 0, 0, layer, 1);
+        if let Some(v) = self.pics[p].views.get(&key) { return Ok(v.0); }
+        let deep = gfx::aspect(form);
+        let use_ = ImageViewUsageCreateInfo { usage: if deep == IMAGE_ASPECT_COLOR_BIT { IMAGE_USAGE_COLOR_ATTACHMENT_BIT } else { IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT }, ..Default::default() };
+        let v = self.g.view(&ImageViewCreateInfo { p_next: at(&use_), image: self.pics[p].image, view_type: IMAGE_VIEW_TYPE_2D, format: form, subresource_range: ImageSubresourceRange { aspect_mask: deep, level_count: 1, base_array_layer: layer, layer_count: 1, ..Default::default() }, ..Default::default() })?;
+        self.pics[p].views.insert(key, (v, 0));
+        Ok(v)
+    }
+
+    fn pipe(&mut self, r: &Regs, v: &Bound, p: Option<&Bound>, colors: &[Option<(usize, u32)>], depth: bool, mask: u32) -> Res<u64> {
+        let c = &r.context;
+        let (dc, sc, su, prim) = (c[0x200], c[0x10b], c[0x205], r.user[0x242]);
+        let main = c"main".as_ptr() as u64;
+        let mut stages = vec![PipelineShaderStageCreateInfo { stage: SHADER_STAGE_VERTEX_BIT, module: v.module, p_name: main, ..Default::default() }];
+        if let Some(p) = p { stages.push(PipelineShaderStageCreateInfo { stage: SHADER_STAGE_FRAGMENT_BIT, module: p.module, p_name: main, ..Default::default() }); }
+        let vertex = PipelineVertexInputStateCreateInfo::default();
+        let top = match prim { 1 => PRIMITIVE_TOPOLOGY_POINT_LIST, 2 => PRIMITIVE_TOPOLOGY_LINE_LIST, 3 => PRIMITIVE_TOPOLOGY_LINE_STRIP, 4 | 0x13 => PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 5 => PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 6 | 0x11 => PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, _ => return Err(format!("shapes of kind {prim:#x}")) };
+        let assembly = PipelineInputAssemblyStateCreateInfo { topology: top, primitive_restart_enable: (c[0x2a5] & 1 == 1 && matches!(prim, 3 | 5 | 6)) as u32, ..Default::default() };
+        let port = PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1, ..Default::default() };
+        let raster = PipelineRasterizationStateCreateInfo { polygon_mode: if su >> 3 & 3 == 1 && su >> 5 & 7 == 1 { POLYGON_MODE_LINE } else { POLYGON_MODE_FILL }, cull_mode: if prim == 0x11 { 0 } else { su & 3 }, front_face: if su >> 2 & 1 == 0 { FRONT_FACE_COUNTER_CLOCKWISE } else { FRONT_FACE_CLOCKWISE }, depth_bias_enable: (su >> 11 & 3 != 0) as u32, depth_clamp_enable: (c[0x204] >> 27 & 1 == 1) as u32, line_width: 1.0, ..Default::default() };
+        let samples = PipelineMultisampleStateCreateInfo { rasterization_samples: 1, ..Default::default() };
+        let act = |v: u32| match v & 15 { 0 => STENCIL_OP_KEEP, 1 => STENCIL_OP_ZERO, 2..=4 => STENCIL_OP_REPLACE, 5 => STENCIL_OP_INCREMENT_AND_CLAMP, 6 => STENCIL_OP_DECREMENT_AND_CLAMP, 7 => STENCIL_OP_INVERT, 8 => STENCIL_OP_INCREMENT_AND_WRAP, _ => STENCIL_OP_DECREMENT_AND_WRAP };
+        let side = |o: u32, f: u32| StencilOpState { fail_op: act(sc >> o), pass_op: act(sc >> (o + 4)), depth_fail_op: act(sc >> (o + 8)), compare_op: dc >> f & 7, ..Default::default() };
+        let front = side(0, 8);
+        let deep = PipelineDepthStencilStateCreateInfo { depth_test_enable: dc >> 1 & 1, depth_write_enable: dc >> 2 & 1, depth_compare_op: dc >> 4 & 7, stencil_test_enable: dc & 1, front, back: if dc >> 7 & 1 == 1 { side(12, 20) } else { front }, ..Default::default() };
+        let part = |v: u32| match v & 31 { 0 => BLEND_FACTOR_ZERO, 1 => BLEND_FACTOR_ONE, 2 => BLEND_FACTOR_SRC_COLOR, 3 => BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 4 => BLEND_FACTOR_SRC_ALPHA, 5 => BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 6 => BLEND_FACTOR_DST_ALPHA, 7 => BLEND_FACTOR_ONE_MINUS_DST_ALPHA, 8 => BLEND_FACTOR_DST_COLOR, 9 => BLEND_FACTOR_ONE_MINUS_DST_COLOR, 10 => BLEND_FACTOR_SRC_ALPHA_SATURATE,
+            13 => BLEND_FACTOR_CONSTANT_COLOR, 14 => BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, 15 => BLEND_FACTOR_SRC1_COLOR, 16 => BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, 17 => BLEND_FACTOR_SRC1_ALPHA, 18 => BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA, 19 => BLEND_FACTOR_CONSTANT_ALPHA, _ => BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
+        let sum = |v: u32| match v & 7 { 0 => BLEND_OP_ADD, 1 => BLEND_OP_SUBTRACT, 2 => BLEND_OP_MIN, 3 => BLEND_OP_MAX, _ => BLEND_OP_REVERSE_SUBTRACT };
+        let blends: Vec<PipelineColorBlendAttachmentState> = (0..colors.len()).map(|k| {
+            let b = c[0x1e0 + k];
+            let a = if b >> 29 & 1 == 1 { b >> 16 } else { b };
+            PipelineColorBlendAttachmentState { blend_enable: b >> 30 & 1, src_color_blend_factor: part(b), color_blend_op: sum(b >> 5), dst_color_blend_factor: part(b >> 8), src_alpha_blend_factor: part(a), alpha_blend_op: sum(a >> 5), dst_alpha_blend_factor: part(a >> 8), color_write_mask: mask >> (4 * k) & 15 }
+        }).collect();
+        let blend = PipelineColorBlendStateCreateInfo { attachment_count: blends.len() as u32, p_attachments: at(&blends[..]), ..Default::default() };
+        let moving = [DYNAMIC_STATE_VIEWPORT, DYNAMIC_STATE_SCISSOR, DYNAMIC_STATE_BLEND_CONSTANTS, DYNAMIC_STATE_STENCIL_REFERENCE, DYNAMIC_STATE_STENCIL_COMPARE_MASK, DYNAMIC_STATE_STENCIL_WRITE_MASK, DYNAMIC_STATE_DEPTH_BIAS];
+        let dynamic = PipelineDynamicStateCreateInfo { dynamic_state_count: moving.len() as u32, p_dynamic_states: at(&moving), ..Default::default() };
+        let forms: Vec<u32> = colors.iter().map(|x| x.map_or(FORMAT_UNDEFINED, |x| x.1)).collect();
+        let df = if depth { FORMAT_D32_SFLOAT_S8_UINT } else { FORMAT_UNDEFINED };
+        let to = PipelineRenderingCreateInfo { color_attachment_count: forms.len() as u32, p_color_attachment_formats: at(&forms[..]), depth_attachment_format: df, stencil_attachment_format: df, ..Default::default() };
+        let i = GraphicsPipelineCreateInfo { p_next: at(&to), stage_count: stages.len() as u32, p_stages: at(&stages[..]), p_vertex_input_state: at(&vertex), p_input_assembly_state: at(&assembly), p_viewport_state: at(&port), p_rasterization_state: at(&raster), p_multisample_state: at(&samples), p_depth_stencil_state: at(&deep), p_color_blend_state: at(&blend), p_dynamic_state: at(&dynamic), layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
+        let mut out = 0;
+        ok(unsafe { (self.g.c.create_graphics_pipelines)(self.g.device, self.g.cache, 1, &i, std::ptr::null(), &mut out) }, "a drawing program")?;
+        Ok(out)
+    }
+
+    /// Shows a finished picture in our window, when there is one.
+    fn present(&mut self, p: &Picture) -> Res<()> {
+        if self.screen.is_none() { return Ok(()); }
+        let k = self.find(p.at, |_| true).ok_or("the picture for the screen was never drawn")?;
+        let x = &self.pics[k];
+        let (image, size, form) = (x.image, points(x.width.min(p.form.width), x.height.min(p.form.height), x.big), x.format);
+        let own = if crate::looks::looks().stretch { self.stretch_to(k, size, form)? } else { None };
+        self.screen.as_mut().unwrap().show(&self.g, image, size, form, own.as_ref())
+    }
+    /// Our own stretch for this picture and the window as it is, once that has not changed for a while.
+    fn stretch_to(&mut self, k: usize, from: (u32, u32), form: u32) -> Res<Option<crate::screen::Own>> {
+        let Some(to) = self.screen.as_ref().unwrap().size_for(from).filter(|t| *t != from) else { return Ok(None) };
+        if self.stretches.0 != (from, to, form) { self.stretches = ((from, to, form), 0, None); }
+        self.stretches.1 += 1;
+        if self.stretches.1 < 20 { return Ok(None); }
+        if self.stretches.2.is_none() {
+            let q = match self.find(1, |q| q.targeted && (q.width, q.height, q.format) == (to.0, to.1, form)) { Some(q) => q, None => { let q = self.new_pic(1, to.0, to.1, 1, 1, 1, form, None, to.0, 0, 0)?; self.pics[q].targeted = true; q } };
+            let module = self.g.program(&crate::stretch::program(from, to))?;
+            let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
+            let mut pipe = 0;
+            ok(unsafe { (self.g.c.create_compute_pipelines)(self.g.device, self.g.cache, 1, &i, std::ptr::null(), &mut pipe) }, "the stretch")?;
+            self.stretches.2 = Some((q, pipe));
+        }
+        // the new picture's first commands stand in the line that is still being written: only later is it ready
+        if self.stretches.1 < 26 { return Ok(None); }
+        let (q, pipe) = self.stretches.2.unwrap();
+        let (a, b) = (self.view(k, plain(form), 9, 0xfac, 0, 0, 1, false)?.1, self.view(q, form, 9, 0xfac, 0, 0, 1, true)?.1);
+        Ok(Some(crate::screen::Own { pipe, push: [a, b], image: self.pics[q].image, size: to }))
+    }
+    /// Saves what is shown, for a look without a window: BB_SHOT=folder, BB_SHOTS="60 300" for which pictures, or any moment
+    /// BB_KEYS knows, such as "NAME+30/60".
+    fn shoot(&mut self, a: u64) -> Res<()> {
+        let folder = match &self.shot { Some((f, times)) if times.iter().any(due) => f.clone(), _ => return Ok(()) };
+        let file = format!("{folder}/{:05}.png", crate::video::shown());
+        let p = self.find(a, |_| true).ok_or("the picture for the screen was never drawn")?;
+        self.save(p, &file)?;
+        // and as our own stretch put it into the window
+        if let (Some((q, _)), true) = (self.stretches.2, self.stretches.1 > 26) { let folder = format!("{folder}/window"); let _ = std::fs::create_dir_all(&folder); self.save(q, &format!("{folder}/{:05}.png", crate::video::shown()))?; }
+        Ok(())
+    }
+    fn stepped(&mut self, r: &Regs, w: &Work) -> Res<()> {
+        let now = self.inside.clone().unwrap_or_default();
+        if now != self.step.1 && !now.is_empty() {
+            let before = std::mem::replace(&mut self.step.1, now.clone());
+            let folder = self.shot.as_ref().map_or("logs".into(), |s| s.0.clone());
+            let only: Option<Vec<u32>> = std::env::var("BB_FORM").ok().map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()); // BB_FORM=37,44: of the steps only pictures of these Vulkan forms
+            for (k, p) in before.iter().enumerate().filter(|x| *x.1 != 0) { if only.as_ref().is_some_and(|f| !f.contains(&self.pics[(*p & 0xf_ffff) as usize - 1].format)) { continue; } if let Err(e) = self.save((*p & 0xf_ffff) as usize - 1, &format!("{folder}/step{:03}_{k}_{:x}.png", self.step.0, self.pics[(*p & 0xf_ffff) as usize - 1].at)) { println!("STEP  not saved: {e}"); } }
+            self.step.0 += 1;
+        }
+        let c = &r.context;
+        if let Work::Dispatch { .. } = w { println!("STEP  compute numbers {:x?}", &c_user(r)); }
+        println!("STEP  {} {w:?} by pixel {:x} vertex {:x} compute {:x} targets {:x?} mask {:x} depth {:x} control {:x} z {:x}/{:x} s {:x}/{:x} blend {:x} cull {:x} view {:?}", self.step.0, r.sh[8], r.sh[0x48], r.sh[0x20c], now.iter().map(|p| if *p == 0 { 0 } else { self.pics[(*p & 0xf_ffff) as usize - 1].at }).collect::<Vec<_>>(),
+            c[0x8e], c[0x200], c[0], c[0x10], c[0x12], c[0x11], c[0x13], c[0x1e0], c[0x205], (0x10f..0x115).map(|k| fl(c[k])).collect::<Vec<_>>());
+        Ok(())
+    }
+    /// Any picture as a PNG. Those with more than eight bits are made as bright as fits, depth goes from its least to its greatest value.
+    fn save(&mut self, p: usize, file: &str) -> Res<()> {
+        self.finish()?;
+        self.g.used = 0;
+        self.g.begin()?;
+        let x = &self.pics[p];
+        let ((w, h), image, f) = (points(x.width, x.height, x.big), x.image, x.format);
+        let deep = gfx::aspect(f) != IMAGE_ASPECT_COLOR_BIT;
+        let size = if deep { 4 } else { size_of_form(f) } as usize;
+        if pressed(f) { return Err(format!("a picture of the form {f} cannot be saved yet")); }
+        let place = self.g.room(w as u64 * h as u64 * size as u64).ok_or("no room")?;
+        let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: if deep { IMAGE_ASPECT_DEPTH_BIT } else { IMAGE_ASPECT_COLOR_BIT }, layer_count: 1, ..Default::default() }, image_extent: Extent3D { width: w, height: h, depth: 1 }, ..Default::default() };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
+        self.g.end()?;
+        let m = unsafe { std::slice::from_raw_parts((self.g.own.seen + place) as *const u8, w as usize * h as usize * size) };
+        let half = |b: &[u8]| { let v = u16::from_le_bytes([b[0], b[1]]) as u32; let (e, k) = (v >> 10 & 31, v & 1023); let a = if e == 0 { k as f32 / 16_777_216.0 } else { f32::from_bits((e + 112) << 23 | k << 13) }; if v >> 15 != 0 { -a } else { a } };
+        let small = |v: u32, bits: u32| { let (e, k) = (v >> bits & 31, v & ((1 << bits) - 1)); if e == 0 { k as f32 / (1u32 << (14 + bits)) as f32 } else { f32::from_bits((e + 112) << 23 | k << (23 - bits)) } };
+        let whole = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let light = |q: &[u8]| -> Option<[f32; 3]> { Some(match f {
+            _ if deep => [f32::from_bits(whole(q)); 3],
+            FORMAT_R16G16B16A16_SFLOAT => [half(q), half(&q[2..]), half(&q[4..])], FORMAT_R16G16_SFLOAT => [half(q), half(&q[2..]), 0.0], FORMAT_R16_SFLOAT => [half(q); 3], FORMAT_R32_SFLOAT => [f32::from_bits(whole(q)); 3],
+            FORMAT_B10G11R11_UFLOAT_PACK32 => { let v = whole(q); [small(v & 0x7ff, 6), small(v >> 11 & 0x7ff, 6), small(v >> 22, 5)] }
+            _ => return None }) };
+        let mut rows = vec![];
+        if m.chunks(size).next().and_then(light).is_some() {
+            let v: Vec<[f32; 3]> = m.chunks(size).map(|q| light(q).unwrap()).collect();
+            let mut all: Vec<f32> = v.iter().step_by(1 + v.len() / 100_000).flatten().copied().filter(|x| x.is_finite()).collect();
+            all.sort_by(f32::total_cmp);
+            let (least, most) = if all.is_empty() { (0.0, 1.0) } else { (if deep { all[0] } else { 0.0 }, all[(all.len() - 1) * if deep { 100 } else { 99 } / 100].max(1e-6)) };
+            println!("      {file}: from {} to {}, shown up to {most}", all.first().unwrap_or(&0.0), all.last().unwrap_or(&0.0));
+            for y in 0..h as usize { rows.push(0); for q in &v[y * w as usize..][..w as usize] { rows.extend(q.map(|x| (((x - least) / (most - least).max(1e-9)).clamp(0.0, 1.0).powf(if deep { 1.0 } else { 1.0 / 2.2 }) * 255.0) as u8)); } }
+        } else {
+            let blue = matches!(f, FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8A8_SRGB);
+            for y in 0..h as usize { rows.push(0); for q in m[y * w as usize * size..][..w as usize * size].chunks(size) { rows.extend(if size < 3 { [q[0]; 3] } else if blue { [q[2], q[1], q[0]] } else { [q[0], q[1], q[2]] }); } }
+        }
+        std::fs::write(file, png(w, h, &rows)).map_err(|e| e.to_string())?;
+        println!("SHOT  {file} after {:.1} s", crate::ours::world().began.elapsed().as_secs_f32());
+        Ok(())
+    }
+}
+/// Where pictures that only our own programs use are listed. 1 is for scratch pictures that any draw may borrow.
+const OURS: u64 = 2;
+/// The same form without the curve of sRGB: no card writes that from a program.
+fn plain(f: u32) -> u32 { match f { FORMAT_R8_SRGB => FORMAT_R8_UNORM, FORMAT_R8G8_SRGB => FORMAT_R8G8_UNORM, FORMAT_R8G8B8A8_SRGB => FORMAT_R8G8B8A8_UNORM, FORMAT_B8G8R8A8_SRGB => FORMAT_B8G8R8A8_UNORM, f => f } }
+/// Only views of the same family are allowed; the pressed forms stand in pairs in Vulkan's list.
+fn family(f: u32) -> u32 { if pressed(f) { 1 + (f - FORMAT_BC1_RGB_UNORM_BLOCK) / 2 } else { 0 } }
+/// A float of half the size, and back. Too small becomes nothing, too large infinite; the rest is rounded to the nearest.
+fn to_half(f: f32) -> u16 {
+    let (sign, a) = ((f.to_bits() >> 16 & 0x8000) as u16, f.abs());
+    if a.is_nan() { return sign | 0x7e00; }
+    if a >= 65520.0 { return sign | 0x7c00; }
+    if a < 1.0 / 16384.0 { return sign | (a * 16777216.0).round_ties_even() as u16; }
+    let e = (a.to_bits() >> 23) as i32 - 127;
+    sign | (((e + 15) as u32 * 1024) + ((a / 2f32.powi(e) - 1.0) * 1024.0).round_ties_even() as u32) as u16
+}
+fn from_half(v: u16) -> f32 {
+    let (e, m) = ((v >> 10 & 31) as i32, (v & 1023) as f32);
+    let a = match e { 0 => m / 16777216.0, 31 if m == 0.0 => f32::INFINITY, 31 => f32::NAN, _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if v >> 15 == 1 { -a } else { a }
+}
+#[test]
+fn halves() {
+    for v in 0..=u16::MAX { if v >> 10 & 31 != 31 || v & 1023 == 0 { assert_eq!(to_half(from_half(v)), v); } }
+    assert_eq!((to_half(1.0), to_half(-2.0), to_half(65504.0), to_half(1e6), to_half(0.1)), (0x3c00, 0xc000, 0x7bff, 0x7c00, 0x2e66));
+}
+fn size_of_form(f: u32) -> u32 {
+    static ALL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| (0..256).map(|f| size_of(f) as u8).collect()).get(f as usize).map_or_else(|| size_of(f), |s| *s as u32)
+}
+fn size_of(f: u32) -> u32 {
+    match f { FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8A8_SRGB | FORMAT_A2R10G10B10_UNORM_PACK32 | FORMAT_D32_SFLOAT => 4, FORMAT_D32_SFLOAT_S8_UINT => 4, _ => { for d in 1..42 { for n in [0, 1, 4, 5, 7, 9] { if let Some((x, s, _)) = format(d, n) { if x == f { return s; } } } } 4 } }
+}
+/// A quick look whether memory has changed: all of a piece up to 1 MB, every eighth part of a larger one.
+fn look(m: &[u8]) -> u64 {
+    if m.len() % 32 == 0 && m.len() <= 1 << 20 { return quick(m); }
+    let step = if m.len() <= 1 << 20 { 8 } else { 64 };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut k = 0;
+    while k + 8 <= m.len() { h = (h ^ u64::from_le_bytes(m[k..k + 8].try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23); k += step; }
+    h | 1
+}
+/// The same at 64 places only.
+/// All of a block, four words at a time.
+fn quick(m: &[u8]) -> u64 {
+    let mut h = [0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
+    for c in m.chunks_exact(32) { for k in 0..4 { h[k] = (h[k] ^ u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap())).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(29); } }
+    h.iter().fold(1, |a: u64, b| (a ^ b).wrapping_mul(0x100_0000_01b3).rotate_left(23)) | 1
+}
+fn glance(m: &[u8]) -> u64 {
+    let step = (m.len() / 64).max(8) & !7;
+    (0..m.len() / step).filter_map(|k| m.get(k * step..k * step + 8)).fold(1, |h, w| (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23))
+}
+/// A PNG without pressing: our own, as no library is used.
+fn png(w: u32, h: u32, rows: &[u8]) -> Vec<u8> {
+    let table: Vec<u32> = (0..256u32).map(|n| (0..8).fold(n, |c, _| if c & 1 == 1 { 0xedb8_8320 ^ c >> 1 } else { c >> 1 })).collect();
+    let mut o = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut part = |name: &[u8], d: &[u8]| { o.extend((d.len() as u32).to_be_bytes()); let a = o.len(); o.extend(name); o.extend(d); let c = !o[a..].iter().fold(u32::MAX, |c, b| table[(c as u8 ^ b) as usize] ^ c >> 8); o.extend(c.to_be_bytes()); };
+    let mut head = vec![]; head.extend(w.to_be_bytes()); head.extend(h.to_be_bytes()); head.extend([8, 2, 0, 0, 0]);
+    part(b"IHDR", &head);
+    let mut z = vec![0x78, 1];
+    let n = rows.chunks(65535).count();
+    for (k, c) in rows.chunks(65535).enumerate() { z.push((k + 1 == n) as u8); z.extend((c.len() as u16).to_le_bytes()); z.extend((!(c.len() as u16)).to_le_bytes()); z.extend(c); }
+    let (mut a, mut b) = (1u32, 0u32);
+    for c in rows.chunks(5552) { for v in c { a += *v as u32; b += a; } a %= 65521; b %= 65521; }
+    z.extend((b << 16 | a).to_be_bytes());
+    part(b"IDAT", &z);
+    part(b"IEND", &[]);
+    o
+}

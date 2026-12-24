@@ -1,0 +1,27 @@
+{
+ "stops": [
+  {"name": "start", "what": "The start screen after the logos", "tried": true, "save": "logs/save-after-contract", "seconds": 30,
+   "fast": "8:sprj_pscom.fsb+30", "keys": "",
+   "pictures": "sprj_pscom.fsb+60/90<sprj_pscom.fsb+500", "measure": "sprj_pscom.fsb+60"},
+
+  {"name": "opening", "what": "Continue, and the opening scene in the clinic", "tried": true, "save": "logs/save-after-contract", "seconds": 55, "moves": true,
+   "fast": "8:sprj_xm24.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross",
+   "pictures": "sprj_sm24_eng.fsb+60/100<sprj_sm24_eng.fsb+800", "measure": "sprj_sm24_eng.fsb+60"},
+
+  {"name": "walk", "what": "Skip the scene, get up, walk to the shelves", "tried": true, "save": "logs/save-after-contract", "seconds": 50, "moves": true,
+   "fast": "8:sprj_sm24_eng.fsb+250", "keys": "sprj_smain.itl+60/12<m2:cross sprj_sm24_eng.fsb+16:options sprj_sm24_eng.fsb+50:forward*900",
+   "pictures": "sprj_sm24_eng.fsb+270/75<sprj_sm24_eng.fsb+850", "measure": "sprj_sm24_eng.fsb+270"},
+
+  {"name": "look", "what": "Get up and turn the camera: right, up, down", "tried": true, "save": "logs/save-after-contract", "seconds": 50, "moves": true,
+   "fast": "8:sprj_sm24_eng.fsb+250", "keys": "sprj_smain.itl+60/12<m2:cross sprj_sm24_eng.fsb+16:options sprj_sm24_eng.fsb+50:forward*400 sprj_sm24_eng.fsb+500:lookright*200 sprj_sm24_eng.fsb+720:lookup*40 sprj_sm24_eng.fsb+780:lookdown*80",
+   "pictures": "sprj_sm24_eng.fsb+510/50<sprj_sm24_eng.fsb+870", "measure": "sprj_sm24_eng.fsb+500"},
+
+  {"name": "menu", "what": "Get up, open the menu, then its first page", "tried": true, "save": "logs/save-after-contract", "seconds": 50, "moves": true,
+   "fast": "8:sprj_sm24_eng.fsb+250", "keys": "sprj_smain.itl+60/12<m2:cross sprj_sm24_eng.fsb+16:options sprj_sm24_eng.fsb+50:forward*400 sprj_sm24_eng.fsb+500:options sprj_sm24_eng.fsb+620:cross",
+   "pictures": "sprj_sm24_eng.fsb+480/60<sprj_sm24_eng.fsb+830", "measure": "sprj_sm24_eng.fsb+500"},
+
+  {"name": "creator", "what": "A new game up to the character creator", "tried": true, "save": null, "seconds": 45,
+   "fast": "8:830", "keys": "sprj_smain.itl+60/22<sprj_pscom.fsb#2:cross sprj_pscom.fsb#2+50:up sprj_pscom.fsb#2+62:cross sprj_pscom.fsb#2+90:up sprj_pscom.fsb#2+102:cross",
+   "pictures": "bd_m_8000+60/90<bd_m_8000+700", "measure": "bd_m_8000+60"}
+ ]
+}

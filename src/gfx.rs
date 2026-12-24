@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The graphics card through Vulkan: device, memory, one line of commands. The title's whole memory is given to the card as it
+//! is, so nothing needs to be copied for programs that read or write it.
+use crate::vk::{self, *};
+use std::ffi::CStr;
+
+#[link(name = "vulkan-1", kind = "raw-dylib")]
+extern "system" { fn vkGetInstanceProcAddr(instance: u64, name: *const u8) -> u64; fn vkCreateInstance(i: *const InstanceCreateInfo, a: *const AllocationCallbacks, out: *mut u64) -> i32; }
+
+pub type Res<T> = Result<T, String>;
+pub fn ok(r: i32, what: &str) -> Res<()> { if r >= 0 { Ok(()) } else { Err(format!("Vulkan: {what} answers {r}")) } }
+/// Structures point to each other by plain numbers here.
+pub fn at<T: ?Sized>(x: &T) -> u64 { x as *const T as *const u8 as u64 }
+
+pub const IMAGES: u32 = 16384;
+/// No more than this for pictures, in bytes.
+const PICTURES: u64 = 10 << 30;
+pub const SAMPLERS: u32 = 1024;
+pub const STORES: u32 = 4096;
+/// Our own numbers for the programs, vertex numbers and pictures on their way: used from the front until the card has done all.
+const OWN: u64 = 256 << 20;
+/// So often can work be handed over before we have to wait for the card.
+const LINES: usize = 160;
+const NEAR: u64 = 64 << 20;
+/// So many marks of the card's clock between two waits.
+const MARKS: u32 = 16384;
+
+#[derive(Clone, Copy, Default)]
+pub struct Piece { pub buffer: u64, #[allow(dead_code)] pub memory: u64, pub seen: u64, pub card: u64 }
+
+pub struct Gfx {
+    pub c: Calls, pub device: u64, #[allow(dead_code)] pub instance: u64, #[allow(dead_code)] pub physical: u64, pub queue: u64, #[allow(dead_code)] pub family: u32, kinds: PhysicalDeviceMemoryProperties,
+    /// the card can send rays, and is set up for it
+    pub rays: bool,
+    pub set: u64, pub layout: u64, pub cache: u64,
+    pub commands: u64, /** the lines of commands that are taken in turn, and which one is written now */ lines: [u64; LINES], turn: usize, /** goes up with each line begun: nothing that was set before holds in it */ pub line: u64, fence: u64, pub open: bool, dead: bool,
+    pub own: Piece, pub used: u64, /** the same on the card itself, if it lets us write there: for the numbers of each draw */ pub near: Piece, pub used_near: u64, /** the card's own copy of the title's memory, as far as it stays the same: shapes, for example. The same places as in `title` */ pub still: Piece,
+    /// the title's memory: one buffer over the block; the table of its pages
+    pub title: Piece, pub table: Piece,
+    next: [u32; 3],
+    /// places in the set that were given back; what all pictures take on the card, in bytes
+    free: [Vec<u32>; 3], pub held: u64,
+    /// for BB_CARD: the card's own clock, and what began at each of its marks
+    clock: (u64, f32), marks: Vec<String>, last: u64,
+}
+const ALL: MemoryAllocateFlagsInfo = MemoryAllocateFlagsInfo { s_type: STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, p_next: 0, flags: MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, device_mask: 0 };
+/// More uses for buffers that rays need; only set when the card was opened with them.
+static MORE_USES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn uses() -> u32 { USES | MORE_USES.load(std::sync::atomic::Ordering::Relaxed) }
+const USES: u32 = BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | BUFFER_USAGE_STORAGE_BUFFER_BIT | BUFFER_USAGE_INDEX_BUFFER_BIT | BUFFER_USAGE_INDIRECT_BUFFER_BIT | BUFFER_USAGE_TRANSFER_SRC_BIT | BUFFER_USAGE_TRANSFER_DST_BIT;
+
+impl Gfx {
+    /// `title`: the title's memory in one piece, `table`: where its pages lie.
+    pub fn new(title: (u64, u64), table: (u64, u64)) -> Res<Gfx> { unsafe {
+        let app = ApplicationInfo { api_version: 1 << 22 | 3 << 12, ..Default::default() };
+        let exts = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        let i = InstanceCreateInfo { p_application_info: at(&app), enabled_extension_count: 2, pp_enabled_extension_names: exts.as_ptr() as u64, ..Default::default() };
+        let mut instance = 0;
+        ok(vkCreateInstance(&i, std::ptr::null(), &mut instance), "the start")?;
+        let c = Calls::new(|n: &CStr| match vkGetInstanceProcAddr(instance, n.as_ptr() as *const u8) { 0 if n.to_string_lossy().contains("AccelerationStructure") => 1, a => a })?;
+        let (mut n, mut list) = (8u32, [0u64; 8]);
+        ok((c.enumerate_physical_devices)(instance, &mut n, list.as_mut_ptr()), "the list of cards")?;
+        // a card of its own before one inside the processor
+        let physical = *list[..n as usize].iter().max_by_key(|d| { let mut p: PhysicalDeviceProperties = Default::default(); (c.get_physical_device_properties)(**d, &mut p); (p.device_type == PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) as u32 }).ok_or("no graphics card")?;
+        let mut p: PhysicalDeviceProperties = Default::default();
+        (c.get_physical_device_properties)(physical, &mut p);
+        println!("GPU   {}", CStr::from_ptr(p.device_name.as_ptr() as *const _).to_string_lossy());
+        let (mut n, mut fam) = (16u32, [QueueFamilyProperties::default(); 16]);
+        (c.get_physical_device_queue_family_properties)(physical, &mut n, fam.as_mut_ptr());
+        let family = fam[..n as usize].iter().position(|f| f.queue_flags & 7 == 7).ok_or("the card has no queue for all work")? as u32;
+        let one = 1.0f32;
+        let q = DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: at(&one), ..Default::default() };
+        let mut border = PhysicalDeviceCustomBorderColorFeaturesEXT { custom_border_colors: 1, custom_border_color_without_format: 1, ..Default::default() };
+        let mut f13 = PhysicalDeviceVulkan13Features { p_next: &mut border as *mut _ as u64, synchronization2: 1, dynamic_rendering: 1, shader_demote_to_helper_invocation: 1, maintenance4: 1, ..Default::default() };
+        let mut f12 = PhysicalDeviceVulkan12Features { p_next: &mut f13 as *mut _ as u64, buffer_device_address: 1, host_query_reset: 1, descriptor_indexing: 1, runtime_descriptor_array: 1, descriptor_binding_partially_bound: 1, descriptor_binding_sampled_image_update_after_bind: 1, descriptor_binding_storage_image_update_after_bind: 1, descriptor_binding_update_unused_while_pending: 1, shader_sampled_image_array_non_uniform_indexing: 1, sampler_mirror_clamp_to_edge: 1, timeline_semaphore: 1, ..Default::default() };
+        // rays, only when they are wanted
+        let mut wanted = crate::looks::looks().rays > 0;
+        let query = PhysicalDeviceRayQueryFeaturesKHR { p_next: &mut f12 as *mut _ as u64, ray_query: 1, ..Default::default() };
+        let world = PhysicalDeviceAccelerationStructureFeaturesKHR { p_next: at(&query), acceleration_structure: 1, ..Default::default() };
+        let mut f11 = PhysicalDeviceVulkan11Features { p_next: if wanted { at(&world) } else { &mut f12 as *mut _ as u64 }, ..Default::default() };
+        let features = PhysicalDeviceFeatures { robust_buffer_access: 0, full_draw_index_uint32: 1, independent_blend: 1, dual_src_blend: 1, depth_clamp: 1, depth_bias_clamp: 1, fill_mode_non_solid: 1, sampler_anisotropy: 1, texture_compression_bc: 1, shader_int64: 1, shader_image_gather_extended: 1, shader_storage_image_read_without_format: 1, shader_storage_image_write_without_format: 1, vertex_pipeline_stores_and_atomics: 1, fragment_stores_and_atomics: 1, shader_sampled_image_array_dynamic_indexing: 1, shader_storage_image_array_dynamic_indexing: 1, image_cube_array: 1, ..Default::default() };
+        let exts = [c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_swapchain".as_ptr(), c"VK_EXT_custom_border_color".as_ptr(), c"VK_KHR_acceleration_structure".as_ptr(), c"VK_KHR_ray_query".as_ptr(), c"VK_KHR_deferred_host_operations".as_ptr()];
+        let mut i = DeviceCreateInfo { p_next: at(&f11), queue_create_info_count: 1, p_queue_create_infos: at(&q), enabled_extension_count: if wanted { 6 } else { 3 }, pp_enabled_extension_names: exts.as_ptr() as u64, p_enabled_features: at(&features), ..Default::default() };
+        let mut device = 0;
+        if wanted && (c.create_device)(physical, &i, std::ptr::null(), &mut device) != SUCCESS { wanted = false; println!("NOTE  looks: this card or its driver has no rays; the picture is drawn without them"); f11.p_next = &mut f12 as *mut _ as u64; i.p_next = at(&f11); i.enabled_extension_count = 3; }
+        if !wanted { ok((c.create_device)(physical, &i, std::ptr::null(), &mut device), "opening the card")?; }
+        if wanted { MORE_USES.store(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, std::sync::atomic::Ordering::Relaxed); }
+        let mut queue = 0;
+        (c.get_device_queue)(device, family, 0, &mut queue);
+        let mut kinds = Default::default();
+        (c.get_physical_device_memory_properties)(physical, &mut kinds);
+
+        // one set of everything the programs can choose from
+        let binds: Vec<DescriptorSetLayoutBinding> = [(DESCRIPTOR_TYPE_SAMPLED_IMAGE, IMAGES), (DESCRIPTOR_TYPE_SAMPLER, SAMPLERS), (DESCRIPTOR_TYPE_STORAGE_IMAGE, STORES)].iter().enumerate().map(|(k, (t, n))| DescriptorSetLayoutBinding { binding: k as u32, descriptor_type: *t, descriptor_count: *n, stage_flags: SHADER_STAGE_ALL, ..Default::default() }).collect();
+        let flags = [DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT; 3];
+        let more = DescriptorSetLayoutBindingFlagsCreateInfo { binding_count: 3, p_binding_flags: at(&flags), ..Default::default() };
+        let i = DescriptorSetLayoutCreateInfo { p_next: at(&more), flags: DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, binding_count: 3, p_bindings: at(&binds[..]), ..Default::default() };
+        let mut set_layout = 0;
+        ok((c.create_descriptor_set_layout)(device, &i, std::ptr::null(), &mut set_layout), "the layout of the set")?;
+        let sizes = [DescriptorPoolSize { type_: DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_count: IMAGES }, DescriptorPoolSize { type_: DESCRIPTOR_TYPE_SAMPLER, descriptor_count: SAMPLERS }, DescriptorPoolSize { type_: DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptor_count: STORES }];
+        let i = DescriptorPoolCreateInfo { flags: DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, max_sets: 1, pool_size_count: 3, p_pool_sizes: at(&sizes), ..Default::default() };
+        let mut pool = 0;
+        ok((c.create_descriptor_pool)(device, &i, std::ptr::null(), &mut pool), "the pool")?;
+        let i = DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: 1, p_set_layouts: at(&set_layout), ..Default::default() };
+        let mut set = 0;
+        ok((c.allocate_descriptor_sets)(device, &i, &mut set), "the set")?;
+        let range = PushConstantRange { stage_flags: SHADER_STAGE_ALL, offset: 0, size: 48 };
+        let i = PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: at(&set_layout), push_constant_range_count: 1, p_push_constant_ranges: at(&range), ..Default::default() };
+        let mut layout = 0;
+        ok((c.create_pipeline_layout)(device, &i, std::ptr::null(), &mut layout), "the layout")?;
+        let mut cache = 0;
+        ok((c.create_pipeline_cache)(device, &Default::default(), std::ptr::null(), &mut cache), "the store of programs")?;
+
+        let i = CommandPoolCreateInfo { flags: COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: family, ..Default::default() };
+        let mut pool = 0;
+        ok((c.create_command_pool)(device, &i, std::ptr::null(), &mut pool), "the pool of commands")?;
+        let i = CommandBufferAllocateInfo { command_pool: pool, level: COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: 1, ..Default::default() };
+        let i = CommandBufferAllocateInfo { command_buffer_count: LINES as u32, ..i };
+        let mut lines = [0; LINES];
+        ok((c.allocate_command_buffers)(device, &i, lines.as_mut_ptr()), "commands")?;
+        let mut fence = 0;
+        ok((c.create_fence)(device, &Default::default(), std::ptr::null(), &mut fence), "the sign that all is done")?;
+        let mut clock = 0;
+        if std::env::var_os("BB_CARD").is_some() {
+            ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
+            (c.reset_query_pool)(device, clock, 0, MARKS);
+        }
+        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0 };
+        g.own = g.buffer(OWN, true)?;
+        g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
+        // a mirror of the title's memory on the card, if that has plenty
+        let large = (0..g.kinds.memory_heap_count as usize).any(|k| g.kinds.memory_heaps[k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 && g.kinds.memory_heaps[k].size >= 11 << 30);
+        if large && std::env::var("BB_STILL").map_or(true, |v| v != "0") { match g.buffer_of(title.1, MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { Ok(p) => g.still = p, Err(e) => println!("NOTE  no mirror of the title's memory on the card: {e}") } }
+        g.title = g.import(title.0, title.1)?;
+        g.table = g.import(table.0, table.1)?;
+        Ok(g)
+    } }
+
+    fn kind(&self, bits: u32, want: u32) -> Res<u32> { (0..self.kinds.memory_type_count).find(|k| bits >> k & 1 == 1 && self.kinds.memory_types[*k as usize].property_flags & want == want).ok_or("no memory of that kind on the card".into()) }
+    fn address(&self, b: u64) -> u64 { let i = BufferDeviceAddressInfo { buffer: b, ..Default::default() }; unsafe { (self.c.get_buffer_device_address)(self.device, &i) } }
+    pub fn buffer(&self, size: u64, seen: bool) -> Res<Piece> { self.buffer_of(size, if seen { MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT | MEMORY_PROPERTY_HOST_CACHED_BIT } else { MEMORY_PROPERTY_DEVICE_LOCAL_BIT }) }
+    fn buffer_of(&self, size: u64, want: u32) -> Res<Piece> { unsafe {
+        let seen = want & MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0;
+        let i = BufferCreateInfo { size, usage: uses(), ..Default::default() };
+        let mut p = Piece::default();
+        ok((self.c.create_buffer)(self.device, &i, std::ptr::null(), &mut p.buffer), "a buffer")?;
+        let mut r = MemoryRequirements::default();
+        (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r);
+        let kind = self.kind(r.memory_type_bits, want)?;
+        let i = MemoryAllocateInfo { p_next: at(&ALL), allocation_size: r.size, memory_type_index: kind, ..Default::default() };
+        ok((self.c.allocate_memory)(self.device, &i, std::ptr::null(), &mut p.memory), "memory")?;
+        ok((self.c.bind_buffer_memory)(self.device, p.buffer, p.memory, 0), "memory for a buffer")?;
+        if seen { ok((self.c.map_memory)(self.device, p.memory, 0, size, 0, &mut p.seen as *mut u64 as *mut _), "a view of memory")?; }
+        p.card = self.address(p.buffer);
+        Ok(p)
+    } }
+    /// Gives the card memory that is already there.
+    fn import(&self, from: u64, size: u64) -> Res<Piece> { unsafe {
+        const HOST: u32 = EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        let size = size.next_multiple_of(0x1000);
+        let e = ExternalMemoryBufferCreateInfo { handle_types: HOST, ..Default::default() };
+        let i = BufferCreateInfo { p_next: at(&e), size, usage: uses(), ..Default::default() };
+        let mut p = Piece { seen: from, ..Default::default() };
+        ok((self.c.create_buffer)(self.device, &i, std::ptr::null(), &mut p.buffer), "a buffer over the title's memory")?;
+        let mut r = MemoryRequirements::default();
+        (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r);
+        let mut h = MemoryHostPointerPropertiesEXT::default();
+        ok((self.c.get_memory_host_pointer_properties_ext)(self.device, HOST, from as *const _, &mut h), "a look at the title's memory")?;
+        let kind = self.kind(r.memory_type_bits & h.memory_type_bits, 0)?;
+        let host = ImportMemoryHostPointerInfoEXT { p_next: at(&ALL), handle_type: HOST, p_host_pointer: from, ..Default::default() };
+        let i = MemoryAllocateInfo { p_next: at(&host), allocation_size: size, memory_type_index: kind, ..Default::default() };
+        ok((self.c.allocate_memory)(self.device, &i, std::ptr::null(), &mut p.memory), "the title's memory for the card")?;
+        ok((self.c.bind_buffer_memory)(self.device, p.buffer, p.memory, 0), "the title's memory in a buffer")?;
+        p.card = self.address(p.buffer);
+        Ok(p)
+    } }
+
+    // ---- the line of commands
+    pub fn begin(&mut self) -> Res<()> { unsafe {
+        if self.dead { return Err("the card has stopped answering; nothing more is drawn".into()); }
+        if self.open { return Ok(()); }
+        let i = CommandBufferBeginInfo { flags: COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, ..Default::default() };
+        ok((self.c.begin_command_buffer)(self.commands, &i), "new commands")?;
+        for p in [PIPELINE_BIND_POINT_GRAPHICS, PIPELINE_BIND_POINT_COMPUTE] { (self.c.cmd_bind_descriptor_sets)(self.commands, p, self.layout, 0, 1, &self.set, 0, std::ptr::null()); }
+        self.open = true; self.line += 1;
+        Ok(())
+    } }
+    /// Notes when the card has done all before this; what follows is counted as `what` up to the next mark.
+    pub fn mark(&mut self, what: impl FnOnce() -> String) {
+        if self.clock.0 == 0 || !self.open || self.marks.len() >= MARKS as usize { return; }
+        unsafe { (self.c.cmd_write_timestamp2)(self.commands, PIPELINE_STAGE_2_ALL_COMMANDS_BIT, self.clock.0, self.marks.len() as u32) };
+        self.marks.push(what());
+    }
+    /// After a wait: how long the card took for each piece.
+    fn tell(&mut self) {
+        let marks = std::mem::take(&mut self.marks);
+        if marks.is_empty() { return; }
+        let mut t = vec![0u64; marks.len()];
+        let r = unsafe { (self.c.get_query_pool_results)(self.device, self.clock.0, 0, t.len() as u32, t.len() * 8, t.as_mut_ptr() as *mut _, 8, QUERY_RESULT_64_BIT) };
+        unsafe { (self.c.reset_query_pool)(self.device, self.clock.0, 0, MARKS) };
+        if r != 0 { return; }
+        let us = |a: u64, b: u64| b.saturating_sub(a) as f32 * self.clock.1 / 1000.0;
+        let mut o = String::new();
+        if self.last != 0 { o += &format!("CARD  {:.1} us: nothing to do\n", us(self.last, t[0])); }
+        for k in 0..t.len() - 1 { o += &format!("CARD  {:.1} us: {}\n", us(t[k], t[k + 1]), marks[k]); }
+        print!("{o}");
+        self.last = *t.last().unwrap();
+    }
+    /// Hands over what is written so far and goes on writing, so that the card works meanwhile. What `end` promises comes with `end` only.
+    pub fn send(&mut self) -> Res<()> { unsafe {
+        if !self.open || self.turn + 1 >= LINES { return Ok(()); }
+        self.barrier();
+        if !self.marks.is_empty() { self.mark(|| "nothing to do".into()); }
+        ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
+        self.open = false;
+        let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
+        let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
+        ok((self.c.queue_submit2)(self.queue, 1, &s, 0), "sending the commands")?;
+        self.turn += 1; self.commands = self.lines[self.turn];
+        self.begin()?;
+        if !self.marks.is_empty() { self.mark(|| "the start of a line".into()); }
+        Ok(())
+    } }
+    /// Sends all commands and waits until they are done. Our own numbers stay: a draw in the making may need them. The caller sets `used` back.
+    pub fn end(&mut self) -> Res<()> { unsafe {
+        if !self.open { return Ok(()); }
+        self.barrier();
+        if !self.marks.is_empty() { self.mark(|| "nothing to do".into()); }
+        ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
+        self.open = false;
+        let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
+        let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
+        ok((self.c.queue_submit2)(self.queue, 1, &s, self.fence), "sending the commands")?;
+        // "not yet" is no error to Vulkan. Nothing may be used again before the card is done, so after 20 seconds we stop for good.
+        let r = (self.c.wait_for_fences)(self.device, 1, &self.fence, 1, 20_000_000_000);
+        if r != 0 { self.dead = true; return Err(format!("Vulkan: the card is not done after 20 seconds, or lost (answer {r})")); }
+        ok((self.c.reset_fences)(self.device, 1, &self.fence), "the sign")?;
+        self.turn = 0; self.commands = self.lines[0];
+        self.tell();
+        Ok(())
+    } }
+    /// Time to send everything, before the next draw.
+    pub fn full(&self) -> bool { self.used > OWN / 2 || self.used_near > NEAR / 2 }
+    /// Everything before is finished and seen by everything after.
+    pub fn barrier(&self) { unsafe {
+        let m = MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: ACCESS_2_MEMORY_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT | PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT | ACCESS_2_HOST_READ_BIT, ..Default::default() };
+        let d = DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&m), ..Default::default() };
+        (self.c.cmd_pipeline_barrier2)(self.commands, &d);
+    } }
+    /// Room for our own data until the card is done: its place in `own`, or nothing when the commands must be sent first.
+    pub fn room(&mut self, size: u64) -> Option<u64> { let a = self.used.next_multiple_of(256); if a + size > OWN { return None; } self.used = a + size; Some(a) }
+
+    pub fn room_near(&mut self, size: u64) -> Option<u64> { let a = self.used_near.next_multiple_of(64); if a + size > NEAR { return None; } self.used_near = a + size; Some(a) }
+
+    // ---- pictures
+    pub fn image(&mut self, i: &ImageCreateInfo) -> Res<(u64, u64, u64)> { unsafe {
+        let (mut image, mut memory) = (0, 0);
+        ok((self.c.create_image)(self.device, i, std::ptr::null(), &mut image), "a picture")?;
+        let mut r = MemoryRequirements::default();
+        (self.c.get_image_memory_requirements)(self.device, image, &mut r);
+        // the PC's other programs need the card too
+        if self.held + r.size > PICTURES { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
+        let a = MemoryAllocateInfo { allocation_size: r.size, memory_type_index: self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?, ..Default::default() };
+        ok((self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory), "memory for a picture")?;
+        ok((self.c.bind_image_memory)(self.device, image, memory, 0), "memory in a picture")?;
+        // from now on it stays in the one general state
+        let b = ImageMemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT, new_layout: IMAGE_LAYOUT_GENERAL, image, subresource_range: whole(aspect(i.format)), src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX, ..Default::default() };
+        let d = DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: at(&b), ..Default::default() };
+        self.begin()?;
+        (self.c.cmd_pipeline_barrier2)(self.commands, &d);
+        self.held += r.size;
+        crate::gpu::most("MB of pictures at most", self.held >> 20);
+        Ok((image, memory, r.size))
+    } }
+    /// Gives a picture back. Only when the card is done with everything that uses it. Views come with their place in the set, if they have one.
+    pub fn drop_image(&mut self, (image, memory, size): (u64, u64, u64), views: impl Iterator<Item = (u64, Option<(usize, u32)>)>) { unsafe {
+        for (v, place) in views { (self.c.destroy_image_view)(self.device, v, std::ptr::null()); if let Some((binding, k)) = place { self.free[binding].push(k); } }
+        (self.c.destroy_image)(self.device, image, std::ptr::null());
+        (self.c.free_memory)(self.device, memory, std::ptr::null());
+        self.held -= size;
+    } }
+    /// How many places for pictures are taken.
+    pub fn places(&self) -> u32 { self.next[0] - self.free[0].len() as u32 }
+    pub fn view(&self, i: &ImageViewCreateInfo) -> Res<u64> { let mut v = 0; ok(unsafe { (self.c.create_image_view)(self.device, i, std::ptr::null(), &mut v) }, "a view of a picture")?; Ok(v) }
+    /// Puts a view or a sampler into the set; its number there.
+    pub fn choose(&mut self, binding: u32, thing: u64) -> Res<u32> {
+        let k = if let Some(k) = self.free[binding as usize].pop() { k } else {
+            let k = self.next[binding as usize];
+            if k >= [IMAGES, SAMPLERS, STORES][binding as usize] { return Err("the set of pictures is full".into()); }
+            self.next[binding as usize] += 1; k
+        };
+        let i = if binding == 1 { DescriptorImageInfo { sampler: thing, ..Default::default() } } else { DescriptorImageInfo { image_view: thing, image_layout: IMAGE_LAYOUT_GENERAL, ..Default::default() } };
+        let w = WriteDescriptorSet { dst_set: self.set, dst_binding: binding, dst_array_element: k, descriptor_count: 1, descriptor_type: [DESCRIPTOR_TYPE_SAMPLED_IMAGE, DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_IMAGE][binding as usize], p_image_info: at(&i), ..Default::default() };
+        unsafe { (self.c.update_descriptor_sets)(self.device, 1, &w, 0, std::ptr::null()) };
+        Ok(k)
+    }
+    pub fn program(&self, words: &[u32]) -> Res<u64> { let i = ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: at(words), ..Default::default() }; let mut m = 0; ok(unsafe { (self.c.create_shader_module)(self.device, &i, std::ptr::null(), &mut m) }, "a program")?; Ok(m) }
+}
+pub fn aspect(format: u32) -> u32 { match format { vk::FORMAT_D32_SFLOAT | vk::FORMAT_D16_UNORM => IMAGE_ASPECT_DEPTH_BIT, vk::FORMAT_D32_SFLOAT_S8_UINT => IMAGE_ASPECT_DEPTH_BIT | IMAGE_ASPECT_STENCIL_BIT, _ => IMAGE_ASPECT_COLOR_BIT } }
+pub fn whole(aspect: u32) -> ImageSubresourceRange { ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: u32::MAX, base_array_layer: 0, layer_count: u32::MAX } }

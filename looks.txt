@@ -1,0 +1,7 @@
+# How the picture looks. Read once at the start. Delete this file, or put a # before a line, for the original.
+height=1440     # rows the scene is drawn with (1080 original, up to 2160)
+upscale=2160    # rows our own upscaling makes of it; the menus are drawn that sharp too
+filter=16       # floors and walls at a slant stay sharp
+stretch=1       # clean fit into the window
+rays=3          # ray tracing: 1 shade in corners, 2 lamp shadows too, 3 reflections too
+# width=3440    # wide picture (21:9): only for a wide screen

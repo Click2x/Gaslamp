@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What we draw better than the original, as the player set it: looks.txt beside Play.cmd (only `play` reads it), or BB_LOOKS="height=1440 filter=16" for one run
+//! (BB_LOOKS="" is the original). Without either, all is as the title asks for it. width=3440 beside height=1440 is a wide picture:
+//! the title's camera then sees more at the sides, menus stay in shape in the middle.
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Looks {
+    /// how many rows a picture of screen size is drawn with; the title's own are 1080. In steps of 180, so that half of it stays whole
+    pub height: u32,
+    /// and with how many points in a row; the title's own are 1920. Without it the shape stays 16 to 9
+    pub width: u32,
+    /// from how many places along a slanted surface a texture is taken, at least; 0: as the title says
+    pub filter: u32,
+    /// the finished picture goes into the window in our own, clean way
+    pub stretch: bool,
+    /// how many rows the picture has after our own upscaling over time, before the menus are drawn over it; 0: without it
+    pub upscale: u32,
+    /// rays: 1 for the shade in corners, 2 for shadows of the lamps too, 3 for reflections too
+    pub rays: u32,
+}
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0 };
+
+fn read(s: &str) -> (Looks, Vec<String>) {
+    let (mut l, mut odd, mut width) = (ORIGINAL, vec![], None);
+    for w in s.lines().map(|x| x.split('#').next().unwrap()).flat_map(str::split_whitespace) {
+        match w.split_once('=').and_then(|(k, v)| Some((k, v.parse::<u32>().ok()?))) {
+            Some(("height", v)) if (1080..=2160).contains(&v) && v % 180 == 0 => l.height = v,
+            Some(("width", v)) if v % 2 == 0 => width = Some(v),
+            Some(("filter", v)) if matches!(v, 0 | 2 | 4 | 8 | 16) => l.filter = v,
+            Some(("stretch", v)) if v < 2 => l.stretch = v == 1,
+            Some(("upscale", v)) if v == 0 || (1080..=2160).contains(&v) && v % 180 == 0 => l.upscale = v,
+            Some(("rays", v)) if v < 4 => l.rays = v,
+            _ => odd.push(w.to_string()),
+        }
+    }
+    let plain = l.height * 16 / 9;
+    l.width = width.unwrap_or(plain);
+    // up to twice as wide as 16 to 9
+    if !(plain..=2 * plain).contains(&l.width) { odd.push(format!("width={} beside height={}", l.width, l.height)); l.width = plain; }
+    if l.upscale > 0 && l.upscale < l.height { odd.push(format!("upscale={} below height={}", l.upscale, l.height)); l.upscale = 0; }
+    (l, odd)
+}
+pub fn looks() -> &'static Looks {
+    static L: OnceLock<Looks> = OnceLock::new();
+    L.get_or_init(|| {
+        let (l, odd) = read(&std::env::var("BB_LOOKS").ok().or_else(|| std::fs::read_to_string("looks.txt").ok().filter(|_| std::env::args().nth(1).as_deref() == Some("play"))).unwrap_or_default());
+        for w in odd { println!("NOTE  looks: {w} is not understood"); }
+        if l != ORIGINAL { println!("      {l:?}"); }
+        l
+    })
+}
+/// Pictures of the screen come in three sizes. The title's own; MORE: as many points as the scene is drawn with; MOST: as many as
+/// it has after the upscaling, for the menus and what is shown.
+pub const MORE: u8 = 1;
+pub const MOST: u8 = 2;
+/// Whether pictures of the screen are anything else than the title knows them.
+pub fn more() -> bool { let l = looks(); (l.width, l.height) != (1920, 1080) || l.upscale > 0 || l.rays > 0 }
+fn size(level: u8) -> (u32, u32) { let l = looks(); match level { 0 => (1920, 1080), MOST if l.upscale > 0 => (l.width * l.upscale / l.height, l.upscale), _ => (l.width, l.height) } }
+/// How much larger, across and down, a picture of this level is.
+pub fn scale(level: u8) -> [f32; 2] { let (w, h) = size(level); [w as f32 / 1920.0, h as f32 / 1080.0] }
+/// The points of such a picture, for a whole screen of the title.
+pub fn screen(level: u8) -> [u32; 2] { let (w, h) = size(level); [w, h] }
+/// A size in points of the title, in points of a picture of this level.
+pub fn larger(w: u32, h: u32, level: u8) -> (u32, u32) { let (a, b) = size(level); ((w * a).div_ceil(1920), (h * b).div_ceil(1080)) }
+/// How wide the picture is for its height.
+pub fn shape() -> f32 { let l = looks(); l.width as f32 / l.height as f32 }
+/// For a wide picture: where the part of 16 to 9 in its middle begins, and how wide it is.
+pub fn middle(level: u8) -> Option<(f32, f32)> { let (a, b) = size(level); let w = b * 16 / 9; (a > w).then_some(((a - w) as f32 / 2.0, w as f32)) }
+
+/// The title's cameras begin as four numbers in its program: how far they open, the shape 16 to 9, the nearest and the farthest
+/// they see. All places where the shape stands in the program (its first module, version 1.0), and what must stand there.
+const CAMERAS: [usize; 27] = [0x14312a5, 0x1432e83, 0x14334f5, 0x1436252, 0x1436327, 0x14363b0, 0x143a35d, 0x144450c, 0x14462bc, 0x157038a, 0x157062a, 0x15708cc, 0x1570b67, 0x197409e,
+    0x199eb04, 0x19a6172, 0x19ba4c8, 0x1a081e6, 0x1a08482, 0x1a0871f, 0x1a089bc, 0x1a08c59, 0x1d1456c, 0x1d16632, 0x1da8006, 0x1edcae3, 0x1edcd81];
+/// Gives them the shape of a wide picture, so that the title itself also keeps what is seen at the sides. Nothing on the disk changes.
+pub fn widen(program: &mut [u8]) {
+    if middle(MORE).is_none() { return; }
+    let was = (16.0f32 / 9.0).to_le_bytes();
+    if CAMERAS.iter().any(|a| program.get(*a..*a + 4) != Some(&was[..])) { println!("NOTE  looks: this is another version of the title, its cameras stay as they are"); return; }
+    for a in CAMERAS { program[a..a + 4].copy_from_slice(&shape().to_le_bytes()); }
+}
+/// Whether a picture that draws go into belongs to the screen: as wide as at least half of it, and of its shape. Its rows
+/// may be known only up to whole tiles.
+pub fn of_screen(width: u32, height: u32) -> bool { width >= 960 && (height * 16).abs_diff(width * 9) <= 64 * 16 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_and_shapes() {
+        assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, rays: 0 }, vec![]));
+        assert_eq!(read("width=3440 height=1440 stretch=1").0, Looks { height: 1440, width: 3440, filter: 0, stretch: true, upscale: 0, rays: 0 });
+        assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, rays: 0 });
+        assert_eq!(read("height=1440 upscale=1080").1, vec!["upscale=1080 below height=1440".to_string()]);
+        assert_eq!(read("width=1280"), (ORIGINAL, vec!["width=1280 beside height=1080".into()]));
+        assert_eq!(read(" height=720 colour=9 filter"), (ORIGINAL, vec!["height=720".into(), "colour=9".into(), "filter".into()]));
+        assert_eq!([(1920, 1080), (1920, 1088), (960, 540), (960, 576), (1024, 1024), (1176, 441), (480, 270), (2048, 1024)].map(|(w, h)| of_screen(w, h)), [true, true, true, true, false, false, false, false]);
+    }
+}

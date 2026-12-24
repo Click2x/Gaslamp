@@ -1,0 +1,66 @@
+# Better than the original: sharper, wide screens, upscaling, ray tracing
+
+Design, 23 Dec 2026; the table below says what is built. The owner asked for all four and for "getting this thing looking amazing".
+
+## What we know (from earlier runs, first room, 1920 x 1080, RTX 3090)
+
+| Fact | Where from | What follows |
+|---|---|---|
+| Per picture the card works 13 ms and has nothing to do for 27 ms (seven pictures, with the timer on, which slows a run) | `tools/card.py logs/card8.txt` | The card has room. What holds us at 30 is our own preparing |
+| Work goes to the card in portions while we prepare the rest, so both already work at the same time. In the walk we wait only 4 ms per picture; preparing 1,500 draws takes 20 to 23 ms | `tools/times.py` on a tour's log | New effects can fill the card's free time. An earlier version of this page said we prepare and wait in turns: that was wrong |
+| The title draws depth and several 1920 x 1080 pictures of surface properties first and lights them afterwards | `BB_STEPS` logs | Good ground for ray tracing: position and direction of each surface are already there |
+| The card offers `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`; our Vulkan list holds them | `vulkaninfo`, `src/vk.rs` | Rays need no outside library |
+| Textures are filtered as the title asks; the card can do 16 times | `src/draw.rs`, `vulkaninfo` | Sharper floors and walls at a slant are a small change |
+| The finished picture is stretched to the window in the simplest way | `src/screen.rs` | A better stretch is small and stands alone |
+| Windows runs at 1920 x 1080; the connected screens also report 3840 x 2160 and 2560 x 1080 | Windows, 23 Dec | 4K and 21:9 can probably be seen here, after changing the Windows setting |
+
+Upscaling makes a game faster only when the card is what holds it back. That is not so now: drawing smaller would gain nothing. It pays once we draw for 4K or trace rays.
+
+## Order
+
+Each step has a switch, is off until it passed its gate, and leaves the original look one key away.
+
+| Step | What you see | What we do | Gate |
+|---|---|---|---|
+| 1. Room to work | Steadier 30, fewer dips | Make preparing a draw cheaper. **Built:** 12 % less (22.4 to 19.8 ms per picture) | Slowest second 29 or more: **not reached**, 21 to 25 in the walk |
+| 2. Sharper | Clean floors and walls, fewer stair steps; a better stretch in the window | 16 times filtering; our own sharp stretch (Keys' cubic, `src/stretch.rs`). **Built:** `filter`, `stretch`. Larger shadow pictures: not done | Before and after side by side; 30 held |
+| 3. More points | 1440p or 4K drawn for real | Every picture of screen size is made larger; programs that count in points are told so. **Built:** `height`; 29.5 pictures per second at 4K in the walk | Tour at each size; 30 held at 1440p |
+| 4. Wide screens | 21:9 without bars, seeing more at the sides | The camera's width in the title's memory; what is left out at the edges; menus and bars stay in shape. **Built:** `width`; 28.5 per second at 3440 x 1440, walk and menu only | Tour at 21:9; nothing appears late at the edges; menus not stretched |
+| 5. Upscaling | 4K look at the cost of 1440p | Our own, over several pictures: shift the camera by parts of a point, follow what moves, keep the history. **Built:** `upscale` (`src/upscale.rs`); 27 to 30 per second from 1440p to 4K at all six stops, no trails found by eye | No trails behind the hunter; better than step 2's stretch side by side |
+| 6. Ray tracing | Soft contact shadows, real shadows from lamps, then reflections on wet stone and glass | See below. **Built:** the shade in corners, `rays=1`, shadows of lamps, `rays=2`, and reflections, `rays=3` (`src/rays.rs`, `gcn::lamps`); 28.4 per second in the walk with upscaling to 4K | Each effect alone, side by side; 30 held at 1440p with step 5 |
+
+Step 4 may change places with 3 or 5.
+
+## Ray tracing, in three parts
+
+1. **The world as triangles for rays. Built.** While the title draws a solid object, its own program also writes down where each corner went. That needs no knowledge of the object, and people with bones come out right. In the first room: 1.47 million triangles in 256 objects, built anew for each picture in 4 ms of the card's time. What is behind the camera or beside the picture is not drawn by the title, so rays that go there find nothing. Objects with holes in their texture (leaves, torn cloth) are left out.
+2. **Shade in corners and shadows from lamps.** Few rays for each point, then smoothed. The shade in corners is built: six rays for each point, up to 1.5 long, then the mean of 16 neighbours, about 2 ms at 1440p. It takes the place of the title's own shade, so nothing is darkened twice. **Shadows from lamps are built too** (`rays=2`): every lamp in the title's lighting programs works out the way from the point to the lamp and then fades with one over its reach squared. `gcn::lamps` finds that pattern in the programs themselves (26 of them, 1 to 12 lamps each), and the translation adds one ray there. Whatever stands between makes the lamp fade out fully. The last 0.45 before the lamp do not count, or a lantern would shadow itself. With upscaling on the edges are soft, without it hard. Not covered: a family of four programs (38 of 350 lamp draws in the first room) that works differently, and the main light, which keeps the title's own shadow picture.
+3. **Reflections. Built** (`rays=3`). The title's first program of light mixes the light of the surroundings with a picture of reflections, by its own mirror law and each surface's gloss. In the rooms seen so far it gets a single empty point there; ours goes into that slot. One ray for each point, spread as the gloss says. The colour of what it meets comes from the last finished scene, if that spot could be seen there; if not, only 15 % of the surroundings' light is taken away. The answer is smoothed over neighbours and carried along from picture to picture. Limits: nothing outside the picture has a colour, and mirrors run one picture behind.
+
+All light replaced by traced light is not planned: the title's light is set by hand, and the look would no longer be its own.
+
+## How it looks and runs (23 December 2026)
+
+- `looks.txt` holds the settings meant for playing: 1440 rows made into 2160, `rays=3`. Six stops: 29.2 to 29.9 pictures per second (the title's own limit is 30); original look 29.8 to 30; 21:9, four stops, 29.0 to 29.5. These hold only while nothing else loads the PC: during a large build of another project the same runs fell to 26 and below.
+- A blocked lamp keeps part of its light (the fade goes only 40 % of the way to dark). Many lamps stand behind furniture to brighten a corner; blocked in full, shelves went black. The scene is still about 16 % darker than the original.
+- The upscaled picture is sharpened as it is shown; the kept one is not.
+- The Vulkan checker started (the tour script now demands proof of that) and had nothing to say, one run of the walk.
+- Known blemish: in 21:9 the sides beside the character creator are grey instead of black.
+- Seen so far: the first room only.
+
+## What may go wrong
+
+- **Movement.** Step 5 needs to know where each point was one picture ago. The title's blur gives the camera's movement exactly, but that of objects only in steps of about 7 points. So moving objects keep less history and are a little less sharp.
+- **Sizes fixed in the title.** Some programs may count on 1920 x 1080. We find them only by looking.
+- **30 pictures per second stay.** The title's movement may be tied to that pace. More is a question of its own.
+- **Only one room is known.** Larger places may already need the card's free time.
+- **Original faults look like ours.** No picture was compared with the console yet. Every step is compared with our own picture before it.
+
+## The owner decides
+
+- **DLSS.** NVIDIA's upscaler is a closed library. It breaks "write it all ourselves" and does not go together with giving the program away under the GPL. Not planned.
+- **Sound first or looks first.** Sound was next on the list and does not depend on any of this.
+
+## Sources
+
+Khronos' Vulkan and SPIR-V documents; published papers on filtering, upscaling over time and smoothing of traced light; our own runs. No code of other PS4 projects.

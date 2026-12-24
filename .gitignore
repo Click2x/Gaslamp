@@ -1,0 +1,14 @@
+target/
+*.bin
+*.prx
+*.sprx
+*.elf
+*.dcx
+*.pkg
+logs/
+saves/
+cache/
+folder.txt
+play-saves/
+play-saves-kept/
+play/

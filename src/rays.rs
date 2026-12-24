@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Rays through the picture's own world. While the title draws its objects, its programs also write down where each corner went
+//! (`Ask::record`): everything it draws for this picture, people with bones too, as triangles, with nothing known about the objects.
+//! What the title does not draw, such as things behind the camera, no ray can find. Corners are kept as the camera's x, y and
+//! distance; one stretch across and down, which the title's own numbers give, makes true lengths of that.
+use crate::{gfx::{self, at, ok, Gfx, Piece}, pen::{Pen, V}, vk::*};
+
+type Res<T> = Result<T, String>;
+/// Room for corners: 12 bytes each.
+const ROOM: u64 = 96 << 20;
+
+/// The title's program for the shade in corners (as `upscale::MOVES`), and where, among the words it loads, the camera's numbers stand.
+pub const SHADE: u64 = 0x0420_d7ba_85cf_8362;
+/// Its first program of light: it reads, one after the other, gloss, depth, direction, mirror colour, shade, the light of the surroundings, and
+/// a picture of reflections. In the rooms seen so far that last one is a single empty point; ours goes there, and the title weighs it by its own law.
+pub const FIRST: u64 = 0x4bf9_0cb4_7d81_b9e3;
+/// Which of the things it needs that picture is.
+pub const SLOT: usize = 9;
+/// The program that puts light, fog and all solid things together: what is seen in a mirror is taken from there, one picture later.
+pub const WHOLE: u64 = 0x98d05afdcbce38f7;
+pub const CAMERA: usize = 8;
+pub const TURN: usize = 48;
+
+/// What the camera is: how wide it opens across and down, two numbers that make a distance of a depth, and which way it looks.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Camera { pub open: [f32; 2], pub far: [f32; 2], /** where it stands */ pub place: [f32; 3], pub turn: [[f32; 3]; 3] }
+impl Camera {
+    /// From the numbers of the program for the corners' shade.
+    pub fn from(n: &[f32]) -> Option<Camera> {
+        let m = n.get(CAMERA..CAMERA + 16)?;
+        let t = n.get(TURN..TURN + 12)?;
+        let row = |k: usize| [t[4 * k], t[4 * k + 1], t[4 * k + 2]];
+        let long = |r: [f32; 3]| (r.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 0.01;
+        // the camera must be a plain one, or nothing is known
+        (m[0] > 0.0 && m[5] > 0.0 && (m[11] - 1.0).abs() < 1e-3 && m[14] < 0.0 && (0..3).all(|k| long(row(k)))).then(|| Camera { open: [m[0], m[5]], far: [m[14], m[15]], place: [t[3], t[7], t[11]], turn: [row(0), row(1), row(2)] })
+    }
+}
+
+struct Store { piece: Piece, size: u64, handle: u64, card: u64 }
+#[derive(Default)]
+pub struct Rays {
+    points: Option<Piece>, used: u64,
+    shapes: Vec<AccelerationStructureGeometryKHR>, ranges: Vec<AccelerationStructureBuildRangeInfoKHR>,
+    /// the list was turned into what rays search: the next object begins a new one
+    built: bool,
+    /// in which picture the list was begun, and in which it was made into that. The count of pictures may go on in the middle of one, so one more is no fault
+    begun: u64, made: u64,
+    low: Option<Store>, top: Option<Store>, scratch: Option<(Piece, u64)>,
+    /// where the finished structure lies on the card
+    pub ready: Option<u64>,
+    pub shade: Option<(u64, u64, usize)>,
+    pub mirror: Option<Mirror>,
+}
+/// For reflections: our programs; the finished scene of the last picture with its distances; rays' first answer; the picture for the title.
+pub struct Mirror { pub trace: u64, pub smooth: u64, pub keep: u64, pub scene: usize, pub mid: usize, /** this picture's answer and the one before, in turns */ pub out: [usize; 2], /** the camera of that scene, and in which picture it was kept */ pub camera: Camera, pub kept: u64, /** in which picture the answer was made */ pub ready: u64 }
+
+impl Rays {
+    /// Room for `n` corners of one object, whose numbers of corners lie at `index` on the card. Gives where they are to be written.
+    pub fn add(&mut self, g: &Gfx, index: u64, wide: bool, count: u32, n: u32, frame: u64) -> Option<u64> {
+        // a list that nothing used (a loading screen, say) must not go on growing
+        if self.built || self.begun + 1 < frame { self.begun = frame; self.built = false; self.used = 0; self.shapes.clear(); self.ranges.clear(); self.ready = None; }
+        if self.points.is_none() { self.points = g.buffer(ROOM, false).ok(); }
+        let at_ = self.points?.card + self.used;
+        if self.used + n as u64 * 12 > ROOM || count < 3 { return None; }
+        self.used += n as u64 * 12;
+        let word = |a| DeviceOrHostAddressConstKHR { device_address: a };
+        let t = AccelerationStructureGeometryTrianglesDataKHR { vertex_format: FORMAT_R32G32B32_SFLOAT, vertex_data: word(at_), vertex_stride: 12, max_vertex: n - 1, index_type: if wide { INDEX_TYPE_UINT32 } else { INDEX_TYPE_UINT16 }, index_data: word(index), ..Default::default() };
+        self.shapes.push(AccelerationStructureGeometryKHR { geometry_type: GEOMETRY_TYPE_TRIANGLES_KHR, geometry: AccelerationStructureGeometryDataKHR { triangles: t }, flags: GEOMETRY_OPAQUE_BIT_KHR, ..Default::default() });
+        self.ranges.push(AccelerationStructureBuildRangeInfoKHR { primitive_count: count / 3, ..Default::default() });
+        Some(at_)
+    }
+    /// What rays of this picture search, once it is built.
+    pub fn world(&self, frame: u64) -> Option<u64> { self.ready.filter(|_| self.built && frame <= self.made + 1) }
+    pub fn objects(&self) -> usize { self.shapes.len() }
+    pub fn triangles(&self) -> u32 { self.ranges.iter().map(|r| r.primitive_count).sum() }
+    fn store(g: &Gfx, had: &mut Option<Store>, kind: u32, size: u64) -> Res<(u64, u64)> {
+        if had.as_ref().is_none_or(|s| s.size < size) {
+            let size = size + size / 2;
+            let piece = g.buffer(size, false)?;
+            let i = AccelerationStructureCreateInfoKHR { buffer: piece.buffer, size, type_: kind, ..Default::default() };
+            let mut handle = 0;
+            ok(unsafe { (g.c.create_acceleration_structure_khr)(g.device, &i, std::ptr::null(), &mut handle) }, "room for what rays search")?;
+            let i = AccelerationStructureDeviceAddressInfoKHR { acceleration_structure: handle, ..Default::default() };
+            let card = unsafe { (g.c.get_acceleration_structure_device_address_khr)(g.device, &i) };
+            // an older, smaller one may still be in use; it grows a few times at most, so it stays
+            *had = Some(Store { piece, size, handle, card });
+        }
+        let s = had.as_ref().unwrap(); let _ = s.piece;
+        Ok((s.handle, s.card))
+    }
+    /// Makes what rays search out of all objects so far. The line of commands is open, and nothing is being drawn.
+    pub fn build(&mut self, g: &mut Gfx, camera: &Camera, frame: u64) -> Res<Option<u64>> {
+        if self.built { return Ok(self.world(frame)); }
+        if self.shapes.is_empty() || self.begun + 1 < frame { return Ok(None); }
+        (self.built, self.made) = (true, frame);
+        let info = |kind: u32, shapes: &[AccelerationStructureGeometryKHR]| AccelerationStructureBuildGeometryInfoKHR { type_: kind, flags: BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, mode: BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, geometry_count: shapes.len() as u32, p_geometries: shapes.as_ptr() as u64, ..Default::default() };
+        let need = |g: &Gfx, i: &AccelerationStructureBuildGeometryInfoKHR, counts: &[u32]| { let mut s = AccelerationStructureBuildSizesInfoKHR::default(); unsafe { (g.c.get_acceleration_structure_build_sizes_khr)(g.device, ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, i, counts.as_ptr(), &mut s) }; s };
+        let mut low = info(ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &self.shapes);
+        let counts: Vec<u32> = self.ranges.iter().map(|r| r.primitive_count).collect();
+        let a = need(g, &low, &counts);
+        let (handle, card) = Self::store(g, &mut self.low, ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, a.acceleration_structure_size)?;
+        // one thing of all: stretched so that lengths are true
+        let mut one = [0u32; 16];
+        (one[0], one[5], one[10]) = (camera.open[0].to_bits(), camera.open[1].to_bits(), 1f32.to_bits());
+        one[12] = 0xff << 24; one[13] = 1 << 24; // both sides count (VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR)
+        (one[14], one[15]) = (card as u32, (card >> 32) as u32);
+        let place = g.room_near(64).ok_or("no room for our own numbers")?;
+        unsafe { std::ptr::copy_nonoverlapping(one.as_ptr(), (g.near.seen + place) as *mut u32, 16) };
+        let shape = [AccelerationStructureGeometryKHR { geometry_type: GEOMETRY_TYPE_INSTANCES_KHR, geometry: AccelerationStructureGeometryDataKHR { instances: AccelerationStructureGeometryInstancesDataKHR { data: DeviceOrHostAddressConstKHR { device_address: g.near.card + place }, ..Default::default() } }, flags: GEOMETRY_OPAQUE_BIT_KHR, ..Default::default() }];
+        let mut top = info(ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &shape);
+        let b = need(g, &top, &[1]);
+        let (handle2, card2) = Self::store(g, &mut self.top, ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, b.acceleration_structure_size)?;
+        let work = a.build_scratch_size.max(b.build_scratch_size) + 256;
+        if self.scratch.as_ref().is_none_or(|s| s.1 < work) { let n = work + work / 2; self.scratch = Some((g.buffer(n, false)?, n)); }
+        let scratch = DeviceOrHostAddressKHR { device_address: self.scratch.as_ref().unwrap().0.card.next_multiple_of(256) };
+        (low.dst_acceleration_structure, low.scratch_data) = (handle, scratch);
+        (top.dst_acceleration_structure, top.scratch_data) = (handle2, scratch);
+        let one = AccelerationStructureBuildRangeInfoKHR { primitive_count: 1, ..Default::default() };
+        g.barrier();
+        unsafe {
+            let r = self.ranges.as_ptr(); (g.c.cmd_build_acceleration_structures_khr)(g.commands, 1, &low, &r as *const _ as *const _);
+            g.barrier();
+            let r = &one as *const _; (g.c.cmd_build_acceleration_structures_khr)(g.commands, 1, &top, &r as *const _ as *const _);
+        }
+        g.barrier();
+        self.ready = Some(card2);
+        Ok(self.ready)
+    }
+}
+
+/// What the program for the shade in corners is given.
+#[repr(C)]
+pub struct Given { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub old: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub turn: [[f32; 3]; 3], pub sampler: u32, pub reach: f32, pub strength: f32 }
+
+/// Of a depth: how far away.
+fn far<'a>(p: &'a Pen, d: V<'a>) -> V<'a> { p.num(1.0) / (d * p.given(4) + p.given(5)) }
+
+/// First half: for every point some rays into the open half around its surface. How near they hit counts.
+pub fn shade(rays: u32) -> Vec<u32> {
+    let pen = Pen::new(true);
+    { let p = &pen;
+    let world = p.given_long(0);
+    let me = p.spot();
+    let at_ = me.to_whole();
+    let size = p.given_many(6, 2);
+    let d = p.fetch(p.given(10), at_).at(0);
+    let w = far(p, d);
+    let place = (me.to_num() + 0.5 - p.given_many(8, 2)) / size;
+    let (x, y) = ((place.at(0) * 2.0 - 1.0) * w * p.given(2), (p.num(1.0) - place.at(1) * 2.0) * w * p.given(3));
+    let here = p.all(&[x, y, w]);
+    // the title keeps directions as the world has them; the rows of its numbers turn from the camera's to the world's
+    let f = p.sample(p.given(11), p.given(14 + 11), (me.to_num() + 0.5) / size) * 2.0 - 1.0;
+    let turn = |k: u32| (0..3).map(|r| f.at(r) * p.given(16 + 3 * r + k)).reduce(|a, b| a + b).unwrap();
+    let n = p.all(&[turn(0), turn(1), turn(2)]);
+    let n = n / n.dot(n).sqrt().max(p.num(1e-4));
+    // two directions across the surface (Duff and others 2017)
+    let s = p.num(0.0).less(n.at(2)).choose(p.num(1.0), p.num(-1.0));
+    let a = p.num(-1.0) / (s + n.at(2));
+    let b = n.at(0) * n.at(1) * a;
+    let u = p.all(&[s * n.at(0) * n.at(0) * a + 1.0, s * b, -(s * n.at(0))]);
+    let v = p.all(&[b, s + n.at(1) * n.at(1) * a, -n.at(1)]);
+    // sixteen neighbours look sixteen ways; the second half brings them together
+    fn spin(k: V<'_>) -> V<'_> { let q = k / 4.0; k - q.floor() * 4.0 }
+    let (qx, qy) = (spin(me.at(0).to_num()), spin(me.at(1).to_num()));
+    let turnby = (qx * 5.0 + qy * 3.0 + p.num(0.5)) / 16.0; // 0 to 1.6
+    let ring = (qx * 3.0 + qy * 7.0) / 16.0; let ring = ring - ring.floor();
+    let reach = p.given(26);
+    let from = here + n * (w * 0.0015 + 0.004);
+    let mut dark = p.num(0.0);
+    for k in 0..rays {
+        let part = (p.num(k as f32) + ring + 0.03) / rays as f32;
+        let out = part.sqrt();
+        let round = (turnby + k as f32 * 0.618_034) * std::f32::consts::TAU;
+        let way = u * (out * round.cos()) + v * (out * round.sin()) + n * (p.num(1.0) - part).max(p.num(0.0)).sqrt();
+        let (hit, t) = p.ray(world, from, p.num(0.0), way, reach);
+        let near = p.num(1.0) - t / reach;
+        dark = dark + hit.choose(near.clamp(p.num(0.0), p.num(1.0)), p.num(0.0));
+    }
+    let light = p.num(1.0) - dark * p.given(27) / rays as f32;
+    // nothing for the empty sky
+    let light = d.less(p.num(0.99999)).choose(light, p.num(1.0)).clamp(p.num(0.0), p.num(1.0));
+    p.write(p.given(13), me, p.all(&[light, w, p.num(0.0), p.num(1.0)]));
+    }
+    pen.done()
+}
+/// Second half: the mean of four by four neighbours at the same distance, put where the title keeps its own shade; the rest of that picture stays.
+pub fn smooth() -> Vec<u32> {
+    let pen = Pen::new(true);
+    { let p = &pen;
+    let me = p.spot().to_whole();
+    let last = p.given_many(6, 2).to_whole() - p.all(&[p.whole(1), p.whole(1)]);
+    let zero = p.whole(0);
+    let own = p.fetch(p.given(14), me).at(1);
+    let (mut sum, mut weight) = (p.num(0.0), p.num(1e-4));
+    for y in -2..2 { for x in -2..2 {
+        let c = p.fetch(p.given(14), (me + p.all(&[p.whole(x), p.whole(y)])).max(p.all(&[zero, zero])).min(last));
+        let off = (c.at(1) - own).abs() / own;
+        let w = (off * -60.0).exp();
+        sum = sum + c.at(0) * w; weight = weight + w;
+    } }
+    let old = p.fetch(p.given(12), me);
+    p.write(p.given(15), p.spot(), p.all(&[sum / weight, old.at(1), old.at(2), old.at(3)]));
+    }
+    pen.done()
+}
+/// What the programs for reflections are given.
+#[repr(C)]
+pub struct Seen { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub gloss: u32, pub scene: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub sampler: u32, pub turn_by: f32, pub color: u32, pub turn: [[f32; 3]; 3], pub place: [f32; 3], pub old_turn: [[f32; 3]; 3], pub old_place: [f32; 3], pub old_open: [f32; 2], pub before: u32 }
+/// What is no number becomes 0: these pictures are handed on from one to the next, and it would spread.
+fn sound<'a>(p: &'a Pen, v: V<'a>) -> V<'a> { v.abs().less(p.num(1e6)).choose(v, p.num(0.0)) }
+/// Keeps the finished scene, and how far away each point is.
+pub fn keep() -> Vec<u32> {
+    let pen = Pen::new(false);
+    { let p = &pen;
+    let me = p.spot().to_whole();
+    let c = p.fetch(p.given(19), me);
+    let w = far(p, p.fetch(p.given(10), me).at(0));
+    // a single very bright point would sparkle in every mirror
+    let most = p.num(16.0);
+    let c = [0, 1, 2].map(|k| sound(p, c.at(k)).min(most));
+    p.write(p.given(14), p.spot(), p.all(&[c[0], c[1], c[2], w]));
+    }
+    pen.done()
+}
+/// One ray for each point, thrown back from its surface; the duller it is, the more the rays spread. What it meets is looked up in the last
+/// picture, if it could be seen there. If not, only that much is known: the light of the surroundings does not come from there.
+pub fn mirror() -> Vec<u32> {
+    let pen = Pen::new(true);
+    { let p = &pen;
+    let (one, zero) = (p.num(1.0), p.num(0.0));
+    let me = p.spot();
+    let at_ = me.to_whole();
+    let size = p.given_many(6, 2);
+    let d = p.fetch(p.given(10), at_).at(0);
+    let w = far(p, d);
+    let place = (me.to_num() + 0.5 - p.given_many(8, 2)) / size;
+    let here = p.all(&[(place.at(0) * 2.0 - 1.0) * w * p.given(2), (one - place.at(1) * 2.0) * w * p.given(3), w]);
+    let mid = (me.to_num() + 0.5) / size;
+    let f = p.sample(p.given(11), p.given(17), mid) * 2.0 - 1.0;
+    let turn = |k: u32| (0..3).map(|r| f.at(r) * p.given(20 + 3 * r + k)).reduce(|a, b| a + b).unwrap();
+    let n = p.all(&[turn(0), turn(1), turn(2)]);
+    let n = n / n.dot(n).sqrt().max(p.num(1e-4));
+    let gloss = p.sample(p.given(12), p.given(17), mid).at(0);
+    // very dull things keep the title's own
+    let much = ((gloss - 0.12) / 0.1).clamp(zero, one);
+    // two numbers, others for each point and picture (R2 sequence over interleaved gradient noise)
+    fn fract(v: V<'_>) -> V<'_> { v - v.floor() }
+    let (px, py) = (me.at(0).to_num(), me.at(1).to_num());
+    let noise = |a: f32, b: f32| fract(fract(px * a + py * b) * 52.982_918);
+    let r1 = fract(noise(0.067_110_56, 0.005_837_15) + p.given(18));
+    let r2 = fract(noise(0.005_837_15, 0.067_110_56) + p.given(18) * 1.324_718);
+    // the middle direction between coming and going, spread as the title's gloss says: 2 to the 13th at most
+    let power = (gloss * (13.0 * std::f32::consts::LN_2)).exp();
+    let up = ((r1 * 0.9 + 0.1).ln() / (power + 1.0)).exp();
+    let out = (one - up * up).max(zero).sqrt();
+    let round = r2 * std::f32::consts::TAU;
+    let s = zero.less(n.at(2)).choose(one, p.num(-1.0));
+    let a = p.num(-1.0) / (s + n.at(2));
+    let b = n.at(0) * n.at(1) * a;
+    let u = p.all(&[s * n.at(0) * n.at(0) * a + 1.0, s * b, -(s * n.at(0))]);
+    let v = p.all(&[b, s + n.at(1) * n.at(1) * a, -n.at(1)]);
+    let h = u * (out * round.cos()) + v * (out * round.sin()) + n * up;
+    let look = here / here.dot(here).sqrt();
+    let way = look - h * (look.dot(h) * 2.0);
+    let good = zero.less(way.dot(n)).and(zero.less(much)).and(d.less(p.num(0.99999)));
+    let from = here + n * (w * 0.0015 + 0.005);
+    let reach = good.choose(p.num(60.0), p.num(0.0));
+    let (hit, t) = p.ray(p.given_long(0), from, zero, way, reach);
+    let q = from + way * t;
+    // where that was in the last picture
+    let row = |k: u32, base: u32, to: u32| q.at(0) * p.given(base + 3 * k) + q.at(1) * p.given(base + 3 * k + 1) + q.at(2) * p.given(base + 3 * k + 2) + p.given(to + k);
+    let g = [row(0, 20, 29) - p.given(41), row(1, 20, 29) - p.given(42), row(2, 20, 29) - p.given(43)];
+    let old = |k: u32| g[0] * p.given(32 + k) + g[1] * p.given(35 + k) + g[2] * p.given(38 + k);
+    let (ox, oy, oz) = (old(0), old(1), old(2).max(p.num(0.01)));
+    let place = p.all(&[(ox / (oz * p.given(44)) + 1.0) * 0.5, (one - oy / (oz * p.given(45))) * 0.5]);
+    let inside = [0, 1].map(|k| { let x = place.at(k); (x.min(one - x) * 20.0).clamp(zero, one) });
+    let inside = inside[0] * inside[1];
+    let c = p.sample(p.given(13), p.given(17), place.clamp(p.two(0.0, 0.0), p.two(1.0, 1.0)));
+    let same = one - (((c.at(3) - oz).abs() / oz - 0.02) / 0.04).clamp(zero, one);
+    let known = inside * same;
+    let light = p.all(&[c.at(0), c.at(1), c.at(2)]) * known;
+    let share = hit.and(good).choose(known.max(p.num(0.15)) * much, zero);
+    p.write(p.given(14), me, p.all(&[light.at(0) * share, light.at(1) * share, light.at(2) * share, share]));
+    }
+    pen.done()
+}
+/// The mean of the neighbours that lie on the same surface, and of the pictures before: where this point was one picture ago, if it was seen.
+pub fn mirror_smooth() -> Vec<u32> {
+    let pen = Pen::new(false);
+    { let p = &pen;
+    let (one, zero) = (p.num(1.0), p.num(0.0));
+    let me = p.spot().to_whole();
+    let last = p.given_many(6, 2).to_whole() - p.all(&[p.whole(1), p.whole(1)]);
+    let none = p.whole(0);
+    let own = far(p, p.fetch(p.given(10), me).at(0));
+    let face = p.fetch(p.given(11), me) * 2.0 - 1.0;
+    let gloss = p.fetch(p.given(12), me).at(0);
+    let (mut sum, mut weight) = (p.all(&[zero; 4]), p.num(1e-4));
+    // a clear mirror stays sharp
+    let wide = p.num(0.02) + gloss * gloss * 0.8;
+    for y in -2..=2 { for x in -2..=2 {
+        let at_ = (me + p.all(&[p.whole(2 * x), p.whole(2 * y)])).max(p.all(&[none, none])).min(last);
+        let c = p.fetch(p.given(15), at_);
+        let w = far(p, p.fetch(p.given(10), at_).at(0));
+        let g = p.fetch(p.given(11), at_) * 2.0 - 1.0;
+        let turned = one - (g.at(0) * face.at(0) + g.at(1) * face.at(1) + g.at(2) * face.at(2));
+        let k = (-((w - own).abs() / own * 60.0) - turned.max(zero) * 8.0 - wide * ((x * x + y * y) as f32 * 2.0)).exp();
+        sum = sum + c * k; weight = weight + k;
+    } }
+    let c = sum / weight;
+    // the same point in the last picture
+    let size = p.given_many(6, 2);
+    let at_ = (p.spot().to_num() + 0.5 - p.given_many(8, 2)) / size;
+    let here = [(at_.at(0) * 2.0 - 1.0) * own * p.given(2), (one - at_.at(1) * 2.0) * own * p.given(3), own];
+    let row = |k: u32| here[0] * p.given(20 + 3 * k) + here[1] * p.given(21 + 3 * k) + here[2] * p.given(22 + 3 * k) + p.given(29 + k) - p.given(41 + k);
+    let g = [row(0), row(1), row(2)];
+    let old = |k: u32| g[0] * p.given(32 + k) + g[1] * p.given(35 + k) + g[2] * p.given(38 + k);
+    let (ox, oy, oz) = (old(0), old(1), old(2).max(p.num(0.01)));
+    let place = p.all(&[(ox / (oz * p.given(44)) + 1.0) * 0.5, (one - oy / (oz * p.given(45))) * 0.5]);
+    let in_ = place.clamp(p.two(0.0, 0.0), p.two(1.0, 1.0));
+    let moved = (in_ - place).abs();
+    let was = p.sample(p.given(13), p.given(17), in_).at(3);
+    let good = (moved.at(0) + moved.at(1)).less(p.num(1e-6)).and(((was - oz).abs() / oz).less(p.num(0.02)));
+    let b = p.sample(p.given(46), p.given(17), in_);
+    let b = p.all(&[sound(p, b.at(0) * b.at(3)), sound(p, b.at(1) * b.at(3)), sound(p, b.at(2) * b.at(3)), sound(p, b.at(3))]);
+    let c = p.all(&[sound(p, c.at(0)), sound(p, c.at(1)), sound(p, c.at(2)), sound(p, c.at(3))]);
+    let c = c + (b - c) * good.choose(p.num(0.92), zero);
+    let share = c.at(3);
+    let by = one / share.max(p.num(1e-3));
+    p.write(p.given(16), p.spot(), p.all(&[c.at(0) * by, c.at(1) * by, c.at(2) * by, share]));
+    }
+    pen.done()
+}
+pub fn pipe(g: &Gfx, words: &[u32]) -> Res<u64> {
+    let module = g.program(words)?;
+    let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: g.layout, base_pipeline_index: -1, ..Default::default() };
+    let mut p = 0;
+    ok(unsafe { (g.c.create_compute_pipelines)(g.device, g.cache, 1, &i, std::ptr::null(), &mut p) }, "a program of our own")?;
+    Ok(p)
+}
+/// Runs a program of our own over so many points, with these numbers.
+pub fn run<T>(g: &mut Gfx, pipe: u64, given: &T, size: (u32, u32)) -> Res<()> {
+    let n = std::mem::size_of::<T>();
+    let place = g.room_near(n as u64).ok_or("no room for our own numbers")?;
+    let push = [g.near.card + place, 0u64, 0, 0];
+    unsafe {
+        std::ptr::copy_nonoverlapping(given as *const T as *const u8, (g.near.seen + place) as *mut u8, n);
+        g.barrier();
+        (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
+        (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+        (g.c.cmd_dispatch)(g.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
+    }
+    g.barrier();
+    let _ = (at(&0), gfx::whole);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn programs() { for (n, w) in [("shade", super::shade(6)), ("smooth", super::smooth()), ("keep", super::keep()), ("mirror", super::mirror()), ("mirror-smooth", super::mirror_smooth())] { std::fs::write(format!("{}/target/rays-{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); } }
+}
