@@ -6,6 +6,8 @@
       --times 3   the whole round three times
       --window    in a window that does not come to the front (default: none)
       --looks "height=1440 filter=16"   drawn better than the original, as in looks.txt (default: the original)
+      --bare      no pictures: saving one holds everything up for a moment, so this alone gives the true speed
+      --set BB_FLOW=1   one more setting for the runs, as often as needed
       --check     under the Vulkan checker of the SDK, which is slow: each complaint counts as wrong, speeds mean nothing
 
 Each stop is a run of its own of at most 60 seconds, with its own copy of a save; the save it is copied from is compared
@@ -46,8 +48,10 @@ def in_the_way():
     """Why no run may start now, or None. Not being able to tell counts as a reason."""
     def ask(*c):
         return subprocess.run(c, capture_output=True, text=True, errors='replace', check=True).stdout
+    more = HOME / 'busy.txt'  # other programs no run may disturb, one name a line; each PC has its own
+    names = more.read_text(encoding='utf-8-sig').lower().split() if more.is_file() else []
     try:
-        for name in ('bb-port.exe', 'leonida.exe'):
+        for name in ('bb-port.exe', *names):
             if name in ask('tasklist', '/fi', f'imagename eq {name}').lower():
                 return f'{name} is running'
         load = 0
@@ -105,7 +109,7 @@ def checker():
     return all_[-1].parent
 
 
-def visit(stop, out, command, window=False, spare=15, looks='', check=False):
+def visit(stop, out, command, window=False, spare=15, looks='', check=False, bare=False, more=()):
     """One run. Gives back what was found; 'wrong' is empty when all is well."""
     source = HOME / stop['save'] if stop['save'] else None
     if source and not (source.is_dir() and any(source.iterdir())):
@@ -121,6 +125,9 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('BB_', 'VK_'))}
     env |= {'BB_SAVES': str(saves), 'BB_SHOT': str(shots), 'BB_SHOTS': stop['pictures'], 'BB_FAST': stop['fast'], 'BB_PACE': '1',
             'BB_KEYS': stop['keys'] or 'p99999999:cross'}  # a plan, even for a time that never comes, keeps controllers out
+    if bare:
+        env['BB_SHOTS'] = 'p99999999'
+    env |= dict(more)
     env['BB_LOOKS'] = looks  # also when empty: a tour does not depend on the player's looks.txt
     if window:
         env['BB_WINDOW'] = '1'
@@ -155,7 +162,7 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False):
     elif len(rates) < 5:
         wrong.append(f'only {len(rates)} seconds could be measured there')
     names = sorted(shots.glob('*.png'))
-    if len(names) < (1 if check else 3):
+    if len(names) < (0 if bare else 1 if check else 3):
         wrong.append(f'only {len(names)} pictures')
     if names:
         black, same = look(names)
@@ -170,23 +177,23 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False):
             'per_second': round(statistics.mean(rates), 1) if rates else None, 'slowest': min(rates, default=None)}
 
 
-def last_speeds(root, now):
+def last_speeds(root, now, bare=False):
     """The newest speed of each stop from earlier tours."""
     found = {}
     for f in sorted(root.glob('*/tour.json')):
         if f.parent == now:
             continue
         t = json.loads(f.read_text(encoding='utf-8'))
-        if t.get('check'):
+        if t.get('check') or t.get('bare', False) != bare:
             continue
         found |= {(r['stop'], t['window'], t.get('looks', '')): r['per_second'] for r in t['results'] if not r['wrong']}
     return found
 
 
-def tour(chosen, times, command, root, window=False, free=in_the_way, rest=5, looks='', check=False):
+def tour(chosen, times, command, root, window=False, free=in_the_way, rest=5, looks='', check=False, bare=False, more=()):
     out = root / time.strftime('%Y-%m-%d-%H%M%S')
     out.mkdir(parents=True)
-    old, results, ended, card = last_speeds(root, out), [], None, None
+    old, results, ended, card = last_speeds(root, out, bare), [], None, None
     print(f'{len(chosen) * times} runs, about {sum(s["seconds"] + 5 + rest for s in chosen) * times / 60:.0f} minutes; all of it goes to {out}', flush=True)
     try:
         try:
@@ -200,7 +207,7 @@ def tour(chosen, times, command, root, window=False, free=in_the_way, rest=5, lo
             if why := free():
                 ended = f'before {s["name"]}: {why}'
                 break
-            r = visit(s, out / f'{n}-{s["name"]}', command, window, looks=looks, check=check)
+            r = visit(s, out / f'{n}-{s["name"]}', command, window, looks=looks, check=check, bare=bare, more=more)
             results.append(r | {'round': n})
             was = old.get((s['name'], window, looks))
             print(f"{'WRONG' if r['wrong'] else 'fine '}  {n} {s['name']:<9} {r['per_second'] or '-':>5} pictures per second, slowest second {'-' if r['slowest'] is None else r['slowest']}, {r['pictures']} pictures"
@@ -214,7 +221,7 @@ def tour(chosen, times, command, root, window=False, free=in_the_way, rest=5, lo
         if card:
             card.kill()
             card.wait()
-        (out / 'tour.json').write_text(json.dumps({'window': window, 'looks': looks, 'check': check, 'times': times, 'ended': ended, 'results': results}, indent=1), encoding='utf-8')
+        (out / 'tour.json').write_text(json.dumps({'window': window, 'looks': looks, 'check': check, 'bare': bare, 'times': times, 'ended': ended, 'results': results}, indent=1), encoding='utf-8')
     print(f'STOP  {ended}' if ended else f'PASS  {times} of {times} rounds; now look at the sheets: whether the pictures are right, only a person can tell')
     return not ended
 
@@ -228,7 +235,11 @@ def main():
     p.add_argument('--window', action='store_true')
     p.add_argument('--looks', default='')
     p.add_argument('--check', action='store_true')
+    p.add_argument('--bare', action='store_true')
+    p.add_argument('--set', action='append', default=[], metavar='NAME=VALUE')
     a = p.parse_args()
+    if odd := [s for s in a.set if not re.match(r'BB_\w+=', s)]:
+        raise SystemExit(f'STOP  not a setting: {odd[0]}')
     all_ = stops()
     if a.what == 'list':
         for s in all_:
@@ -241,7 +252,7 @@ def main():
         raise SystemExit('STOP  build it first (cargo build --release --offline) and write the folder with eboot.bin into folder.txt')
     folder = where.read_text(encoding='utf-8-sig').strip()
     chosen = [s for s in all_ if not a.only or s['name'] in a.only]
-    return 0 if tour(chosen, a.times, [str(PROGRAM), 'run', folder], HOME / 'logs/tour', a.window, looks=a.looks, check=a.check) else 1
+    return 0 if tour(chosen, a.times, [str(PROGRAM), 'run', folder], HOME / 'logs/tour', a.window, looks=a.looks, check=a.check, bare=a.bare, more=[s.split('=', 1) for s in a.set]) else 1
 
 
 if __name__ == '__main__':

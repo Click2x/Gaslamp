@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Draws and compute work on the PC's graphics card: takes the console's registers as they are at a draw and does the same with
 //! Vulkan. Programs go through `shade`, memory is shared, pictures are kept on the card and taken from memory when they changed.
-use crate::{arena, gcn::{self, From, Need, Use}, gfx::{self, at, ok, Gfx}, gpu::{count, took, Regs, Work}, looks::{MORE, MOST}, ours::note, pad::{due, moment, since, Press}, shade::{self, Ask, Stage}, tile::{self, Order}, video::Picture, vk::*};
+use crate::{arena, gcn::{self, From, Need, Use}, gfx::{self, at, ok, Gfx}, gpu::{count, took, Regs, Work}, looks::{MORE, MOST}, ours::note, pad::{due_at, moment, since, Press}, shade::{self, Ask, Stage}, tile::{self, Order}, video::Picture, vk::*};
 use std::{collections::HashSet, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}, Mutex}};
 
 type Res<T> = Result<T, String>;
@@ -54,7 +54,23 @@ struct Up {
     kept: Option<([usize; 2], u64)>,
     /// pictures in their other size, by where they stand for
     twins: Vec<(u64, usize)>,
+    /// for the pictures in between: the layer for menus
+    layer: Option<Layer>,
+    /// ours, by where the title's shown picture lies that they come before
+    between: Vec<Ours>,
+    /// the title's last draw of a picture runs once more, for ours
+    second: bool, /** and then again for its own */ again: bool,
+    /// for BB_FLOW: the numbers of the last upscaling
+    title: Vec<f32>,
+    /// the camera of the picture being drawn, and of the one upscaled last
+    eye: Option<crate::rays::Camera>, eye_before: Option<crate::rays::Camera>,
+    /// a draw that multiplies runs once more, onto the tint
+    tint: bool,
 }
+/// A picture in between, and the place of the title's that follows it.
+struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ waits: bool, /** the window has it */ given: bool }
+/// Menus are drawn onto a picture of their own; the scene below stays as it is. Newest last in each pair.
+struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64 }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize> }
 struct Code { /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known }
@@ -119,11 +135,15 @@ struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil:
 #[derive(Clone, Copy, Default)]
 struct Block { sum: u64, few: u64, /** the picture it was last looked at in */ looked: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool }
 const BLOCK: u64 = 1 << 16;
+/// The layer for menus: limited to 0 to 1 as the title's own target is, but finer, as its colours are multiplied once more.
+const LAYER: u32 = FORMAT_R16G16B16A16_UNORM;
+/// Its tint may also make brighter.
+const TINT: u32 = FORMAT_R16G16B16A16_SFLOAT;
 /// The title's small program that fills memory with four words, by the sum of its words.
 const SISTER: u64 = 0x086e_1caf_bc33_3a51;
 pub struct State {
     /// our window, when there is one
-    screen: Option<crate::screen::Screen>,
+    screen: bool,
     g: Gfx, table: &'static [AtomicU32], from: u64,
     pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, u64>, frame: u64,
     /// pictures that were replaced by another size, and in which picture of the title
@@ -260,7 +280,10 @@ pub fn writer(at: u64) -> String { STATE.lock().unwrap().as_ref().and_then(|s| s
 pub fn finish_if(at: u64, n: u64, why: &'static str) { if writing(at, n) { finish_for(why); } }
 /// The title's memory was changed by a copy.
 pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.touched(at, n); } }
-pub fn show(p: Picture) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; s.spare(); if let Err(e) = s.shoot(p.at) { s.say(&e); } if let Err(e) = s.present(&p) { s.say(&e); } } }
+/// The title gives a finished picture away. Made ready here, the window can show it later without asking the drawing for anything.
+pub fn hand(p: &Picture) -> Option<crate::screen::Handed> { let mut out = None; if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.screen { match s.hand(p) { Ok(h) => out = Some(h), Err(e) => s.say(&e) } } } out }
+/// The bookkeeping for a picture that was just shown.
+pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
 /// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
 fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
@@ -316,7 +339,8 @@ impl State {
         println!("      the graphics card is ready; that took {:.1} s", began.elapsed().as_secs_f32());
         let shot = std::env::var("BB_SHOT").ok().map(|f| { let _ = std::fs::create_dir_all(&f); let t: Vec<Press> = std::env::var("BB_SHOTS").unwrap_or_else(|_| "10 60 120 200 300 400 500".into()).split_whitespace().filter_map(|x| moment(&if x.parse::<u64>().is_ok() { format!("p{x}") } else { x.into() })).collect(); (f, t) });
         let window = crate::pad::WINDOW.load(Ordering::Relaxed);
-        let screen = if window != 0 { Some(crate::screen::Screen::new(&g, window)?) } else { None };
+        let screen = window != 0;
+        if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
         Ok(Box::new(State { screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
@@ -372,7 +396,7 @@ impl State {
     }
     fn sweep(&mut self) {
         let frame = self.frame;
-        let (old, young): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone).into_iter().partition(|g| g.1 + 1 < frame);
+        let (old, young): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone).into_iter().partition(|g| g.1 + 4 < frame);
         self.gone = young;
         for (p, _) in old {
             let x = &mut self.pics[p];
@@ -618,9 +642,9 @@ impl State {
         let known = c.known;
         let loaded = |k: usize| own.get(from + k).map_or(0.0, |w| fl(*w));
         if known == Known::Moves && crate::looks::looks().upscale > 0 && pictures.len() == 2 && own.len() >= from + crate::upscale::FROM + crate::upscale::MANY {
-            self.up.moved = Some((pictures[0], pictures[1], std::array::from_fn(|k| loaded(crate::upscale::FROM + k)), self.frame));
+            self.up.moved = Some((pictures[0], pictures[1], crate::upscale::back(std::array::from_fn(|k| loaded(crate::upscale::FROM + k))), self.frame));
         }
-        if known == Known::Shade && self.g.rays { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.camera = crate::rays::Camera::from(&all); if self.camera.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
+        if known == Known::Shade && (self.g.rays || crate::looks::looks().upscale > 0) { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.up.eye = crate::rays::Camera::from(&all); self.camera = self.up.eye.filter(|_| self.g.rays); if self.up.eye.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
         self.g.begin()?;
         let bytes = own.len() as u64 * 4;
         let place = self.g.room_near(bytes).ok_or("no room for our own numbers")?;
@@ -731,6 +755,7 @@ impl State {
     /// The same with more points, or with the title's own again.
     fn sized(&mut self, old: usize, big: u8) -> Res<usize> {
         count(match big { 0 => "pictures brought back to the title's points", _ => "pictures given another size" });
+        self.whole(old)?;
         let x = &self.pics[old];
         let (targeted, small, size) = (x.targeted, x.big == 0 || big == 0, (x.width, x.height));
         if small { let p = self.anew(old, size.0, size.1, big)?; self.pics[p].targeted = targeted; return Ok(p); }
@@ -763,6 +788,7 @@ impl State {
         Ok(p)
     }
     fn anew(&mut self, old: usize, width: u32, height: u32, big: u8) -> Res<usize> {
+        self.whole(old)?;
         let x = &self.pics[old];
         let (a, d, layers, levels, form, order, pitch, bytes, was) = (x.at, x.depth, x.layers, x.levels, x.format, x.order, x.pitch, x.bytes, (x.width, x.height));
         let (beside, wipe) = (x.beside, x.wipe);
@@ -839,6 +865,8 @@ impl State {
     fn refresh(&mut self, p: usize) -> Res<()> {
         let x = &self.pics[p];
         if x.at == 0 || x.drawn && !x.stale || !x.stale && x.looked == self.frame { return Ok(()); }
+        self.whole(p)?; // or what is put together later would cover what is taken from memory now
+        let x = &self.pics[p];
         let (a, b) = (x.at, x.at + x.bytes);
         let filled = self.pics[p].filled;
         if filled.is_none() && !self.owed.is_empty() { self.settle(a, b - a)?; }
@@ -1055,6 +1083,7 @@ impl State {
         let ask = Ask { stage: Stage::Compute, user: r2 >> 1 & 31, groups: r2 >> 7 & 7, locals: r2 >> 11 & 3, size: [r.sh[0x207] & 0xffff, r.sh[0x208] & 0xffff, r.sh[0x209] & 0xffff], rectangle: false, both_ways: false, record: false, inputs: 0, attributes: vec![], targets: [0; 8], depth: false, big: 0, forms: vec![] };
         self.close();
         let (b, key) = self.bind(a & 0xff_ffff_ffff, user, ask)?;
+        if let Some(q) = self.open().filter(|q| b.pictures.contains(q)) { self.whole(q)?; return self.compute(r, groups, size_at); }
         let k = vec![0, b.module as u32, (b.module >> 32) as u32];
         let pipe = if let Some(p) = self.pipes.get(&k) { *p } else {
             let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module: b.module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
@@ -1109,15 +1138,21 @@ impl State {
     }
     /// Runs our upscaling on a finished picture of the scene; gives the larger one that now stands in its place.
     fn upscale(&mut self, p: usize) -> Res<usize> {
-        let (depth, moved, title, frame) = self.up.moved.take().unwrap();
+        let (depth, moved, rough, frame) = self.up.moved.take().unwrap();
+        // the title's own numbers are rounded: a camera that stands still seems to move by most of a point. The cameras themselves are exact
+        let eye = self.up.eye.take();
+        let exact = eye.zip(std::mem::replace(&mut self.up.eye_before, eye)).map(|(now, old)| crate::upscale::between(rough, &now, &old)).filter(|t| crate::upscale::alike(t, &rough));
+        count(if exact.is_some() { "upscaling: movement from the cameras" } else { "upscaling: movement from the title's rounded numbers" });
+        let title = exact.unwrap_or(rough);
         self.up.done = true;
+        if std::env::var_os("BB_FLOW").is_some() { self.up.title = title.to_vec(); }
         let q = self.twin(p, MOST)?;
         let [w, h] = crate::looks::screen(MOST);
         let mut fresh = !self.up.steady || frame + 1 < self.frame;
         if self.up.kept.is_none() {
             let mut two = [0; 2];
             for k in &mut two { *k = self.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0)?; self.g.begin()?; self.clear(*k, [0.0; 4]); }
-            let module = self.g.program(&crate::upscale::program())?;
+            let module = self.g.program(&crate::upscale::program(crate::looks::looks().frames > 30))?;
             let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.g.layout, base_pipeline_index: -1, ..Default::default() };
             let mut pipe = 0;
             ok(unsafe { (self.g.c.create_compute_pipelines)(self.g.device, self.g.cache, 1, &i, std::ptr::null(), &mut pipe) }, "the upscaling")?;
@@ -1130,7 +1165,9 @@ impl State {
         let whole = |v: [u32; 2]| v.map(|x| x as f32);
         // mixed between points, nothing beyond the edge
         let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
-        let given = crate::upscale::Given { color: look(self, p, false)?, depth: look(self, depth, false)?, moved: look(self, moved, false)?, before: look(self, old, false)?, keep: look(self, new, true)?, out: look(self, q, true)?, sampler,
+        let (mut out, mut flow) = (q, 0);
+        if crate::looks::looks().frames > 30 { let jumped = crate::between::jumped(&title); if jumped { count("between: the camera jumped"); } (out, flow) = self.layer(q, !fresh && !jumped)?; }
+        let given = crate::upscale::Given { color: look(self, p, false)?, depth: look(self, depth, false)?, moved: look(self, moved, false)?, before: look(self, old, false)?, keep: look(self, new, true)?, out: look(self, out, true)?, flow: if flow > 0 { look(self, flow, true)? } else { 0 }, sampler,
             fresh: fresh as u32 as f32, shift: if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] }, from: whole(crate::looks::screen(MORE)), to: whole([w, h]), title };
         self.close();
         self.next()?;
@@ -1148,7 +1185,90 @@ impl State {
         }
         self.g.barrier();
         count("pictures upscaled");
+        self.gather(&[("color", p), ("depth", depth), ("moved", moved), ("kept", new), ("out", out)], &given, &rough)?;
         Ok(q)
+    }
+    /// BB_GATHER="MOMENT": all that the upscaling was given and made of it, as plain bytes, to try others on it without the title.
+    /// Moments as in BB_SHOTS. What it made (`kept`, `out`) is large and saved for every eighth picture only.
+    fn gather(&mut self, all: &[(&str, usize)], given: &crate::upscale::Given, rough: &[f32]) -> Res<()> {
+        static WHEN: std::sync::OnceLock<Vec<Press>> = std::sync::OnceLock::new();
+        let when = WHEN.get_or_init(|| std::env::var("BB_GATHER").unwrap_or_default().split_whitespace().filter_map(moment).collect());
+        if when.is_empty() || !when.iter().any(|t| due_at(t, crate::video::shown())) { return Ok(()); }
+        let n = self.up.n;
+        let Some(folder) = self.shot.as_ref().map(|s| format!("{}/gather", s.0)) else { return Ok(()) };
+        let _ = std::fs::create_dir_all(&folder);
+        let numbers: Vec<u8> = [given.fresh].into_iter().chain(given.shift).chain(given.from).chain(given.to).chain(given.title).chain(rough.iter().copied()).chain(self.up.eye_before.iter().flat_map(|c| c.open.into_iter().chain(c.place).chain(c.turn.into_iter().flatten()))).flat_map(|v| v.to_le_bytes()).collect();
+        let _ = std::fs::write(format!("{folder}/{n:05}-given.raw"), numbers);
+        for (name, p) in all {
+            if ["kept", "out"].contains(name) && self.up.n % 8 != 0 { continue; }
+            self.save(*p, &format!("{folder}/{n:05}-{name}.raw"))?;
+        }
+        Ok(())
+    }
+    /// Readies the layer for a new scene that will stand in `q`: gives the pictures the upscaling writes, scene and motion.
+    fn layer(&mut self, q: usize, good: bool) -> Res<(usize, usize)> {
+        let (w, h) = { let x = &self.pics[q]; (x.width, x.height) };
+        if self.open().is_some_and(|o| o != q) { self.lay(false)?; } // nobody asked for the last one yet
+        let new = !self.up.layer.as_ref().is_some_and(|l| (self.pics[l.pic].width, self.pics[l.pic].height) == (w, h));
+        if new {
+            let mut pic = |f: u32| self.new_pic(OURS, w, h, 1, 1, 1, f, None, w, 0, MOST);
+            let (a, tint, scenes, flows) = (pic(LAYER)?, pic(TINT)?, [pic(FORMAT_R8G8B8A8_UNORM)?, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]);
+            let (over, halfway) = (crate::rays::pipe(&self.g, &crate::between::over())?, crate::rays::pipe(&self.g, &crate::between::halfway())?);
+            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint].into_iter().chain(l.scenes).chain(l.flows) { self.gone.push((k, self.frame)); } }
+            self.up.layer = Some(Layer { open: None, pic: a, tint, scenes, flows, good: false, over, halfway });
+            println!("      pictures in between: the layer for menus is ready");
+        }
+        let l = self.up.layer.as_mut().unwrap();
+        l.scenes.swap(0, 1); l.flows.swap(0, 1);
+        (l.open, l.good) = (Some(q), good && !new);
+        let (a, tint, out) = (l.pic, l.tint, (l.scenes[1], l.flows[1]));
+        self.g.begin()?;
+        self.clear(a, [0.0, 0.0, 0.0, 1.0]);
+        self.clear(tint, [1.0; 4]);
+        Ok(out)
+    }
+    /// The picture whose scene and menus still lie apart.
+    fn open(&self) -> Option<usize> { self.up.layer.as_ref().and_then(|l| l.open) }
+    /// Somebody is about to use this picture: scene and menus are put together first, if they still lie apart.
+    fn whole(&mut self, p: usize) -> Res<()> { if self.open() == Some(p) { self.lay(false)?; } Ok(()) }
+    /// Puts the menus over the newest scene, or (`between`) over the one halfway to it, which leaves both apart as they are.
+    fn lay(&mut self, between: bool) -> Res<()> {
+        let l = self.up.layer.as_mut().unwrap();
+        let Some(q) = l.open else { return Ok(()) };
+        let (pic, tint, scenes, flows, pipe) = (l.pic, l.tint, l.scenes, l.flows, if between { l.halfway } else { l.over });
+        self.close();
+        self.g.begin()?;
+        let [w, h] = crate::looks::screen(MOST);
+        let (now, layer, tint, out) = (self.look(scenes[1], false)?, self.look(pic, false)?, self.look(tint, false)?, self.look(q, true)?);
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| if between { "between: the scene halfway".into() } else { "between: menus over the scene".into() }); }
+        if between {
+            let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
+            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(flows[1], false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint };
+            crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
+        } else {
+            crate::rays::run(&mut self.g, pipe, &crate::between::Over { now, layer, out, tint }, (w, h))?;
+            self.up.layer.as_mut().unwrap().open = None;
+        }
+        Ok(())
+    }
+    /// The title's last draw just made our picture where its own will be: ours is taken aside.
+    fn aside(&mut self, t: usize) -> Res<()> {
+        let x = &self.pics[t];
+        let (a, w, h, form, big) = (x.at, x.width, x.height, x.format, x.big);
+        let kept = self.up.between.iter().position(|b| b.at == a).map(|k| self.up.between.swap_remove(k).pic);
+        let p = match kept { Some(p) if { let y = &self.pics[p]; (y.width, y.height, y.format, y.big) == (w, h, form, big) } => p,
+            old => { if let Some(p) = old { self.gone.push((p, self.frame)); } self.new_pic(OURS, w, h, 1, 1, 1, form, None, w, 0, big)? } };
+        self.close();
+        self.g.begin()?;
+        self.g.barrier();
+        let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
+        let (width, height) = points(w, h, big);
+        let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width, height, depth: 1 }, ..Default::default() };
+        unsafe { (self.g.c.cmd_copy_image)(self.g.commands, self.pics[t].image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+        self.g.barrier();
+        self.up.between.push(Ours { at: a, pic: p, waits: true, given: false });
+        count("pictures in between made");
+        Ok(())
     }
     /// The picture for a colour target.
     fn target(&mut self, r: &Regs, k: usize) -> Res<(usize, u32, u32, u32)> {
@@ -1235,6 +1355,26 @@ impl State {
         for k in 0..8 { if mask >> (4 * k) & 15 != 0 && c[0x31c + 15 * k] >> 2 & 31 != 0 { let (p, f, n, l) = self.target(r, k)?; colors[k] = Some((p, f)); layers[k] = l; targets[k] = 1 + n as u8; } }
         let mut depth = if has_depth { self.deep(r)? } else { None };
         if crate::looks::looks().upscale > 0 { self.level(&mut colors, &mut depth, (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5))?; }
+        // menus go onto a layer of their own, and the scene below stays free of them
+        let mut mixed = None;
+        if let Some(q) = self.open().filter(|q| colors.iter().flatten().any(|x| x.0 == *q)) {
+            let (l, tint) = { let l = self.up.layer.as_ref().unwrap(); (l.pic, l.tint) };
+            let alone = colors.iter().flatten().count() == 1 && colors[0].is_some_and(|x| x.0 == q && matches!(x.1, FORMAT_R8G8B8A8_UNORM | FORMAT_B8G8R8A8_UNORM)) && mask & 7 == 7;
+            // one that runs twice must leave nothing else behind: no depth, no marks beside it
+            let twice = depth.is_none() || dc & 4 == 0 && dc & 1 == 0;
+            match crate::between::blend(c[0x1e0]).filter(|m| alone && !self.on_screen(q) && (!m.tints || twice)) {
+                Some(m) if self.up.tint => { colors[0] = Some((tint, TINT)); mixed = Some(m); }
+                Some(m) => {
+                    if m.tints {
+                        self.up.tint = true;
+                        let done = self.draw(r, count_, first, indexed);
+                        self.up.tint = false;
+                        done?;
+                    }
+                    colors[0] = Some((l, LAYER)); mixed = Some(m); count("draws onto the layer for menus"); }
+                None => { if self.said.insert(format!("layer {:x}", c[0x1e0])) { println!("NOTE  between: a draw needs the scene itself: mixing {:x}, mask {mask:x}, depth {dc:x}, alone {alone}, form {:?}", c[0x1e0], colors[0].map(|x| x.1)); } count("between: a draw that needs the scene itself"); self.lay(false)?; }
+            }
+        }
         // all targets of a draw have the same points
         let all: Vec<u8> = colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)).map(|p| self.pics[p].big).collect();
         let mut big = all.first().copied().unwrap_or(0);
@@ -1265,12 +1405,36 @@ impl State {
 
         let (v, _) = self.bind(va & 0xff_ffff_ffff, &r.sh[0x4c..0x5c], Ask { record: solid, ..vask })?;
 
+        // a finished picture is read. If that is for the screen, the same draw makes ours first; then all begins anew, as what was bound may be gone
+        if let Some(q) = self.open().filter(|q| !self.up.second && v.pictures.iter().chain(p.iter().flat_map(|p| &p.pictures)).any(|x| x == q)) {
+            let to = colors[0].map(|x| x.0).filter(|t| self.on_screen(*t));
+            if let Some(t) = to { self.lost(t); }
+            // one that mixes would find ours below it when it runs for the title's own
+            let covers = c[0x1e0] >> 30 & 1 == 0;
+            if to.is_some() && !covers { count("between: the last draw mixes, no picture in between"); }
+            if let (Some(t), true, true) = (to, covers, self.up.layer.as_ref().unwrap().good) {
+                self.lay(true)?;
+                self.up.second = true;
+                let done = self.draw(r, count_, first, indexed);
+                self.up.second = false;
+                done?;
+                self.aside(t)?;
+            }
+            self.whole(q)?;
+            self.up.again = true;
+            let done = self.draw(r, count_, first, indexed);
+            self.up.again = false;
+            return done;
+        }
+        // anything more that is drawn into a shown picture is missing in ours
+        if !self.up.second && !self.up.again && self.up.between.iter().any(|b| b.waits) { if let Some(t) = colors[0].map(|x| x.0) { self.lost(t); } }
+
         // the pipeline
         let colors_n = colors.iter().rposition(Option::is_some).map_or(0, |k| k + 1);
         let mut key = std::mem::take(&mut self.key); key.clear();
-        key.extend([1, v.module as u32, (v.module >> 32) as u32, p.as_ref().map_or(0, |p| p.module as u32), p.as_ref().map_or(0, |p| (p.module >> 32) as u32), prim, mask, c[0x205] & 0x3fff, depth.is_some() as u32, if depth.is_some() { dc } else { 0 }, if depth.is_some() && dc & 1 != 0 { c[0x10b] } else { 0 }, c[0x204] >> 27 & 1, c[0x2a5] & 1]);
+        key.extend([1, v.module as u32, (v.module >> 32) as u32, p.as_ref().map_or(0, |p| p.module as u32), p.as_ref().map_or(0, |p| (p.module >> 32) as u32), prim, mask, c[0x205] & 0x3fff, depth.is_some() as u32, if depth.is_some() { dc } else { 0 }, if depth.is_some() && dc & 1 != 0 { c[0x10b] } else { 0 }, c[0x204] >> 27 & 1, c[0x2a5] & 1, mixed.is_some() as u32]); // the way of mixing itself follows
         for k in 0..colors_n { key.push(colors[k].map_or(0, |x| x.1)); key.push(c[0x1e0 + k]); }
-        let pipe = match self.pipes.get(&key) { Some(p) => *p, None => { let _t = took("making pipelines"); let made = self.pipe(r, &v, p.as_ref(), &colors[..colors_n], depth.is_some(), mask)?; count("pipelines made"); self.pipes.insert(key.clone(), made); made } };
+        let pipe = match self.pipes.get(&key) { Some(p) => *p, None => { let _t = took("making pipelines"); let made = self.pipe(r, &v, p.as_ref(), &colors[..colors_n], depth.is_some(), mask, mixed)?; count("pipelines made"); self.pipes.insert(key.clone(), made); made } };
         self.key = key;
 
         let still_index = if indexed && prim != 0x13 { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
@@ -1383,6 +1547,10 @@ impl State {
         let _ = (v.code, p.map(|p| p.code));
         Ok(())
     }
+    /// Ours before this shown picture is not to be used: the title draws it anew, or something more into it.
+    fn lost(&mut self, t: usize) { let a = self.pics[t].at; for b in &mut self.up.between { if b.at == a { (b.waits, b.given) = (false, false); } } }
+    /// Whether the title has this picture shown.
+    fn on_screen(&self, p: usize) -> bool { let a = self.pics[p].at; crate::video::pictures().iter().flatten().any(|x| x.at == a) }
     /// How many corners a list of their numbers names. It is known until that part of the mirror (`place`) is copied anew.
     fn corners(&mut self, a: u64, place: u64, count: u32, wide: bool) -> u32 {
         let key = (place, count << 1 | wide as u32);
@@ -1439,7 +1607,7 @@ impl State {
         let (w, h) = points(x.width, x.height, x.big);
         self.close(); self.next()?; self.g.begin()?;
         if self.rays.mirror.is_none() {
-            let mut pic = |s: &mut Self| s.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0);
+            let pic = |s: &mut Self| s.new_pic(OURS, w, h, 1, 1, 1, FORMAT_R16G16B16A16_SFLOAT, None, w, 0, 0);
             let (scene, mid, out) = (pic(self)?, pic(self)?, [pic(self)?, pic(self)?]);
             self.g.begin()?;
             for k in out { self.clear(k, [0.0; 4]); }
@@ -1483,7 +1651,7 @@ impl State {
         Ok(v)
     }
 
-    fn pipe(&mut self, r: &Regs, v: &Bound, p: Option<&Bound>, colors: &[Option<(usize, u32)>], depth: bool, mask: u32) -> Res<u64> {
+    fn pipe(&mut self, r: &Regs, v: &Bound, p: Option<&Bound>, colors: &[Option<(usize, u32)>], depth: bool, mask: u32, mixed: Option<crate::between::Mix>) -> Res<u64> {
         let c = &r.context;
         let (dc, sc, su, prim) = (c[0x200], c[0x10b], c[0x205], r.user[0x242]);
         let main = c"main".as_ptr() as u64;
@@ -1505,6 +1673,8 @@ impl State {
         let blends: Vec<PipelineColorBlendAttachmentState> = (0..colors.len()).map(|k| {
             let b = c[0x1e0 + k];
             let a = if b >> 29 & 1 == 1 { b >> 16 } else { b };
+            // on the layer the fourth part keeps how much of the scene still shows
+            if let (0, Some(m)) = (k, mixed) { return PipelineColorBlendAttachmentState { blend_enable: 1, src_color_blend_factor: m.own, dst_color_blend_factor: m.there, src_alpha_blend_factor: BLEND_FACTOR_ZERO, dst_alpha_blend_factor: m.shows, color_write_mask: 15, ..Default::default() }; }
             PipelineColorBlendAttachmentState { blend_enable: b >> 30 & 1, src_color_blend_factor: part(b), color_blend_op: sum(b >> 5), dst_color_blend_factor: part(b >> 8), src_alpha_blend_factor: part(a), alpha_blend_op: sum(a >> 5), dst_alpha_blend_factor: part(a >> 8), color_write_mask: mask >> (4 * k) & 15 }
         }).collect();
         let blend = PipelineColorBlendStateCreateInfo { attachment_count: blends.len() as u32, p_attachments: at(&blends[..]), ..Default::default() };
@@ -1519,18 +1689,23 @@ impl State {
         Ok(out)
     }
 
-    /// Shows a finished picture in our window, when there is one.
-    fn present(&mut self, p: &Picture) -> Res<()> {
-        if self.screen.is_none() { return Ok(()); }
+    /// All the window needs to show a finished picture, and ours before it if there is one.
+    fn hand(&mut self, p: &Picture) -> Res<crate::screen::Handed> {
+        if self.g.open { self.finish()?; }
+        let ours = self.up.between.iter_mut().find(|b| b.at == p.at && b.waits).map(|b| { (b.waits, b.given) = (false, true); b.pic });
         let k = self.find(p.at, |_| true).ok_or("the picture for the screen was never drawn")?;
+        let real = self.shown(k, p)?;
+        Ok(crate::screen::Handed { real, between: match ours { Some(b) => Some(self.shown(b, p)?), None => None } })
+    }
+    fn shown(&mut self, k: usize, p: &Picture) -> Res<crate::screen::Shown> {
         let x = &self.pics[k];
         let (image, size, form) = (x.image, points(x.width.min(p.form.width), x.height.min(p.form.height), x.big), x.format);
         let own = if crate::looks::looks().stretch { self.stretch_to(k, size, form)? } else { None };
-        self.screen.as_mut().unwrap().show(&self.g, image, size, form, own.as_ref())
+        Ok(crate::screen::Shown { image, size, form, own })
     }
     /// Our own stretch for this picture and the window as it is, once that has not changed for a while.
     fn stretch_to(&mut self, k: usize, from: (u32, u32), form: u32) -> Res<Option<crate::screen::Own>> {
-        let Some(to) = self.screen.as_ref().unwrap().size_for(from).filter(|t| *t != from) else { return Ok(None) };
+        let Some(to) = crate::screen::size_for(from).filter(|t| *t != from) else { return Ok(None) };
         if self.stretches.0 != (from, to, form) { self.stretches = ((from, to, form), 0, None); }
         self.stretches.1 += 1;
         if self.stretches.1 < 20 { return Ok(None); }
@@ -1550,13 +1725,20 @@ impl State {
     }
     /// Saves what is shown, for a look without a window: BB_SHOT=folder, BB_SHOTS="60 300" for which pictures, or any moment
     /// BB_KEYS knows, such as "NAME+30/60".
-    fn shoot(&mut self, a: u64) -> Res<()> {
-        let folder = match &self.shot { Some((f, times)) if times.iter().any(due) => f.clone(), _ => return Ok(()) };
-        let file = format!("{folder}/{:05}.png", crate::video::shown());
+    fn shoot(&mut self, a: u64, n: u64) -> Res<()> {
+        let folder = match &self.shot { Some((f, times)) if times.iter().any(|t| due_at(t, n)) => f.clone(), _ => return Ok(()) };
+        let file = format!("{folder}/{n:05}.png");
         let p = self.find(a, |_| true).ok_or("the picture for the screen was never drawn")?;
         self.save(p, &file)?;
+        if let Some(b) = self.up.between.iter().find(|b| b.at == a && (b.waits || b.given)).map(|b| b.pic) { let folder = format!("{folder}/between"); let _ = std::fs::create_dir_all(&folder); self.save(b, &format!("{folder}/{n:05}.png"))?; }
+        // BB_FLOW=1: also what ours is made from, as plain bytes: the last two scenes, and motion with distance (four half-size floats)
+        if let (Some((scenes, flows)), true) = (self.up.layer.as_ref().map(|l| (l.scenes, l.flows)), std::env::var_os("BB_FLOW").is_some()) {
+            let folder = format!("{folder}/flow"); let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(format!("{folder}/{n:05}-title.raw"), self.up.title.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            for (k, p) in [("scene-before", scenes[0]), ("scene", scenes[1]), ("flow-before", flows[0]), ("flow", flows[1])] { self.save(p, &format!("{folder}/{n:05}-{k}.raw"))?; }
+        }
         // and as our own stretch put it into the window
-        if let (Some((q, _)), true) = (self.stretches.2, self.stretches.1 > 26) { let folder = format!("{folder}/window"); let _ = std::fs::create_dir_all(&folder); self.save(q, &format!("{folder}/{:05}.png", crate::video::shown()))?; }
+        if let (Some((q, _)), true) = (self.stretches.2, self.stretches.1 > 26) { let folder = format!("{folder}/window"); let _ = std::fs::create_dir_all(&folder); self.save(q, &format!("{folder}/{n:05}.png"))?; }
         Ok(())
     }
     fn stepped(&mut self, r: &Regs, w: &Work) -> Res<()> {
@@ -1576,6 +1758,7 @@ impl State {
     }
     /// Any picture as a PNG. Those with more than eight bits are made as bright as fits, depth goes from its least to its greatest value.
     fn save(&mut self, p: usize, file: &str) -> Res<()> {
+        self.whole(p)?;
         self.finish()?;
         self.g.used = 0;
         self.g.begin()?;
@@ -1589,6 +1772,7 @@ impl State {
         unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
         self.g.end()?;
         let m = unsafe { std::slice::from_raw_parts((self.g.own.seen + place) as *const u8, w as usize * h as usize * size) };
+        if file.ends_with(".raw") { return std::fs::write(file, m).map_err(|e| format!("{file}: {e}")); }
         let half = |b: &[u8]| { let v = u16::from_le_bytes([b[0], b[1]]) as u32; let (e, k) = (v >> 10 & 31, v & 1023); let a = if e == 0 { k as f32 / 16_777_216.0 } else { f32::from_bits((e + 112) << 23 | k << 13) }; if v >> 15 != 0 { -a } else { a } };
         let small = |v: u32, bits: u32| { let (e, k) = (v >> bits & 31, v & ((1 << bits) - 1)); if e == 0 { k as f32 / (1u32 << (14 + bits)) as f32 } else { f32::from_bits((e + 112) << 23 | k << (23 - bits)) } };
         let whole = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);

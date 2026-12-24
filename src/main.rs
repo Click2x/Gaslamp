@@ -4,6 +4,7 @@
 mod ajm;
 mod arena;
 mod audio;
+mod between;
 mod draw;
 mod events;
 mod files;

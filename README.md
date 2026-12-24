@@ -6,7 +6,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 
 **Early days.** This is a work in progress for curious people, not something to play through.
 
-## State (23 December 2026)
+## State (24 December 2026)
 
 | Works | Not yet |
 |---|---|
@@ -24,6 +24,7 @@ Set in `looks.txt`; delete the file for the original look.
 - **Sharper:** drawn with up to 2160 rows, and our own upscaling over several pictures
 - **Ultra wide:** more to see at the sides, menus in their right shape
 - **Ray tracing:** shade in corners, shadows from lamps, reflections. It makes the scene somewhat darker than the original
+- **Pictures in between (experiment, off):** shows close to 60 pictures per second in most scenes, with visible faults at edges in fast camera turns
 
 ## What you need
 
@@ -43,6 +44,7 @@ Saves go into `play-saves`, and are copied before each start. The first minutes 
 
 - [Working notes](docs/notes.md): every part, tool and setting, and what is known to be missing
 - [The look](docs/looks.md): how sharpness, wide pictures, upscaling and ray tracing are built
+- [Pictures in between](docs/framegen.md): how 30 become 60, and what is still wrong with it
 
 ## Rules
 

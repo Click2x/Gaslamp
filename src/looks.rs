@@ -18,8 +18,10 @@ pub struct Looks {
     pub upscale: u32,
     /// rays: 1 for the shade in corners, 2 for shadows of the lamps too, 3 for reflections too
     pub rays: u32,
+    /// how many pictures a second are shown: 30, the title's own, or 60 with ours in between. Needs `upscale`, which knows how things move
+    pub frames: u32,
 }
-const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0 };
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30 };
 
 fn read(s: &str) -> (Looks, Vec<String>) {
     let (mut l, mut odd, mut width) = (ORIGINAL, vec![], None);
@@ -31,6 +33,7 @@ fn read(s: &str) -> (Looks, Vec<String>) {
             Some(("stretch", v)) if v < 2 => l.stretch = v == 1,
             Some(("upscale", v)) if v == 0 || (1080..=2160).contains(&v) && v % 180 == 0 => l.upscale = v,
             Some(("rays", v)) if v < 4 => l.rays = v,
+            Some(("frames", v)) if v == 30 || v == 60 => l.frames = v,
             _ => odd.push(w.to_string()),
         }
     }
@@ -39,6 +42,7 @@ fn read(s: &str) -> (Looks, Vec<String>) {
     // up to twice as wide as 16 to 9
     if !(plain..=2 * plain).contains(&l.width) { odd.push(format!("width={} beside height={}", l.width, l.height)); l.width = plain; }
     if l.upscale > 0 && l.upscale < l.height { odd.push(format!("upscale={} below height={}", l.upscale, l.height)); l.upscale = 0; }
+    if l.frames > 30 && l.upscale == 0 { odd.push(format!("frames={} without upscale", l.frames)); l.frames = 30; }
     (l, odd)
 }
 pub fn looks() -> &'static Looks {
@@ -88,10 +92,12 @@ mod tests {
     use super::*;
     #[test]
     fn settings_and_shapes() {
-        assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, rays: 0 }, vec![]));
-        assert_eq!(read("width=3440 height=1440 stretch=1").0, Looks { height: 1440, width: 3440, filter: 0, stretch: true, upscale: 0, rays: 0 });
-        assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, rays: 0 });
+        assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, rays: 0, frames: 30 }, vec![]));
+        assert_eq!(read("width=3440 height=1440 stretch=1").0, Looks { height: 1440, width: 3440, filter: 0, stretch: true, upscale: 0, rays: 0, frames: 30 });
+        assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, rays: 0, frames: 30 });
         assert_eq!(read("height=1440 upscale=1080").1, vec!["upscale=1080 below height=1440".to_string()]);
+        assert_eq!(read("height=1440 upscale=2160 frames=60").0.frames, 60);
+        assert_eq!(read("frames=60"), (ORIGINAL, vec!["frames=60 without upscale".to_string()]));
         assert_eq!(read("width=1280"), (ORIGINAL, vec!["width=1280 beside height=1080".into()]));
         assert_eq!(read(" height=720 colour=9 filter"), (ORIGINAL, vec!["height=720".into(), "colour=9".into(), "filter".into()]));
         assert_eq!([(1920, 1080), (1920, 1088), (960, 540), (960, 576), (1024, 1024), (1176, 441), (480, 270), (2048, 1024)].map(|(w, h)| of_screen(w, h)), [true, true, true, true, false, false, false, false]);

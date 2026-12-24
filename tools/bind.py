@@ -103,7 +103,7 @@ for e in sorted(enums):
     for n, v in values.get(e, {}).items():
         ty = 'i32' if e == 'VkResult' else 'u64' if v >= 1 << 32 or e.endswith('Flag2Bits') or e.endswith('FlagBits2') else 'u32'
         o.append(f'pub const {n[3:]}: {ty} = {v};') if v >= 0 or ty == 'i32' else None
-o.append('pub struct Calls { ' + ', '.join(f'pub {snake(c[2:])}: unsafe extern "system" fn({", ".join(t for _, t in sig[c][0])}){sig[c][1]}' for c in COMMANDS) + ' }')
+o.append('#[derive(Clone, Copy)]\npub struct Calls { ' + ', '.join(f'pub {snake(c[2:])}: unsafe extern "system" fn({", ".join(t for _, t in sig[c][0])}){sig[c][1]}' for c in COMMANDS) + ' }')
 o.append('impl Calls {\n    /// `find` gives a function\'s address by its name, 0 when it is not there.\n    pub unsafe fn new(find: impl Fn(&std::ffi::CStr) -> u64) -> Result<Calls, String> {\n        let get = |n: &std::ffi::CStr| match find(n) { 0 => Err(format!("Vulkan has no {n:?}")), a => Ok(a) };\n        Ok(Calls { ' + ', '.join(f'{snake(c[2:])}: std::mem::transmute(get(c"{c}")?)' for c in COMMANDS) + ' })\n    }\n}')
 open('src/vk.rs', 'w', newline='\n').write('\n'.join(o) + '\n')
 

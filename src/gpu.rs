@@ -350,7 +350,7 @@ pub extern "sysv64" fn ding(number: u32, to: u32) {
     r.at = to % r.words;
 }
 /// The screen's clock shows a picture.
-pub fn show(p: video::Picture) { count("shown"); crate::draw::show(p); }
+pub fn show(p: video::Picture, n: u64) { count("shown"); crate::draw::show(p, n); }
 
 #[cfg(test)]
 mod tests {

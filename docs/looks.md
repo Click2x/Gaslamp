@@ -28,6 +28,7 @@ Each step has a switch, is off until it passed its gate, and leaves the original
 | 4. Wide screens | 21:9 without bars, seeing more at the sides | The camera's width in the title's memory; what is left out at the edges; menus and bars stay in shape. **Built:** `width`; 28.5 per second at 3440 x 1440, walk and menu only | Tour at 21:9; nothing appears late at the edges; menus not stretched |
 | 5. Upscaling | 4K look at the cost of 1440p | Our own, over several pictures: shift the camera by parts of a point, follow what moves, keep the history. **Built:** `upscale` (`src/upscale.rs`); 27 to 30 per second from 1440p to 4K at all six stops, no trails found by eye | No trails behind the hunter; better than step 2's stretch side by side |
 | 6. Ray tracing | Soft contact shadows, real shadows from lamps, then reflections on wet stone and glass | See below. **Built:** the shade in corners, `rays=1`, shadows of lamps, `rays=2`, and reflections, `rays=3` (`src/rays.rs`, `gcn::lamps`); 28.4 per second in the walk with upscaling to 4K | Each effect alone, side by side; 30 held at 1440p with step 5 |
+| 7. Pictures in between | Smoother movement: 60 shown a second | One of ours between two of the title's, menus on a layer of their own. **Built, off by default:** `frames`; see [its own page](framegen.md) | Even steps, 30 held: reached in most scenes. No holes or ghosts: **not reached** in fast turns |
 
 Step 4 may change places with 3 or 5.
 
@@ -43,6 +44,9 @@ All light replaced by traced light is not planned: the title's light is set by h
 
 - `looks.txt` holds the settings meant for playing: 1440 rows made into 2160, `rays=3`. Six stops: 29.2 to 29.9 pictures per second (the title's own limit is 30); original look 29.8 to 30; 21:9, four stops, 29.0 to 29.5. These hold only while nothing else loads the PC: during a large build of another project the same runs fell to 26 and below.
 - A blocked lamp keeps part of its light (the fade goes only 40 % of the way to dark). Many lamps stand behind furniture to brighten a corner; blocked in full, shelves went black. The scene is still about 16 % darker than the original.
+- **Upscaling was softer than no upscaling until the night of 23 Dec 2026.** The title's matrix for movement is rounded: with the camera at rest it still was 0.7 of a point off, so each picture was laid a little beside the last. Now the movement comes from the cameras themselves (`upscale::between`), and the title's matrix is the check and the way out. Then: a narrower mix, wider limits for what only the camera moves, twice the sharpening, and for things that move by themselves the kept picture counts only where it really fits.
+- Fine detail in the walk, against its own brightness (mean of eight pictures): 4.68 before, **7.17 now**, 1440p without upscaling 6.68, real 4K 7.70. Camera turns: 4.22, without upscaling 3.94. In movement part of what the plain picture scores is false ripple and jagged edges.
+- Open: `rays.rs` reads the camera's turn as leading from the camera to the world. The upscaling found it leads the other way. Shade in corners and reflections may therefore be off; not looked into yet.
 - The upscaled picture is sharpened as it is shown; the kept one is not.
 - The Vulkan checker started (the tour script now demands proof of that) and had nothing to say, one run of the walk.
 - Known blemish: in 21:9 the sides beside the character creator are grey instead of black.

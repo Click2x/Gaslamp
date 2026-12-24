@@ -3,7 +3,7 @@
 //! together into one with more points, just before the title draws its menus over it. Where something was one picture ago follows
 //! from the depth and from numbers the title makes for its own blur in motion. What cannot be found there is taken from the
 //! newest picture alone. After published papers: Karis 2014 (gathering over time), Salvi 2016 (limits from mean and spread).
-use crate::pen::{Pen, V};
+use crate::{pen::{Pen, V}, rays::Camera};
 
 /// The title's program that works out where each point was one picture ago (first bytes to last, FNV-1a over its words).
 pub const MOVES: u64 = 0xe67aca729bc58c12;
@@ -13,7 +13,52 @@ pub const MANY: usize = 32;
 
 /// The numbers the program is given, in this order.
 #[repr(C)]
-pub struct Given { pub color: u32, pub depth: u32, pub moved: u32, pub before: u32, pub keep: u32, pub out: u32, pub sampler: u32, pub fresh: f32, pub shift: [f32; 2], pub from: [f32; 2], pub to: [f32; 2], pub title: [f32; MANY] }
+pub struct Given { pub color: u32, pub depth: u32, pub moved: u32, pub before: u32, pub keep: u32, pub out: u32, pub sampler: u32, pub fresh: f32, pub shift: [f32; 2], pub from: [f32; 2], pub to: [f32; 2], pub title: [f32; MANY], /** only for `program(true)`: where the motion goes */ pub flow: u32 }
+
+/// The title's matrix (from its eighth number on) carries a point of the last picture into this one, or this one's into the next:
+/// for a blur both are as good. We ask where a point was, so it is turned round. Seen in fast turns: the title's own direction put
+/// the background twice as far off as no movement at all, the other one on its place.
+pub fn back(mut t: [f32; MANY]) -> [f32; MANY] {
+    let mut m = [[0f64; 8]; 4];
+    for r in 0..4 { for c in 0..4 { m[r][c] = t[8 + 4 * r + c] as f64; } m[r][4 + r] = 1.0; }
+    for k in 0..4 {
+        let best = (k..4).max_by(|a, b| m[*a][k].abs().total_cmp(&m[*b][k].abs())).unwrap();
+        m.swap(k, best);
+        let by = m[k][k];
+        // no way back: all zeros, and nothing of the last picture is used
+        if !(by.abs() > 1e-9) { t[8..24].fill(0.0); return t; }
+        for v in &mut m[k] { *v /= by; }
+        let row = m[k];
+        for (r, line) in m.iter_mut().enumerate() { if r != k { let much = line[k]; for (v, w) in line.iter_mut().zip(row) { *v -= much * w; } } }
+    }
+    for r in 0..4 { for c in 0..4 { t[8 + 4 * r + c] = m[r][4 + c] as f32; } }
+    t
+}
+
+/// The same way back, but from where the two cameras stand and look. The title's matrix is made of large numbers and so is rounded: with
+/// the camera at rest it still was 0.7 of a point off, picture after picture, and what was kept got softer each time.
+pub fn between(mut t: [f32; MANY], now: &Camera, old: &Camera) -> [f32; MANY] {
+    let f = |x: f32| x as f64;
+    // both turn the world into what the camera sees: back out of the new one, then into the old one. Checked against the title's
+    // own matrix in a fast turn: the same to four digits
+    let turn = |r: usize, c: usize| (0..3).map(|k| f(old.turn[r][k]) * f(now.turn[c][k])).sum::<f64>();
+    let same = now.turn == old.turn;
+    let turn = |r: usize, c: usize| if same { (r == c) as u32 as f64 } else { turn(r, c) };
+    let step = |r: usize| f(old.place[r]) - (0..3).map(|k| turn(r, k) * f(now.place[k])).sum::<f64>();
+    // the program multiplies with (x * far, y * far, depth * far, far); a plain 1 is made of the last two
+    let one = [0.0, 0.0, -f(t[6]) / f(t[5]), f(t[4]) / f(t[5])];
+    let row = |r: usize, open: f64| -> [f64; 4] { let mut v = [turn(r, 0) * f(now.open[0]), turn(r, 1) * f(now.open[1]), 0.0, turn(r, 2)]; for k in 0..4 { v[k] = (v[k] + step(r) * one[k]) * open; } v };
+    let far = row(2, 1.0);
+    let depth: [f64; 4] = std::array::from_fn(|k| (f(t[4]) * far[k] - f(t[5]) * one[k]) / f(t[6]));
+    for (r, v) in [row(0, 1.0 / f(old.open[0])), row(1, 1.0 / f(old.open[1])), depth, far].into_iter().enumerate() { for k in 0..4 { t[8 + 4 * r + k] = v[k] as f32; } }
+    t
+}
+
+/// Whether both carry five places of the picture to nearly the same spot, near and far: a check on cameras read from the wrong numbers.
+pub fn alike(a: &[f32; MANY], b: &[f32; MANY]) -> bool {
+    let see = |t: &[f32; MANY], x: f32, y: f32, far: f32| { let p = [x * far, y * far, (t[4] * far - t[5]) / t[6], far]; let row = |r: usize| (0..4).map(|k| t[8 + 4 * r + k] as f64 * p[k] as f64).sum::<f64>(); [row(0) / row(3), row(1) / row(3)] };
+    [(0.0, 0.0), (0.5, 0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)].iter().all(|(x, y)| [3.0, 30.0].iter().all(|far| { let (p, q) = (see(a, *x, *y, *far), see(b, *x, *y, *far)); (0..2).all(|k| (p[k] - q[k]).abs() < 0.01) }))
+}
 
 /// How the camera is moved for picture `n`, in points: Halton's row, evenly spread over one point.
 pub fn shift(n: u32) -> [f32; 2] {
@@ -25,7 +70,8 @@ pub fn shift(n: u32) -> [f32; 2] {
 fn split<'a>(p: &'a Pen, c: V<'a>) -> V<'a> { let (r, g, b) = (c.at(0), c.at(1), c.at(2)); p.all(&[r * 0.25 + g * 0.5 + b * 0.25, (r - b) * 0.5, g * 0.5 - (r + b) * 0.25]) }
 fn join<'a>(p: &'a Pen, c: V<'a>) -> V<'a> { let (y, o, g) = (c.at(0), c.at(1), c.at(2)); p.all(&[y + o - g, y + g, y - o - g]) }
 
-pub fn program() -> Vec<u32> {
+/// `flow`: it also writes down where each point was one picture ago and how far away it is, for the pictures in between.
+pub fn program(flow: bool) -> Vec<u32> {
     let pen = Pen::new(false);
     { let p = &pen;
     let (color, depth, moved, before, keep, out, linear, fresh) = (p.given(0), p.given(1), p.given(2), p.given(3), p.given(4), p.given(5), p.given(6), p.given(7));
@@ -48,7 +94,7 @@ pub fn program() -> Vec<u32> {
         let way = (at + 0.5 - shift - here) * ratio;
         let at = at.to_whole().max(p.all(&[zero, zero])).min(last);
         let c = split(p, p.fetch(color, at));
-        let w = (way.dot(way) * -2.29).exp();
+        let w = (way.dot(way) * -4.0).exp();
         put(&mut sum, c * w, |a, b| a + b); put(&mut weight, w, |a, b| a + b);
         put(&mut mean, c, |a, b| a + b); put(&mut square, c * c, |a, b| a + b);
         put(&mut low, c, |a, b| a.min(b)); put(&mut high, c, |a, b| a.max(b));
@@ -61,17 +107,43 @@ pub fn program() -> Vec<u32> {
     let (x, y) = (place.at(0) * 2.0 - 1.0, p.num(1.0) - place.at(1) * 2.0);
     let d = (title(2) * (title(0) * near + title(1)) + title(3)).clamp(p.num(0.0), p.num(1.0));
     let far = -title(5) / (d * title(6) - title(4));
+    // behind the camera is nothing: a number below 0 is the sky, farther than all
+    let away = p.num(0.0).less(far).choose(far.min(p.num(60000.0)), p.num(60000.0));
     let there = p.all(&[x * far, y * far, d * far, far]);
     let row = |k: u32| p.given_many(14 + 8 + 4 * k, 4).dot(there);
     let w = row(3).max(p.num(1e-3));
     let camera = p.all(&[row(0) / w - x, row(1) / w - y]);
-    // things that move by themselves: the title keeps that only in 256 steps, so it is good for fast movement
+    // things that move by themselves: the title keeps that only in 256 steps, so it is good for fast movement. It says where they go
     let m = p.sample(moved, linear, place);
-    let own = p.all(&[(m.at(0) * 2.0 - 1.0) * title(24), (m.at(1) * 2.0 - 1.0) * title(25)]);
+    let own = p.all(&[(p.num(1.0) - m.at(0) * 2.0) * title(24), (p.num(1.0) - m.at(1) * 2.0) * title(25)]);
     let quick = p.num(0.012).less(own.dot(own).sqrt());
     let own = quick.choose(own, p.two(0.0, 0.0));
     let alone = m.at(3).clamp(p.num(0.0), p.num(1.0));
-    let way = camera.mix(own, alone) * p.two(0.5, -0.5);
+    // what it says is often far off here, for cloth nearly always: the camera's movement, that one and none at all are tried,
+    // and what brings the last picture's surroundings closest to the new ones is taken
+    let turn = p.two(0.5, -0.5);
+    let still = p.two(0.0, 0.0);
+    fn light<'a>(p: &'a Pen, c: V<'a>) -> V<'a> { c.dot(p.all(&[p.num(0.25), p.num(0.5), p.num(0.25), p.num(0.0)])) }
+    let (mut by_own, mut by_camera, mut by_none) = (None::<V>, None::<V>, None::<V>);
+    // two rings of six around the point; smaller ones leave ragged edges
+    let around = |far: f32, turned: f32| (0..6).map(move |k| { let a = (k as f32 + turned) * std::f32::consts::FRAC_PI_3; (far * a.cos(), far * a.sin()) });
+    for (x, y) in [(0.0, 0.0)].into_iter().chain(around(10.0, 0.2)).chain(around(24.0, 0.7)) {
+        let by = p.two(x, y) / 2160.0 * to.at(1) / to;
+        let new = light(p, p.sample(color, linear, place + shift / from + by));
+        for (sum, way) in [(&mut by_own, own), (&mut by_camera, camera), (&mut by_none, still)] {
+            put(sum, (light(p, p.sample(before, linear, place + by + way * turn)) - new).abs(), |a, b| a + b);
+        }
+    }
+    let (by_own, by_camera, by_none) = (by_own.unwrap(), by_camera.unwrap(), by_none.unwrap());
+    // where all fit alike, in the dark or on plain cloth, the camera's is taken: it has no steps
+    let (best, least) = { let other = by_none.less(by_own); (other.choose(still, own), other.choose(by_none, by_own)) };
+    let other = (least * 1.15 + 0.014).less(by_camera);
+    let own = other.choose(best, camera);
+    // how well that fits, against how lively the place is: about 0.2 where the hunter stands, 0.9 where he walks. Limbs and cloth in
+    // movement are never found exactly, and mixing them all the same took the stripes and the buckle off him
+    let lively = (square - mean * mean).at(0).max(p.num(0.0)).sqrt() + 0.01;
+    let match_ = ((p.num(0.6) - other.choose(least, by_camera) / 13.0 / lively) / 0.4).clamp(p.num(0.0), p.num(1.0));
+    let way = camera.mix(own, alone) * turn;
     let was = place + way;
 
     // the picture kept so far, there: Catmull and Rom's cubic from nine mixed looks
@@ -91,9 +163,8 @@ pub fn program() -> Vec<u32> {
     let much = p.sample(before, linear, was).at(3);
     let old = split(p, old);
 
-    // the old colour must be possible in the new picture's surroundings; wider limits where nothing moves
-    let far = (way * to).dot(way * to).sqrt();
-    let wide = p.num(1.0).mix(p.num(2.25), (one - far * 4.0).clamp(p.num(0.0), one) * (one - alone));
+    // the old colour must be possible in the new picture's surroundings; wider limits for what only the camera moves, as that is found exactly
+    let wide = p.num(2.25).mix(p.num(1.0), alone);
     let spread = (square - mean * mean).max(p.num(0.0)).sqrt() * wide;
     let (low, high) = ((mean - spread).max(low), (mean + spread).min(high));
     let fits = old.clamp(low.min(high), high.max(low));
@@ -101,16 +172,17 @@ pub fn program() -> Vec<u32> {
     let off = (off.at(0) + off.at(1) + off.at(2)) / (spread.at(0) + 0.02);
     // how much it counts: as many pictures as are in it, fewer where it did not fit or something moves by itself
     let inside = p.num(0.0).less(was.at(0)).and(was.at(0).less(one)).and(p.num(0.0).less(was.at(1))).and(was.at(1).less(one)).and(fresh.less(p.num(0.5)));
-    let most = p.num(14.0).mix(p.num(3.0), alone);
+    let most = p.num(14.0).mix(match_ * 3.0, alone);
     let much = inside.choose((much * 16.0).min(most) * (one / (one + off * 0.5)), p.num(0.0));
     let weight = weight.clamp(p.num(0.0), one);
     let total = much + weight;
     let new = fits.mix(now, weight / total.max(p.num(1e-4)));
     // what is shown gets back the bite that mixing takes: away from the mean around it, but never beyond what is there. The kept picture stays as it is
-    let sharp = (new + (new - mean) * 0.5).clamp(low.min(high), high.max(low));
+    let sharp = (new + (new - mean)).clamp(low.min(high), high.max(low));
     let (new, sharp) = (join(p, new).clamp(p.num(0.0), one), join(p, sharp).clamp(p.num(0.0), one));
     p.write(keep, me, p.all(&[new, total.min(p.num(16.0)) / 16.0]));
     p.write(out, me, p.all(&[sharp, one]));
+    if flow { p.write(p.given(14 + MANY as u32), me, p.all(&[way, away, alone])); }
     }
     pen.done()
 }
@@ -118,9 +190,41 @@ pub fn program() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_way_back_undoes_the_way_there() {
+        // numbers of the title from a fast turn
+        let m = [0.9886f32, -0.0003, -2.3427, 2.1281, 0.001, 1.0, 0.0016, -0.0016, 0.1055, -0.0001, 2.1171, -1.1293, 0.1055, -0.0001, 1.1177, -0.1294];
+        let mut t = [7f32; super::MANY];
+        t[8..24].copy_from_slice(&m);
+        let b = super::back(t);
+        for r in 0..4 { for c in 0..4 { let sum: f32 = (0..4).map(|k| m[4 * r + k] * b[8 + 4 * k + c]).sum(); assert!((sum - (r == c) as u32 as f32).abs() < 1e-3, "{sum}"); } }
+        assert!(b[..8] == t[..8] && b[24..] == t[24..]);
+        t[8..24].fill(1.0);
+        assert!(super::back(t)[8..24] == [0.0; 16] && crate::between::jumped(&super::back(t)));
+    }
+    #[test]
+    fn a_camera_at_rest_moves_nothing_and_a_step_moves_what_is_near() {
+        use crate::rays::Camera;
+        let mut t = [0f32; super::MANY];
+        (t[4], t[5], t[6]) = (3000.0, 150.2012, 2999.95);
+        let (s, c) = 0.3f32.sin_cos();
+        let now = Camera { open: [0.8, 0.45], far: [-0.05, 1.0], place: [-812.3, 40.1, 913.7], turn: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]] };
+        let see = |t: &[f32], x: f64, y: f64, far: f64| { let p = [x * far, y * far, (t[4] as f64 * far - t[5] as f64) / t[6] as f64, far]; let row = |r: usize| (0..4).map(|k| t[8 + 4 * r + k] as f64 * p[k]).sum::<f64>(); [row(0) / row(3), row(1) / row(3)] };
+        let still = super::between(t, &now, &now);
+        for far in [0.5, 5.0, 400.0] { let [x, y] = see(&still, 0.4, -0.7, far); assert!((x - 0.4).abs() < 1e-5 && (y + 0.7).abs() < 1e-5, "{x} {y}"); }
+        // the old camera stood half a step to the left of the new one: what is 5 away was seen farther right
+        let old = Camera { place: [now.place[0] + 0.5, now.place[1], now.place[2]], ..now };
+        let [x, y] = see(&super::between(t, &now, &old), 0.4, -0.7, 5.0);
+        assert!((x - (0.4 + 0.5 / 0.8 / 5.0)).abs() < 1e-3 && (y + 0.7).abs() < 1e-3, "{x} {y}");
+        // numbers of a fast turn, and the title's own matrix for it, which is rounded
+        let old = Camera { open: [0.70029, 0.39391], far: [0.0; 2], place: [70.0402, 37.5555, -281.27292], turn: [[0.87691, 0.0, 0.48066], [-0.00266, 0.99998, 0.00484], [-0.48065, -0.00552, 0.87689]] };
+        let now = Camera { place: [111.66179, 37.63155, -267.53021], turn: [[0.93933, 0.0, 0.34303], [-0.00189, 0.99998, 0.00519], [-0.34302, -0.00552, 0.93931]], ..old };
+        let mut rough = t;
+        rough[8..24].copy_from_slice(&[0.98858, 0.00047, 1.80176, -1.58618, -0.00148, 1.0, -0.00134, 0.00122, -0.10553, -0.00002, 0.37646, 0.61133, -0.10553, -0.00002, -0.62354, 1.61182]);
+        assert!(super::alike(&super::between(t, &now, &old), &rough) && !super::alike(&super::between(t, &old, &now), &rough));
+    }
+    #[test]
     fn program_and_shifts() {
-        let w = super::program();
-        std::fs::write(format!("{}/target/upscale.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        for (n, w) in [("", super::program(false)), ("-flow", super::program(true))] { std::fs::write(format!("{}/target/upscale{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); }
         let all: Vec<[f32; 2]> = (0..32).map(super::shift).collect();
         for k in 0..2 { let sum: f32 = all.iter().map(|s| s[k]).sum(); assert!(sum.abs() < 1.5 && all.iter().all(|s| s[k].abs() <= 0.5), "{sum}"); }
     }

@@ -2,7 +2,7 @@
 //! Our window, and the way of a finished picture into it. The window has a thread of its own; pictures come from the screen's
 //! clock. A picture is scaled to fit, with black beside it. F11 or Alt+Enter: the whole screen, and back. Closing the window
 //! ends the program, but not in the middle of a save.
-use crate::{gfx::{at, ok, whole, Gfx, Res}, pad::WINDOW, vk::*};
+use crate::{gfx::{at, ok, whole, Gfx, Res, QUEUE}, pad::WINDOW, vk::*};
 use std::{sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc, Mutex}, time::Duration};
 
 #[repr(C)]
@@ -110,7 +110,10 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x113 => {
             static LAST: AtomicU64 = AtomicU64::new(0);
             let n = crate::video::shown();
-            let title = if LEAVING.load(Relaxed) { "bb-port: ending".into() } else { format!("bb-port: {} pictures per second", n - LAST.swap(n, Relaxed).min(n)) };
+            static LAST_PUT: AtomicU64 = AtomicU64::new(0);
+            let put = PUT.load(Relaxed);
+            let (own, all) = (n - LAST.swap(n, Relaxed).min(n), put - LAST_PUT.swap(put, Relaxed).min(put));
+            let title = if LEAVING.load(Relaxed) { "bb-port: ending".into() } else if crate::looks::looks().frames > 30 { format!("bb-port: {own} pictures per second, {all} shown") } else { format!("bb-port: {own} pictures per second") };
             unsafe { SetWindowTextW(w, wide(&title).as_ptr()) };
             0
         }
@@ -141,11 +144,20 @@ fn fit(pic: (u32, u32), room: (u32, u32)) -> [Offset3D; 2] {
 
 /// So many pictures can be on their way into the window.
 const WAYS: usize = 3;
+/// What of the card is needed to show pictures, beside everything else that is drawn.
+struct Card { c: Calls, device: u64, physical: u64, queue: u64, /** the drawing sends to the same queue */ shared: bool, set: u64, layout: u64 }
+/// A finished picture for the window.
+#[derive(Clone, Copy)]
+pub struct Shown { pub image: u64, pub size: (u32, u32), pub form: u32, pub own: Option<Own> }
+/// The title's picture, and ours to be shown before it.
+#[derive(Clone, Copy)]
+pub struct Handed { pub real: Shown, pub between: Option<Shown> }
 /// Our own stretch: the program, the numbers it is pushed, and the picture it writes.
+#[derive(Clone, Copy)]
 pub struct Own { pub pipe: u64, pub push: [u32; 2], pub image: u64, pub size: (u32, u32) }
-pub struct Screen { surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool }
+struct Screen { g: Card, surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool, was: Option<std::time::Instant> }
 impl Screen {
-    pub fn new(g: &Gfx, window: u64) -> Res<Screen> { unsafe {
+    fn new(g: &Gfx, window: u64) -> Res<Screen> { unsafe {
         let i = Win32SurfaceCreateInfoKHR { hinstance: GetModuleHandleW(std::ptr::null()), hwnd: window, ..Default::default() };
         let mut surface = 0;
         ok((g.c.create_win32_surface_khr)(g.instance, &i, std::ptr::null(), &mut surface), "a surface in the window")?;
@@ -154,13 +166,14 @@ impl Screen {
         if can == 0 { return Err("the card cannot show pictures in this window".into()); }
         let (mut n, mut modes) = (8, [0u32; 8]);
         ok((g.c.get_physical_device_surface_present_modes_khr)(g.physical, surface, &mut n, modes.as_mut_ptr()), "the ways to show pictures")?;
-        // the newest picture at each beat of the screen, and nobody has to wait; the last one is always there
-        let mode = [PRESENT_MODE_MAILBOX_KHR, PRESENT_MODE_IMMEDIATE_KHR].into_iter().find(|m| modes[..n as usize].contains(m)).unwrap_or(PRESENT_MODE_FIFO_KHR);
+        // the newest picture at each beat of the screen, and nobody has to wait; the last one is always there. With pictures in
+        // between each one counts: there they stand in line, or two that come close together would lose the first
+        let mode = if crate::looks::looks().frames > 30 { PRESENT_MODE_FIFO_KHR } else { [PRESENT_MODE_MAILBOX_KHR, PRESENT_MODE_IMMEDIATE_KHR].into_iter().find(|m| modes[..n as usize].contains(m)).unwrap_or(PRESENT_MODE_FIFO_KHR) };
         let i = CommandPoolCreateInfo { flags: COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: g.family, ..Default::default() };
         let mut pool = 0;
         ok((g.c.create_command_pool)(g.device, &i, std::ptr::null(), &mut pool), "the window's commands")?;
         let i = CommandBufferAllocateInfo { command_pool: pool, level: COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: WAYS as u32, ..Default::default() };
-        let mut s = Screen { surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true };
+        let mut s = Screen { g: Card { c: g.c, device: g.device, physical: g.physical, queue: g.window, shared: g.window == g.queue, set: g.set, layout: g.layout }, surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true, was: None };
         ok((g.c.allocate_command_buffers)(g.device, &i, s.lines.as_mut_ptr()), "the window's commands")?;
         for k in 0..WAYS {
             ok((g.c.create_fence)(g.device, &FenceCreateInfo { flags: FENCE_CREATE_SIGNALED_BIT, ..Default::default() }, std::ptr::null(), &mut s.fences[k]), "a sign")?;
@@ -170,7 +183,8 @@ impl Screen {
     } }
     fn sign(g: &Gfx) -> Res<u64> { let mut s = 0; ok(unsafe { (g.c.create_semaphore)(g.device, &Default::default(), std::ptr::null(), &mut s) }, "a sign")?; Ok(s) }
     /// The window has another size, or the pictures another form. False while there is nothing to show them in.
-    fn renew(&mut self, g: &Gfx, form: u32) -> Res<bool> { unsafe {
+    fn renew(&mut self, form: u32) -> Res<bool> { unsafe {
+        let g = &self.g;
         let mut c = SurfaceCapabilitiesKHR::default();
         ok((g.c.get_physical_device_surface_capabilities_khr)(g.physical, self.surface, &mut c), "the window's size")?;
         let size = (c.current_extent.width, c.current_extent.height);
@@ -179,7 +193,7 @@ impl Screen {
         ok((g.c.get_physical_device_surface_formats_khr)(g.physical, self.surface, &mut n, forms.as_mut_ptr()), "the window's forms")?;
         if !forms[..n as usize].iter().any(|f| f.format == form && f.color_space == COLOR_SPACE_SRGB_NONLINEAR_KHR) { return Err(format!("the window does not take the form {form}")); }
         if c.supported_usage_flags & IMAGE_USAGE_TRANSFER_DST_BIT == 0 { return Err("nothing can be copied into the window".into()); }
-        ok((g.c.device_wait_idle)(g.device), "waiting before the window changes")?;
+        { let _q = g.shared.then(|| QUEUE.lock().unwrap()); ok((g.c.queue_wait_idle)(g.queue), "waiting before the window changes")?; }
         let most = if c.max_image_count == 0 { u32::MAX } else { c.max_image_count };
         let i = SwapchainCreateInfoKHR { surface: self.surface, min_image_count: (c.min_image_count + 1).max(3).min(most), image_format: form, image_color_space: COLOR_SPACE_SRGB_NONLINEAR_KHR, image_extent: c.current_extent, image_array_layers: 1, image_usage: IMAGE_USAGE_TRANSFER_DST_BIT, image_sharing_mode: SHARING_MODE_EXCLUSIVE,
             pre_transform: c.current_transform, composite_alpha: COMPOSITE_ALPHA_OPAQUE_BIT_KHR, present_mode: self.mode, clipped: 1, old_swapchain: self.chain, ..Default::default() };
@@ -192,22 +206,23 @@ impl Screen {
         ok((g.c.get_swapchain_images_khr)(g.device, chain, &mut n, std::ptr::null_mut()), "the window's pictures")?;
         self.images = vec![0; n as usize];
         ok((g.c.get_swapchain_images_khr)(g.device, chain, &mut n, self.images.as_mut_ptr()), "the window's pictures")?;
-        while self.ready.len() < n as usize { self.ready.push(Self::sign(g)?); }
+        while self.ready.len() < n as usize { let mut s = 0; ok((g.c.create_semaphore)(g.device, &Default::default(), std::ptr::null(), &mut s), "a sign")?; self.ready.push(s); }
         (self.size, self.form, self.old) = (size, form, false);
+        ROOM.store((size.0 as u64) << 32 | size.1 as u64, Relaxed);
         println!("      the window: {} by {}, form {form}, way {}, {n} pictures", size.0, size.1, self.mode);
         Ok(true)
     } }
-    /// The size a picture of this shape gets in the window as it is now.
-    pub fn size_for(&self, pic: (u32, u32)) -> Option<(u32, u32)> { if self.size.0 == 0 || self.size.1 == 0 { return None; } let [a, b] = fit(pic, self.size); Some(((b.x - a.x) as u32, (b.y - a.y) as u32)) }
     /// Copies a finished picture into the window. Never waits for the screen: a picture that finds no room is left out.
     /// Its commands are a line of their own, so the picture that is being drawn at this moment is not disturbed.
-    pub fn show(&mut self, g: &Gfx, image: u64, pic: (u32, u32), form: u32, own: Option<&Own>) -> Res<()> { unsafe {
+    fn show(&mut self, s: &Shown) -> Res<()> { unsafe {
+        let (image, pic, form, own) = (s.image, s.size, s.form, s.own.as_ref());
         // the points go over as they are: the same curve on both sides
         let form = if matches!(form, FORMAT_R8G8B8A8_SRGB | FORMAT_B8G8R8A8_SRGB) { FORMAT_B8G8R8A8_SRGB } else { FORMAT_B8G8R8A8_UNORM };
         let mut r = Rect::default();
         GetClientRect(WINDOW.load(Relaxed), &mut r);
         if r.right <= 0 || r.bottom <= 0 { return Ok(()); } // made small
-        if (self.old || form != self.form || self.size != (r.right as u32, r.bottom as u32)) && !self.renew(g, form)? { return Ok(()); }
+        if (self.old || form != self.form || self.size != (r.right as u32, r.bottom as u32)) && !self.renew(form)? { return Ok(()); }
+        let g = &self.g;
         let k = self.turn;
         if (g.c.wait_for_fences)(g.device, 1, &self.fences[k], 1, 0) != 0 { crate::gpu::count("window: the card is behind, left out"); return Ok(()); }
         let mut n = 0;
@@ -244,14 +259,34 @@ impl Screen {
         let of = |s: u64| SemaphoreSubmitInfo { semaphore: s, stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..Default::default() };
         let (wait, tell, c) = (of(self.got[k]), of(ready), CommandBufferSubmitInfo { command_buffer: l, ..Default::default() });
         ok((g.c.reset_fences)(g.device, 1, &self.fences[k]), "a sign")?;
+        let _q = g.shared.then(|| QUEUE.lock().unwrap());
         ok((g.c.queue_submit2)(g.queue, 1, &SubmitInfo2 { wait_semaphore_info_count: 1, p_wait_semaphore_infos: at(&wait), command_buffer_info_count: 1, p_command_buffer_infos: at(&c), signal_semaphore_info_count: 1, p_signal_semaphore_infos: at(&tell), ..Default::default() }, self.fences[k]), "a picture for the window")?;
         self.turn = (k + 1) % WAYS;
         match (g.c.queue_present_khr)(g.queue, &PresentInfoKHR { wait_semaphore_count: 1, p_wait_semaphores: at(&ready), swapchain_count: 1, p_swapchains: at(&self.chain), p_image_indices: at(&n), ..Default::default() }) {
             ERROR_OUT_OF_DATE_KHR | SUBOPTIMAL_KHR => self.old = true,
-            r => { ok(r, "showing a picture")?; crate::gpu::count("window: shown"); }
+            r => { ok(r, "showing a picture")?; crate::gpu::count("window: shown"); self.beat(); }
         }
         Ok(())
     } }
+    /// For the report: how evenly pictures follow each other.
+    fn beat(&mut self) {
+        PUT.fetch_add(1, Relaxed);
+        let now = std::time::Instant::now();
+        if let Some(w) = self.was.replace(now) { crate::gpu::count(match (now - w).as_micros() { 0..=12_999 => "window: next picture under 13 ms", 13_000..=20_999 => "window: next picture after 13 to 21 ms", 21_000..=29_999 => "window: next picture after 21 to 30 ms", 30_000..=37_999 => "window: next picture after 30 to 38 ms", _ => "window: next picture after more than 38 ms" }); }
+    }
+}
+static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+/// The window's size as pictures last went into it, and how many did.
+static ROOM: AtomicU64 = AtomicU64::new(0);
+static PUT: AtomicU64 = AtomicU64::new(0);
+/// Readies the way into the window; the card is set up.
+pub fn begin(g: &Gfx, window: u64) -> Res<()> { *SCREEN.lock().unwrap() = Some(Screen::new(g, window)?); Ok(()) }
+/// The size a picture of this shape gets in the window as it is now.
+pub fn size_for(pic: (u32, u32)) -> Option<(u32, u32)> { let r = ROOM.load(Relaxed); let room = ((r >> 32) as u32, r as u32); if room.0 == 0 || room.1 == 0 { return None; } let [a, b] = fit(pic, room); Some(((b.x - a.x) as u32, (b.y - a.y) as u32)) }
+/// Shows a finished picture. It needs nothing that the drawing holds, so it is on time whatever is drawn meanwhile.
+pub fn show(s: &Shown) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if let Some(x) = &mut *SCREEN.lock().unwrap() { if let Err(e) = x.show(s) { if !SAID.swap(true, Relaxed) { println!("NOTE  window: {e}"); } } }
 }
 
 #[cfg(test)]

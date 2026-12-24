@@ -53,9 +53,13 @@ pub fn moment(t: &str) -> Option<Press> {
 static OPENED: Mutex<Vec<(String, u64)>> = Mutex::new(vec![]);
 /// How many pictures were shown since that moment, when it has come.
 pub fn since(p: &Press) -> Option<u64> { picture(&p.from, &OPENED.lock().unwrap()).and_then(|n| crate::video::shown().checked_sub(n)) }
-/// Whether the picture now shown is one of those.
-pub fn due(p: &Press) -> bool { since(p).is_some_and(|n| if p.every > 0 { n % p.every == 0 } else { n == 0 }) && !p.until.as_ref().and_then(|u| picture(u, &OPENED.lock().unwrap())).is_some_and(|u| crate::video::shown() >= u) }
-pub fn opened(name: &str) { static ASKED: OnceLock<bool> = OnceLock::new(); if *ASKED.get_or_init(|| ["BB_KEYS", "BB_SHOTS", "BB_SLOW", "BB_FAST", "BB_ALL", "BB_STEPS", "BB_WATCH"].iter().any(|v| std::env::var_os(v).is_some())) { OPENED.lock().unwrap().push((name.into(), crate::video::shown())); } }
+/// Whether picture `now` is one of those.
+pub fn due_at(p: &Press, now: u64) -> bool {
+    let opened = OPENED.lock().unwrap();
+    let past = picture(&p.from, &opened).and_then(|n| now.checked_sub(n));
+    past.is_some_and(|n| if p.every > 0 { n % p.every == 0 } else { n == 0 }) && !p.until.as_ref().and_then(|u| picture(u, &opened)).is_some_and(|u| now >= u)
+}
+pub fn opened(name: &str) { static ASKED: OnceLock<bool> = OnceLock::new(); if *ASKED.get_or_init(|| ["BB_KEYS", "BB_SHOTS", "BB_SLOW", "BB_FAST", "BB_ALL", "BB_STEPS", "BB_WATCH", "BB_GATHER"].iter().any(|v| std::env::var_os(v).is_some())) { OPENED.lock().unwrap().push((name.into(), crate::video::shown())); } }
 fn picture(w: &When, opened: &[(String, u64)]) -> Option<u64> { match w { When::Seconds(_) => None, When::Picture(n) => Some(*n), When::After(name, nth, more) => Some(opened.iter().filter(|o| o.0.contains(name.as_str())).nth(nth - 1)?.1 + more) } }
 fn plan() -> &'static [Press] {
     static PLAN: OnceLock<Vec<Press>> = OnceLock::new();

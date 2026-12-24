@@ -21,7 +21,7 @@ pub struct Picture { pub at: u64, pub form: Form }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Status { count: u64, time: u64, tsc: u64, arg: i64, asked: u64, room: u64, in_graphics: i32, waiting: i32, now: i32, more: u32 }
-struct State { open: bool, every: u32, pictures: [Option<Picture>; 16], next: VecDeque<(i32, i64, u64)>, status: Status, tell: Vec<&'static Queue> }
+struct State { open: bool, every: u32, pictures: [Option<Picture>; 16], next: VecDeque<(i32, i64, u64, Option<crate::screen::Handed>)>, status: Status, tell: Vec<&'static Queue> }
 static STATE: Mutex<State> = Mutex::new(State { open: false, every: 1, pictures: [None; 16], next: VecDeque::new(), tell: vec![],
     status: Status { count: 0, time: 0, tsc: 0, arg: -1, asked: 0, room: 0, in_graphics: 0, waiting: 0, now: -1, more: 0 } });
 static SHOWN: Condvar = Condvar::new();
@@ -29,8 +29,14 @@ static SHOWN: Condvar = Condvar::new();
 fn now() -> u64 { crate::ours::passed().as_micros() as u64 }
 fn tsc() -> u64 { unsafe { std::arch::x86_64::_rdtsc() } }
 
-/// The screen's clock. It never gives up its beat: a late tick does not move the ones after it.
+/// The screen's clock. It never gives up its beat: a late tick does not move the ones after it. With pictures in between, each of
+/// the title's is shown one tick later than it is told, also when there is none of ours: the beat stays the same. Ours takes the
+/// tick before, unless the title's last picture is only then shown.
 fn clock() {
+    // the drawing may be busy for longer than a tick: its bookkeeping is done elsewhere
+    let (books, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || for (p, n) in told { crate::gpu::show(p, n); });
+    let mut late: Option<crate::screen::Shown> = None;
     let mut at = Instant::now();
     let mut n = 0u32;
     loop {
@@ -38,16 +44,25 @@ fn clock() {
         let k = crate::ours::speed();
         at += Duration::from_nanos(1_001_000_000 / 60 / k as u64);
         std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        // before the title hears of the next one: it may then draw into this one again
+        let taken = late.take().map(|p| crate::screen::show(&p)).is_some();
         let mut s = STATE.lock().unwrap();
-        if n % s.every != 0 { continue; }
-        let Some((i, arg, asked)) = s.next.pop_front() else { continue };
+        let next = if n % s.every == 0 { s.next.pop_front() } else { None };
+        let Some((i, arg, asked, handed)) = next else { continue };
         s.status = Status { count: s.status.count + 1, time: now(), tsc: tsc(), arg, asked, waiting: s.next.len() as i32, now: i, ..s.status };
         let data = (arg << 16) | ((s.status.count as i64 & 15) << 12) | (now() as i64 & 0xfff);
-        let (tell, picture) = (s.tell.clone(), usize::try_from(i).ok().and_then(|i| s.pictures[i]));
+        let (count, tell, picture) = (s.status.count, s.tell.clone(), usize::try_from(i).ok().and_then(|i| s.pictures[i]));
         drop(s);
-        if let Some(p) = picture { crate::gpu::show(p); }
+        // the title first: the window may take its time, for example when its size has changed
         for q in tell { q.tell(6, VIDEO, data); }
         SHOWN.notify_all();
+        if let Some(p) = picture { let _ = books.send((p, count)); }
+        if let Some(h) = handed {
+            if crate::looks::looks().frames > 30 {
+                match h.between { Some(b) if !taken => crate::screen::show(&b), Some(_) => crate::gpu::count("between: no tick free for ours"), None => {} }
+                late = Some(h.real);
+            } else { crate::screen::show(&h.real); }
+        }
     }
 }
 
@@ -84,9 +99,14 @@ pub extern "sysv64" fn register(h: i32, first: i32, at: *const u64, n: i32, form
 pub fn flip(h: i32, index: i32, arg: i64) -> i32 {
     if h != HANDLE { return BAD_HANDLE; }
     let mut s = STATE.lock().unwrap();
-    if index != -1 && !usize::try_from(index).is_ok_and(|i| s.pictures.get(i).is_some_and(Option::is_some)) { return BAD_INDEX; }
+    let picture = usize::try_from(index).ok().and_then(|i| s.pictures.get(i).copied().flatten());
+    if index != -1 && picture.is_none() { return BAD_INDEX; }
     if s.next.len() >= 16 { return FULL; }
-    s.next.push_back((index, arg, tsc()));
+    // the drawing asks this side for the title's pictures while it holds its own: never both the other way round
+    drop(s);
+    let handed = picture.and_then(|p| crate::draw::hand(&p));
+    s = STATE.lock().unwrap();
+    s.next.push_back((index, arg, tsc(), handed));
     s.status.waiting = s.next.len() as i32;
     0
 }

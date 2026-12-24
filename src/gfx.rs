@@ -21,6 +21,8 @@ pub const STORES: u32 = 4096;
 const OWN: u64 = 256 << 20;
 /// So often can work be handed over before we have to wait for the card.
 const LINES: usize = 160;
+/// Held while something is sent to the card: both queues may be the same one.
+pub static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const NEAR: u64 = 64 << 20;
 /// So many marks of the card's clock between two waits.
 const MARKS: u32 = 16384;
@@ -29,7 +31,7 @@ const MARKS: u32 = 16384;
 pub struct Piece { pub buffer: u64, #[allow(dead_code)] pub memory: u64, pub seen: u64, pub card: u64 }
 
 pub struct Gfx {
-    pub c: Calls, pub device: u64, #[allow(dead_code)] pub instance: u64, #[allow(dead_code)] pub physical: u64, pub queue: u64, #[allow(dead_code)] pub family: u32, kinds: PhysicalDeviceMemoryProperties,
+    pub c: Calls, pub device: u64, #[allow(dead_code)] pub instance: u64, #[allow(dead_code)] pub physical: u64, pub queue: u64, /** for showing; the same one if the card has no other */ pub window: u64, #[allow(dead_code)] pub family: u32, kinds: PhysicalDeviceMemoryProperties,
     /// the card can send rays, and is set up for it
     pub rays: bool,
     pub set: u64, pub layout: u64, pub cache: u64,
@@ -68,8 +70,10 @@ impl Gfx {
         let (mut n, mut fam) = (16u32, [QueueFamilyProperties::default(); 16]);
         (c.get_physical_device_queue_family_properties)(physical, &mut n, fam.as_mut_ptr());
         let family = fam[..n as usize].iter().position(|f| f.queue_flags & 7 == 7).ok_or("the card has no queue for all work")? as u32;
-        let one = 1.0f32;
-        let q = DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: at(&one), ..Default::default() };
+        // the window gets a queue of its own, if there is one: it must not wait until a drawing is written down
+        let many = fam[family as usize].queue_count.min(2);
+        let ranks = [0.5f32, 1.0];
+        let q = DeviceQueueCreateInfo { queue_family_index: family, queue_count: many, p_queue_priorities: at(&ranks[..]), ..Default::default() };
         let mut border = PhysicalDeviceCustomBorderColorFeaturesEXT { custom_border_colors: 1, custom_border_color_without_format: 1, ..Default::default() };
         let mut f13 = PhysicalDeviceVulkan13Features { p_next: &mut border as *mut _ as u64, synchronization2: 1, dynamic_rendering: 1, shader_demote_to_helper_invocation: 1, maintenance4: 1, ..Default::default() };
         let mut f12 = PhysicalDeviceVulkan12Features { p_next: &mut f13 as *mut _ as u64, buffer_device_address: 1, host_query_reset: 1, descriptor_indexing: 1, runtime_descriptor_array: 1, descriptor_binding_partially_bound: 1, descriptor_binding_sampled_image_update_after_bind: 1, descriptor_binding_storage_image_update_after_bind: 1, descriptor_binding_update_unused_while_pending: 1, shader_sampled_image_array_non_uniform_indexing: 1, sampler_mirror_clamp_to_edge: 1, timeline_semaphore: 1, ..Default::default() };
@@ -85,8 +89,9 @@ impl Gfx {
         if wanted && (c.create_device)(physical, &i, std::ptr::null(), &mut device) != SUCCESS { wanted = false; println!("NOTE  looks: this card or its driver has no rays; the picture is drawn without them"); f11.p_next = &mut f12 as *mut _ as u64; i.p_next = at(&f11); i.enabled_extension_count = 3; }
         if !wanted { ok((c.create_device)(physical, &i, std::ptr::null(), &mut device), "opening the card")?; }
         if wanted { MORE_USES.store(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, std::sync::atomic::Ordering::Relaxed); }
-        let mut queue = 0;
+        let (mut queue, mut window) = (0, 0);
         (c.get_device_queue)(device, family, 0, &mut queue);
+        (c.get_device_queue)(device, family, many - 1, &mut window);
         let mut kinds = Default::default();
         (c.get_physical_device_memory_properties)(physical, &mut kinds);
 
@@ -125,7 +130,7 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0 };
+        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0 };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
         // a mirror of the title's memory on the card, if that has plenty
@@ -215,7 +220,7 @@ impl Gfx {
         self.open = false;
         let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
         let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
-        ok((self.c.queue_submit2)(self.queue, 1, &s, 0), "sending the commands")?;
+        { let _q = QUEUE.lock().unwrap(); ok((self.c.queue_submit2)(self.queue, 1, &s, 0), "sending the commands")?; }
         self.turn += 1; self.commands = self.lines[self.turn];
         self.begin()?;
         if !self.marks.is_empty() { self.mark(|| "the start of a line".into()); }
@@ -230,7 +235,7 @@ impl Gfx {
         self.open = false;
         let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
         let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
-        ok((self.c.queue_submit2)(self.queue, 1, &s, self.fence), "sending the commands")?;
+        { let _q = QUEUE.lock().unwrap(); ok((self.c.queue_submit2)(self.queue, 1, &s, self.fence), "sending the commands")?; }
         // "not yet" is no error to Vulkan. Nothing may be used again before the card is done, so after 20 seconds we stop for good.
         let r = (self.c.wait_for_fences)(self.device, 1, &self.fence, 1, 20_000_000_000);
         if r != 0 { self.dead = true; return Err(format!("Vulkan: the card is not done after 20 seconds, or lost (answer {r})")); }
