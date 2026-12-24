@@ -6,7 +6,7 @@ How it is built, every tool and setting, and what is known so far. The short ver
 
 **State, 23 Dec 2026, 13:58: steps 1 to 3 of 7 done, steps 4 and 5 begun.** The title goes through its whole start; we get through all menus with buttons, make a new save, go through the character creator with the hunter on screen, sign the contract, save, and go on with that save. The first room loads and is drawn as a finished picture: walls, furniture, light, the hunter on the table, the colours, the health bar. The opening scene in the clinic plays on the finished screen, with subtitles; Options skips it. The hunter then gets up from the table and walks through the room with the stick held forward, and the camera follows. The menu and the inventory open. All of this was done by planned buttons in runs of at most 60 seconds; no person has played yet, and nothing has run for longer than about two and a half minutes.
 
-There is a window, with controller and keyboard; there was no sound then. Judged by eye only: nothing has been compared with the console's picture. The Vulkan checker had no complaint over the opening scene, getting up from the table and walking; the character creator was not run under it. The room runs at a steady 30 pictures per second in the window on an RTX 3090, as the original does; without a window the same walk reaches 27 to 28 (why is not known; perhaps Windows gives a program without a window less). Only this room was measured. The opening film is skipped.
+There is a window, with controller and keyboard; there was no sound then. Judged by eye only: nothing has been compared with the console's picture. The Vulkan checker had no complaint over the opening scene, getting up from the table and walking; the character creator was not run under it. The room runs at a steady 30 pictures per second in the window on an RTX 3090, as the original does; without a window the same walk reaches 27 to 28 (why is not known; perhaps Windows gives a program without a window less). Only this room was measured. The opening film was skipped then.
 
 ## Playing
 
@@ -47,7 +47,7 @@ Controller: Xbox (shakes too), DualSense or DualShock 4 by cable or Bluetooth (n
 
 Not tested yet: a real controller in anybody's hands; closing in the middle of a save and going on with it; `Play.cmd` since it copies saves and program (before that it worked); any long session.
 
-Not there yet: films (each is over at once), typing a name (it is always Hunter), the place of a finger on the touch pad, the mouse. The first minutes stutter while the driver makes the graphics programs; it keeps them for the next time.
+Not there yet: typing a name (it is always Hunter), the place of a finger on the touch pad, the mouse. The first minutes stutter while the driver makes the graphics programs; it keeps them for the next time.
 
 ## Commands
 
@@ -75,7 +75,8 @@ cargo run --release --offline -- shaders <folder>                 # translates g
 | `src/pad.rs`, `src/sony.rs` | Controllers: Xbox through XInput; DualSense and DualShock 4 by their own messages; the keyboard |
 | `Play.cmd` | Starts it for playing |
 | `tools/peek.ps1`, `tools/type.ps1` | Save what our window shows; press keys in it, only while it is in front. Both leave a game started with `Play.cmd` alone unless told `-Play` |
-| `src/services.rs` | Installed parts, dates, dialogs, trophies, films, and "signed out" for all that is online |
+| `src/film.rs` | Films: plain MP4 files, read by Windows' own media parts, given to the title when their time has come |
+| `src/services.rs` | Installed parts, dates, dialogs, trophies, and "signed out" for all that is online |
 | `src/ajm.rs`, `src/at9.rs`, `src/at9_tables.rs`, `src/audio.rs` | Compressed sound: the title's jobs, our ATRAC9 decoder, the format's numbers. Sound output: all ports mixed into two channels and played by Windows |
 | `src/events.rs`, `src/video.rs` | Event queues; the screen's clock at 59.94 Hz and the pictures in line |
 | `src/gnm.rs`, `src/gpu.rs` | Writes the few graphics commands the driver writes; reads all of them, one thread per queue |
@@ -128,7 +129,7 @@ The time limit is firm: the report begins up to 0.6 seconds before it, and at th
 - The title's code holds no direct system call: it reaches the outside only through functions we give it.
 - 17,127 places read the thread pointer, all in the same nine-byte form.
 - Not done as on the console: thread priorities and choice of cores are kept but not used; the time zone is UTC. A lock that no thread owns any more is not found out.
-- Dialogs are over as soon as they open, films too. Nothing online works, and it says so.
+- Dialogs are over as soon as they open. Nothing online works, and it says so.
 - Graphics programs reach all memory through a table of pages, so they may follow any address as on the console. A mask register holds one lane only: programs that count or pick lanes are not right yet. Two cases are: values passed between the four points of a square, and scalars put aside in lanes.
 - Settings that a program loads from a fixed place are read when the draw is prepared, once, and handed over in the card's own memory.
 - Tables of up to 128 KB that pixel programs read, such as lights, are copied into the card's own memory once for each stretch of work. Vertices come from the mirror, or from the PC's memory where they change.
@@ -147,6 +148,7 @@ The time limit is firm: the report begins up to 0.6 seconds before it, and at th
 - The upscaling remembers how far away each point was, and lets go of old pictures where something else stood, or where all around became darker or brighter (`src/upscale.rs`).
 - *What is heard (24 Dec 2026).* Of 266 banks of sound 238 (928 of about 1,010 MB) are in the console's own ATRAC9, decoded by `src/at9.rs`. The rest the title decodes itself: Vorbis (11 banks, the background of places), plain samples and MPEG (some creatures). Test runs are silent unless `BB_SOUND=1`; `BB_HEAR=file` keeps what is played, as plain 16-bit samples, two channels, 48000 a second. `play` is always heard.
 - *How the decoder was checked (24 Dec 2026).* All 266 banks go through it without a block it refuses. Against FFmpeg 13 streams of 9 banks spread over all of them, up to 2 MB each: alike to 136 dB and more, which is rounding. One exception, on purpose: FFmpeg reads the values of the deep channel (six channels, three streams in the game) as never below zero. Read with a sign the peak is 1.02 and nothing lies below 20 Hz; without, 4.3 and a third of it does. Highs that are made of noise (ways 0 and 1 of `make_high`) use another noise than FFmpeg, so they would only be as loud, not alike; none was met in those streams. `bb-port at9 SETTINGS IN OUT` decodes a file of whole blocks. In a bank the start of a sound is kept divided by 32.
+- *Films (24 Dec 2026).* Four MP4 files, H.264 with 1920 by 1080 dots and AAC with six channels. Media Foundation, a part of Windows, reads them (`src/film.rs`); ten pictures and seven seconds of sound of `sprj_advertise` were the same as FFmpeg's to the last bit. Without those parts of Windows (its N editions) films are over at once, as before. In test runs that is always so unless `BB_FILM=1`: a film would take most of a run. The tour's stop `film` plays the opening one. Windows may list a film's streams backwards, and the title counts languages by their order, so ours are put into the order of the file by the lengths of their first pieces. `bb-port film FILE [STREAM OUT]` says what is in a film or writes out its beginning. Seen so far: the opening film, in English, its sound within 40 ms of its picture, three of about 950 pictures left out beside those a test run loses while it saves one. The one of the title screen and the credits were only read, not seen in the game.
 - *How it keeps in step.* The title gives pieces of 256 samples and waits as long as each lasts. Windows' clock runs a little differently, so a piece lasts up to 0.4 % longer or shorter, by how much lies ready (`Port::lasts`). About 60 ms lie between the title and the speaker by design; not measured. Speakers at the sides and behind go into the two at 0.7, the deep one is left out.
 - A sound with one channel made the title hang for good, first seen in Yharnam: its decoders are made for two channels, we counted two, so nothing ever fitted and the title asked again and again while it held a lock. The sound's own settings say how many it has.
 - What the title's commands wait for is left to the card's own order where possible. In the room we now wait about twice per picture: for settings that the card makes, and at its end.

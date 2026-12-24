@@ -9,7 +9,7 @@ mod audio;
 mod between;
 mod draw;
 mod events;
-mod files;
+mod files; mod film;
 mod gnm;
 mod gcn;
 mod gfx;
@@ -110,10 +110,11 @@ fn main() {
             }
         }),
         ["shaders", folder] => shade::offline(folder),
+        ["film", from, ref more @ ..] => film::file(from, more),
         ["at9", settings, from, to] => at9::file(settings, from, to),
         [] | ["launch"] => launch::go_on(None),
         ["launch", picture] => launch::go_on(Some(picture)),
-        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>; at9 <settings> <in> <out>".into()),
+        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>; at9 <settings> <in> <out>; film <file> [stream out]".into()),
     };
     if let Err(e) = r { eprintln!("STOP  {e}"); std::process::exit(1); }
 }

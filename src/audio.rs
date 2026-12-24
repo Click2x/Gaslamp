@@ -107,10 +107,14 @@ fn player() {
         }
         match &out { Some(o) => if !o.room() { std::thread::sleep(Duration::from_millis(1)); continue; }, None => { clock += Duration::from_millis(10); std::thread::sleep(clock.saturating_duration_since(Instant::now())); } }
         let x = mix();
+        PLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut keep { let b: Vec<u8> = x.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(); if f.write_all(&b).is_err() { keep = None; } }
         if out.as_mut().is_some_and(|o| !o.write(&x)) { out = None; clock = Instant::now(); }
     }
 }
+static PLAYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many seconds of sound have gone out, silence included.
+pub fn played() -> f32 { PLAYED.load(std::sync::atomic::Ordering::Relaxed) as f32 * BLOCK as f32 / 48000.0 }
 static PORTS: Mutex<Vec<Option<Port>>> = Mutex::new(vec![]);
 
 pub extern "sysv64" fn open(_user: i32, kind: i32, _index: i32, samples: u32, rate: u32, format: u32) -> i32 {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Smaller services of the console: is all installed, dates, dialogs, trophies, films, and everything online. The console is
+//! Smaller services of the console: is all installed, dates, dialogs, trophies, and everything online. The console is
 //! never online here, and each online function says so with an error; none pretends.
 use crate::{ours::{note, posix, world}, threads::text};
 use std::{collections::HashMap, sync::atomic::{AtomicI32, Ordering::SeqCst}, time::{Duration, SystemTime}};
@@ -64,38 +64,6 @@ extern "sysv64" fn trophy_thing(out: *mut i32) -> i32 { unsafe { *out = 1 }; 0 }
 extern "sysv64" fn trophy(_with: i32, _h: i32, which: i32, all: *mut i32) -> i32 { println!("SAYS  trophy {which}"); if !all.is_null() { unsafe { *all = -1 } } 0 }
 extern "sysv64" fn trophy_unknown() -> i32 { 0x8055_1600u32 as i32 }
 
-// ---- films: not shown. The player does all a player does, but each film is over after a tenth of a second.
-// The title hands over a function and hears through it: 2 the film is known, 3 it plays, 1 it is over. It waits for these.
-struct Film { with: u64, tell: Option<extern "sysv64" fn(u64, i32, i32, u64)>, plays: std::sync::Mutex<Option<std::time::Instant>> }
-impl Film { fn say(&self, what: i32) { println!("      film: report {what}"); if let Some(f) = self.tell { f(self.with, what, 0, 0) } } }
-/// The reports come from a thread of the player and a moment later, as on the console: the title is still busy with the call.
-fn film_later(p: &'static Film, what: i32) { let _ = crate::threads::start(crate::threads::main_attr(), "film".into(), Box::new(move || { std::thread::sleep(Duration::from_millis(30)); p.say(what); 0 }), |_| ()); }
-extern "sysv64" fn film_player(with: *const u64) -> u64 {
-    note("films are not shown: each is over at once");
-    let (object, f) = unsafe { (*with.add(10), *with.add(11)) };
-    let tell = if f == 0 { None } else { Some(unsafe { std::mem::transmute::<u64, extern "sysv64" fn(u64, i32, i32, u64)>(f) }) };
-    crate::memory::keep_low(Film { with: object, tell, plays: std::sync::Mutex::new(None) }) as *const _ as u64
-}
-extern "sysv64" fn film_open(p: &'static Film, name: *const u8) -> i32 { println!("FILE  film: {}", text(name)); crate::pad::opened(&text(name)); film_later(p, 2); 0 }
-extern "sysv64" fn film_start(p: &'static Film) -> i32 { *p.plays.lock().unwrap() = Some(std::time::Instant::now()); film_later(p, 3); 0 }
-extern "sysv64" fn film_stop(p: &'static Film) -> i32 { let played = p.plays.lock().unwrap().take().is_some(); if played { film_later(p, 1); } 0 }
-extern "sysv64" fn film_active(p: &'static Film) -> bool {
-    let began = *p.plays.lock().unwrap();
-    let on = began.is_some_and(|t| t.elapsed() < Duration::from_millis(100));
-    if began.is_some() && !on { film_stop(p); }
-    on
-}
-/// Two streams: a picture of 1920 by 1080 and sound with two channels.
-#[repr(C)]
-struct Stream { kind: u32, room: u32, about: [u32; 4], long: u64, from: u64 }
-extern "sysv64" fn film_streams() -> i32 { 2 }
-extern "sysv64" fn film_stream(_p: u64, n: u32, out: *mut Stream) -> i32 {
-    let (kind, about) = match n { 0 => (0, [1920, 1080, (16.0f32 / 9.0).to_bits(), 0]), 1 => (1, [2, 48000, 4096, 0]), _ => return 0x806a_0001u32 as i32 };
-    unsafe { out.write(Stream { kind, room: 0, about, long: 100, from: 0 }) };
-    0
-}
-extern "sysv64" fn film_time() -> u64 { 0 }
-
 // ---- online: signed out
 extern "sysv64" fn signed_out() -> i32 { note("online: a request was made; the answer is \"signed out\""); 0x8055_0006u32 as i32 }
 extern "sysv64" fn no_net() -> i32 { posix(50); note("network: a request was made; the answer is that there is none"); 0x8041_0132u32 as i32 }
@@ -121,9 +89,10 @@ pub fn list(out: &mut HashMap<&'static str, u64>) {
         sceMsgDialogOpen dialog_open, sceMsgDialogUpdateStatus dialog_status, sceMsgDialogTerminate dialog_end, sceSaveDataDialogOpen dialog_open, sceSaveDataDialogUpdateStatus dialog_status, sceSaveDataDialogTerminate dialog_end,
         sceImeDialogInit words_open, sceImeDialogGetStatus words_status, sceImeDialogGetResult words_result, sceImeDialogTerm done, sceImeDialogAbort done,
         sceNpTrophyCreateContext trophy_thing, sceNpTrophyCreateHandle trophy_thing, sceNpTrophyRegisterContext done, sceNpTrophyUnlockTrophy trophy, sceNpTrophyGetGameInfo trophy_unknown, sceNpTrophyGetTrophyInfo trophy_unknown,
-        sceAvPlayerInit film_player, sceAvPlayerPostInit done, sceAvPlayerAddSource film_open, sceAvPlayerIsActive film_active, sceAvPlayerGetVideoDataEx done, sceAvPlayerGetAudioData done, sceAvPlayerCurrentTime film_time, sceAvPlayerStreamCount film_streams, sceAvPlayerGetStreamInfo film_stream, sceAvPlayerStart film_start, sceAvPlayerStop film_stop,
+        sceAvPlayerInit crate::film::player, sceAvPlayerPostInit done, sceAvPlayerAddSource crate::film::open, sceAvPlayerIsActive crate::film::active, sceAvPlayerGetVideoDataEx crate::film::picture, sceAvPlayerGetAudioData crate::film::sound, sceAvPlayerCurrentTime crate::film::time, sceAvPlayerStreamCount crate::film::streams, sceAvPlayerGetStreamInfo crate::film::stream, sceAvPlayerStart crate::film::start, sceAvPlayerStop crate::film::stop,
         sceNetErrnoLoc net_error, sceNetCtlGetState net_state, sceNetEpollWait net_wait, sceNetHtons swap16, sceNetNtohs swap16, sceNetHtonl swap32, sceNetNtohl swap32, sceNpCmpNpId compare_ids, sceNpCmpOnlineId compare_ids,];
-    all![done => sceAvPlayerSetLooping sceAvPlayerClose  sceAvPlayerPause sceAvPlayerResume sceAvPlayerEnableStream
+    add![sceAvPlayerSetLooping crate::film::again, sceAvPlayerClose crate::film::close, sceAvPlayerPause crate::film::pause, sceAvPlayerResume crate::film::resume, sceAvPlayerEnableStream crate::film::choose,];
+    all![done =>
         sceNetTerm sceNetPoolDestroy sceNetEpollControl sceNetEpollDestroy sceNetEpollAbort sceNetCtlRegisterCallback sceNetCtlUnregisterCallback sceSslTerm sceHttpTerm sceHttpAbortWaitRequest
         sceNpUnregisterStateCallback sceNpUnregisterPlusEventCallback sceNpWebApiTerminate sceNpMatching2Initialize sceNpMatching2Terminate sceNpSignalingInitialize sceNpSignalingTerminate
         sceNpProfileDialogTerminate sceNpCommerceDialogTerminate sceVoiceEnd sceMouseClose sceAudioInClose];

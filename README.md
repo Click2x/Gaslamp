@@ -11,7 +11,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 
 | Works | Not yet |
 |---|---|
-| Title screen, menus, character creator, opening scene | Films; sound is new and was only tried for minutes |
+| Title screen, menus, character creator, opening scene | Sound and films are new and were only tried for minutes |
 | Saving, and going on with a save | Most places: only the first room, a part of Central Yharnam and the Hunter's Dream were visited, and nobody has played for long |
 | Walking and looking around in those three places | Graphics cards other than the RTX 3090 are untested |
 | 29 to 30 pictures per second (the game's own limit is 30) | Typing a name, mouse, vibration on PlayStation controllers |
