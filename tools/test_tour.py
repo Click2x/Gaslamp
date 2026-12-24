@@ -61,6 +61,12 @@ class Tour(unittest.TestCase):
             with self.subTest(how):
                 self.assertIn(says, ' '.join(self.visit(how)['wrong']))
 
+    def test_ray_tracing_that_is_left_out_is_found(self):
+        log = '      Looks { height: 1440, rays: %d, frames: 30 }\n%s'
+        scene, shade, seen = '      rays: 12 triangles in 2 objects\n', 'pictures with shade from rays 30, ', 'pictures with reflections from rays 30, '
+        for level, rest, wrong in [(3, scene, 2), (3, scene + shade, 1), (3, scene + shade + seen, 0), (2, scene + shade, 0), (0, '', 0), (3, '', 0)]:
+            self.assertEqual(len(tour.rays_missing(log % (level, rest))), wrong, (level, rest))
+
     def test_a_run_that_hangs_is_ended(self):
         self.stop['seconds'] = 1
         self.assertIn('did not end by itself', self.visit('hang', spare=0)['wrong'])

@@ -39,16 +39,16 @@ The clock of the screen ticks 60 times a second. Ours is shown at the tick of th
 
 The window has its own queue on the card and gets all it needs beforehand, so it does not wait while a picture is being drawn. With `frames=60` pictures stand in line for the screen; otherwise the newest wins. `python tools/even.py logs/tour/DATE` says how far apart they were given to Windows. When the screen really lit up nobody tells us.
 
-## How it looks and runs (23 December 2026)
+## How it looks and runs (24 December 2026)
 
 RTX 3090, `height=1440 upscale=2160 filter=16 stretch=1 rays=3 frames=60`, in a window, no pictures saved meanwhile:
 
 | Stop | The title's per second | Shown per second | Steps of 13 to 21 ms |
 |---|---|---|---|
 | Opening scene (before the last changes) | 29.6 | 58.0 | 97.5 % |
-| Walk | 30.0 | 57.8 | 96.2 % |
-| Camera turns | 30.0 | 59.6 | 99.4 % |
-| Menu | 30.0 | 52.1 | 85.4 % |
+| Walk | 30.0 | 58.5 | 97.4 % |
+| Camera turns | 30.0 | 59.2 | 98.6 % |
+| Menu | 30.0 | 51.4 | 88.3 % |
 
 - Without `frames=60` walk and turns give 30.0 as well: ours cost the title nothing that can be measured there.
 - The Vulkan checker had nothing to say, one run of the walk. The original look is unchanged.

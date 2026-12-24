@@ -41,10 +41,8 @@ pub fn between(mut t: [f32; MANY], now: &Camera, old: &Camera) -> [f32; MANY] {
     let f = |x: f32| x as f64;
     // both turn the world into what the camera sees: back out of the new one, then into the old one. Checked against the title's
     // own matrix in a fast turn: the same to four digits
-    let turn = |r: usize, c: usize| (0..3).map(|k| f(old.turn[r][k]) * f(now.turn[c][k])).sum::<f64>();
-    let same = now.turn == old.turn;
-    let turn = |r: usize, c: usize| if same { (r == c) as u32 as f64 } else { turn(r, c) };
-    let step = |r: usize| f(old.place[r]) - (0..3).map(|k| turn(r, k) * f(now.place[k])).sum::<f64>();
+    let (turn, step) = now.to(old);
+    let (turn, step) = (|r: usize, c: usize| turn[r][c], |r: usize| step[r]);
     // the program multiplies with (x * far, y * far, depth * far, far); a plain 1 is made of the last two
     let one = [0.0, 0.0, -f(t[6]) / f(t[5]), f(t[4]) / f(t[5])];
     let row = |r: usize, open: f64| -> [f64; 4] { let mut v = [turn(r, 0) * f(now.open[0]), turn(r, 1) * f(now.open[1]), 0.0, turn(r, 2)]; for k in 0..4 { v[k] = (v[k] + step(r) * one[k]) * open; } v };

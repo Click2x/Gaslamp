@@ -589,7 +589,7 @@ impl State {
         }
         // the title's place for reflections, if it has none of its own there
         if self.codes[&key].known == Known::First && needs.len() > crate::rays::SLOT && pictures.len() > 6 && self.pics[pictures[6]].width == 1 {
-            if let Some(out) = self.rays.mirror.as_ref().filter(|m| m.ready == self.frame).map(|m| m.out[0]) { own[16 + crate::rays::SLOT] = self.view(out, FORMAT_R16G16B16A16_SFLOAT, 9, 0xfac, 0, 0, 1, false)?.1; }
+            if let Some(out) = self.rays.mirror.as_ref().filter(|m| m.ready == self.rays.scenes && self.rays.world(self.frame).is_some()).map(|m| m.out[0]) { own[16 + crate::rays::SLOT] = self.view(out, FORMAT_R16G16B16A16_SFLOAT, 9, 0xfac, 0, 0, 1, false)?.1; }
         }
         // words it loads from fixed places: read here, once, and not by each point over the slow way to the title's memory
         let from = own.len();
@@ -1191,19 +1191,23 @@ impl State {
     /// BB_GATHER="MOMENT": all that the upscaling was given and made of it, as plain bytes, to try others on it without the title.
     /// Moments as in BB_SHOTS. What it made (`kept`, `out`) is large and saved for every eighth picture only.
     fn gather(&mut self, all: &[(&str, usize)], given: &crate::upscale::Given, rough: &[f32]) -> Res<()> {
-        static WHEN: std::sync::OnceLock<Vec<Press>> = std::sync::OnceLock::new();
-        let when = WHEN.get_or_init(|| std::env::var("BB_GATHER").unwrap_or_default().split_whitespace().filter_map(moment).collect());
-        if when.is_empty() || !when.iter().any(|t| due_at(t, crate::video::shown())) { return Ok(()); }
-        let n = self.up.n;
-        let Some(folder) = self.shot.as_ref().map(|s| format!("{}/gather", s.0)) else { return Ok(()) };
-        let _ = std::fs::create_dir_all(&folder);
+        let Some(name_) = self.gathers() else { return Ok(()) };
         let numbers: Vec<u8> = [given.fresh].into_iter().chain(given.shift).chain(given.from).chain(given.to).chain(given.title).chain(rough.iter().copied()).chain(self.up.eye_before.iter().flat_map(|c| c.open.into_iter().chain(c.place).chain(c.turn.into_iter().flatten()))).flat_map(|v| v.to_le_bytes()).collect();
-        let _ = std::fs::write(format!("{folder}/{n:05}-given.raw"), numbers);
+        let _ = std::fs::write(format!("{name_}-given.raw"), numbers);
         for (name, p) in all {
             if ["kept", "out"].contains(name) && self.up.n % 8 != 0 { continue; }
-            self.save(*p, &format!("{folder}/{n:05}-{name}.raw"))?;
+            self.save(*p, &format!("{name_}-{name}.raw"))?;
         }
         Ok(())
+    }
+    /// How the files of BB_GATHER begin for the picture being drawn, if it is one of those.
+    fn gathers(&self) -> Option<String> {
+        static WHEN: std::sync::OnceLock<Vec<Press>> = std::sync::OnceLock::new();
+        let when = WHEN.get_or_init(|| std::env::var("BB_GATHER").unwrap_or_default().split_whitespace().filter_map(moment).collect());
+        if when.is_empty() || !when.iter().any(|t| due_at(t, crate::video::shown())) { return None; }
+        let folder = format!("{}/gather", self.shot.as_ref()?.0);
+        let _ = std::fs::create_dir_all(&folder);
+        Some(format!("{folder}/{:05}", self.up.n))
     }
     /// Readies the layer for a new scene that will stand in `q`: gives the pictures the upscaling writes, scene and motion.
     fn layer(&mut self, q: usize, good: bool) -> Res<(usize, usize)> {
@@ -1398,7 +1402,7 @@ impl State {
             // reflections are worked out just before the first light, which takes them up; its own pictures say of what
             if crate::looks::looks().rays >= 3 && world.is_some() {
                 let key = self.code(a, Stage::Pixel, user)?;
-                if self.codes[&key].known == Known::First { let b = self.bind(a, user, ask.clone())?.0; if b.pictures.len() > 6 { self.reflect(b.pictures[0], b.pictures[1], b.pictures[2])?; } }
+                if self.codes[&key].known == Known::First { let b = self.bind(a, user, ask.clone())?.0; if b.pictures.len() > 6 { self.behind = Some((b.pictures[1], self.frame)); self.reflect(b.pictures[0], b.pictures[1], b.pictures[2])?; } }
             }
             Some(self.bind(a, user, ask)?.0)
         } else { None };
@@ -1542,7 +1546,7 @@ impl State {
             }
         }
         count("drawn");
-        if let (Some(p), Some((to, _))) = (&p, colors[0]) { if p.known == Known::Shade && self.g.rays && p.pictures.len() >= 2 { let (depth, face) = (p.pictures[0], p.pictures[1]); self.shade(to, depth, face)?; self.behind = Some((depth, self.frame)); }
+        if let (Some(p), Some((to, _))) = (&p, colors[0]) { if p.known == Known::Shade && self.g.rays && p.pictures.len() >= 2 { let (depth, face) = (p.pictures[0], p.pictures[1]); self.shade(to, depth, face)?; }
             if p.known == Known::Whole && self.g.rays && crate::looks::looks().rays >= 3 { self.keep(to)?; } }
         let _ = (v.code, p.map(|p| p.code));
         Ok(())
@@ -1576,7 +1580,8 @@ impl State {
             println!("      rays: {} triangles in {} objects", self.rays.triangles(), self.rays.objects());
         }
         let (trace, smooth, mid) = self.rays.shade.unwrap();
-        if [mid, depth, face].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        // the directions are twice as fine as the shade; they are looked up by place, so only the others must fit
+        if self.unlike("no shade in corners", (w, h), &[mid, depth]) { return Ok(()); }
         let look = |s: &mut Self, p: usize, store: bool| { let f = plain(s.pics[p].format); s.view(p, f, 9, 0xfac, 0, 0, 1, store).map(|v| v.1) };
         let full = crate::looks::screen(MORE);
         let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
@@ -1587,6 +1592,11 @@ impl State {
         crate::rays::run(&mut self.g, trace, &given, (w, h))?;
         crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
         count("pictures with shade from rays");
+        if let Some(name) = self.gathers() {
+            let numbers: Vec<u8> = camera.open.into_iter().chain(camera.far).chain(camera.place).chain(camera.turn.into_iter().flatten()).chain(shift).flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{name}-camera.raw"), numbers);
+            for (k, p) in [("face", face), ("far", depth), ("shade", to)] { self.save(p, &format!("{name}-{k}.raw"))?; }
+        }
         Ok(())
     }
     /// Numbers for the programs for reflections that all of them share.
@@ -1597,6 +1607,13 @@ impl State {
         let turn_by = ((self.frame % 64) as f32 * 0.618_034).fract();
         Ok(crate::rays::Seen { world: [0; 2], open: c.open, far: c.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
             depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0 })
+    }
+    /// Whether one of these pictures has another size than is needed. It is said once: what is left out must not go unseen.
+    fn unlike(&mut self, what: &str, need: (u32, u32), all: &[usize]) -> bool {
+        let sizes: Vec<_> = all.iter().map(|p| self.points(*p)).collect();
+        if sizes.iter().all(|s| *s == need) { return false; }
+        if self.said.insert(format!("{what} {need:?} {sizes:?}")) { println!("NOTE  rays: {what}: {need:?} is needed, there are {sizes:?}"); }
+        true
     }
     fn points(&self, p: usize) -> (u32, u32) { let x = &self.pics[p]; points(x.width, x.height, x.big) }
     fn look(&mut self, p: usize, store: bool) -> Res<u32> { let f = plain(self.pics[p].format); self.view(p, f, 9, 0xfac, 0, 0, 1, store).map(|v| v.1) }
@@ -1614,7 +1631,7 @@ impl State {
             self.rays.mirror = Some(crate::rays::Mirror { trace: crate::rays::pipe(&self.g, &crate::rays::mirror())?, smooth: crate::rays::pipe(&self.g, &crate::rays::mirror_smooth())?, keep: crate::rays::pipe(&self.g, &crate::rays::keep())?, scene, mid, out, camera, kept: 0, ready: u64::MAX });
         }
         let (pipe, scene) = { let m = self.rays.mirror.as_ref().unwrap(); (m.keep, m.scene) };
-        if [scene, depth].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        if self.unlike("the scene is not kept for reflections", (w, h), &[scene, depth]) { return Ok(()); }
         let given = crate::rays::Seen { color: self.look(color, false)?, mid: self.look(scene, true)?, ..self.seen(w, h, depth)? };
         crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
         let frame = self.frame;
@@ -1625,18 +1642,20 @@ impl State {
     /// Reflections of this picture, out of the last one.
     fn reflect(&mut self, gloss: usize, depth: usize, face: usize) -> Res<()> {
         let (frame, Some(world), Some(_)) = (self.frame, self.rays.world(self.frame), self.camera) else { return Ok(()) };
-        let Some((trace, smooth, scene, mid, out, old)) = self.rays.mirror.as_ref().filter(|m| m.kept != 0 && m.kept + 2 >= frame && m.ready != frame).map(|m| (m.trace, m.smooth, m.scene, m.mid, m.out, m.camera)) else { return Ok(()) };
+        let Some((trace, smooth, scene, mid, out, old)) = self.rays.mirror.as_ref().filter(|m| m.kept != 0 && m.kept + 2 >= frame && m.ready != self.rays.scenes).map(|m| (m.trace, m.smooth, m.scene, m.mid, m.out, m.camera)) else { return Ok(()) };
         let [before, out] = out;
         let (w, h) = (self.pics[out].width, self.pics[out].height);
-        if [gloss, depth, face].iter().any(|p| self.points(*p) != (w, h)) { return Ok(()); }
+        if self.unlike("no reflections", (w, h), &[gloss, depth, face]) { return Ok(()); }
         self.close(); self.next()?; self.g.begin()?;
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: reflections".into()); }
+        let back = self.camera.unwrap_or_default().to(&old);
         let given = crate::rays::Seen { world: [world as u32, (world >> 32) as u32], face: self.look(face, false)?, gloss: self.look(gloss, false)?, scene: self.look(scene, false)?, mid: self.look(mid, true)?, mid_read: self.look(mid, false)?, out: self.look(out, true)?,
-            old_turn: old.turn, old_place: old.place, old_open: old.open, before: self.look(before, false)?, ..self.seen(w, h, depth)? };
+            old_turn: back.0.map(|r| r.map(|v| v as f32)), old_place: back.1.map(|v| v as f32), old_open: old.open, before: self.look(before, false)?, ..self.seen(w, h, depth)? };
         crate::rays::run(&mut self.g, trace, &given, (w, h))?;
         crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
+        let scenes = self.rays.scenes;
         let m = self.rays.mirror.as_mut().unwrap();
-        (m.ready, m.out) = (frame, [out, before]);
+        (m.ready, m.out) = (scenes, [out, before]);
         count("pictures with reflections from rays");
         if let (true, Ok(f)) = (stepping(), std::env::var("BB_SHOT")) { self.save(out, &format!("{f}/reflections.png"))?; self.save(scene, &format!("{f}/reflections-from.png"))?; }
         Ok(())

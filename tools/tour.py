@@ -102,6 +102,15 @@ def checked(log):
     return bool(re.search(r'Insert\w* (instance|device) layer "?VK_LAYER_KHRONOS_validation', log))
 
 
+def rays_missing(log):
+    """What of the ray tracing was asked for but not drawn, in a run that had a scene for rays. It went missing once and nobody was told."""
+    level = re.search(r'^ +Looks \{.* rays: (\d)', log, re.M)
+    if not level or not re.search(r'^ +rays: \d+ triangles', log, re.M):
+        return []
+    parts = [(1, 'shade'), (3, 'reflections')]
+    return [f'no {what} from rays' for least, what in parts if int(level[1]) >= least and f'pictures with {what} from rays' not in log]
+
+
 def checker():
     all_ = sorted(pathlib.Path('C:/VulkanSDK').glob('*/Bin/VkLayer_khronos_validation.json'))
     if not all_:
@@ -155,6 +164,7 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
         wrong += [f'the checker: {k}' for k in kinds[:5]] + ([f'and {len(kinds) - 5} more kinds'] if len(kinds) > 5 else [])
         if not checked(log):
             wrong.append('the checker did not start: nothing was checked')
+    wrong += rays_missing(log)
     start = picture_of(log, stop['measure'])
     rates = speed(log, start) if start is not None else []
     if start is None:

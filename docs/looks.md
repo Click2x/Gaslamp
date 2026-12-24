@@ -40,13 +40,15 @@ Step 4 may change places with 3 or 5.
 
 All light replaced by traced light is not planned: the title's light is set by hand, and the look would no longer be its own.
 
-## How it looks and runs (23 December 2026)
+## How it looks and runs (24 December 2026)
 
-- `looks.txt` holds the settings meant for playing: 1440 rows made into 2160, `rays=3`. Six stops: 29.2 to 29.9 pictures per second (the title's own limit is 30); original look 29.8 to 30; 21:9, four stops, 29.0 to 29.5. These hold only while nothing else loads the PC: during a large build of another project the same runs fell to 26 and below.
-- A blocked lamp keeps part of its light (the fade goes only 40 % of the way to dark). Many lamps stand behind furniture to brighten a corner; blocked in full, shelves went black. The scene is still about 16 % darker than the original.
+- `looks.txt` holds the settings meant for playing: 1440 rows made into 2160, `rays=3`. Five stops while screenshots were saved: 28.9 to 29.6 pictures per second (the title's own limit is 30); walk and turns without screenshots 30; 21:9, the walk, 28.9 with screenshots. These hold only while nothing else loads the PC: during a large build of another project the same runs fell to 26 and below.
+- A blocked lamp keeps part of its light (the fade goes only 40 % of the way to dark). Many lamps stand behind furniture to brighten a corner; blocked in full, shelves went black. The walk is about 11 % darker than without rays.
 - **Upscaling was softer than no upscaling until the night of 23 Dec 2026.** The title's matrix for movement is rounded: with the camera at rest it still was 0.7 of a point off, so each picture was laid a little beside the last. Now the movement comes from the cameras themselves (`upscale::between`), and the title's matrix is the check and the way out. Then: a narrower mix, wider limits for what only the camera moves, twice the sharpening, and for things that move by themselves the kept picture counts only where it really fits.
 - Fine detail in the walk, against its own brightness (mean of eight pictures): 4.68 before, **7.17 now**, 1440p without upscaling 6.68, real 4K 7.70. Camera turns: 4.22, without upscaling 3.94. In movement part of what the plain picture scores is false ripple and jagged edges.
-- Open: `rays.rs` reads the camera's turn as leading from the camera to the world. The upscaling found it leads the other way. Shade in corners and reflections may therefore be off; not looked into yet.
+- **Shade in corners and reflections were not drawn from the evening of 23 Dec 2026 until the next night**, the first public version included, and numbers from between (also the 7.17 and 4.22 above) are without them. A check for equal sizes threw both out in silence: the directions of surfaces are twice as fine as the shade. Now what is left out is said in the log, and the tour calls it wrong.
+- Put right with it: the camera's turn leads from the world to the camera, not back (directions from depth fit the title's to 0.98 at five angles, before anywhere from 0.80 to -0.90); reflections took distances from a picture half as fine; in about one picture of ten they were one picture late.
+- With all three parts drawn: fine detail in the walk 6.96, without rays 7.14; in turns 4.27.
 - The upscaled picture is sharpened as it is shown; the kept one is not.
 - The Vulkan checker started (the tour script now demands proof of that) and had nothing to say, one run of the walk.
 - Known blemish: in 21:9 the sides beside the character creator are grey instead of black.
