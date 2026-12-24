@@ -192,13 +192,22 @@ pub fn program(flow: bool) -> Vec<u32> {
     let much = inside.choose((much * 16.0).min(most) * (one / (one + off * 0.5)) * same, p.num(0.0));
     let weight = weight.clamp(p.num(0.0), one);
     // where hardly anything old counts, in fast turns above all, one picture alone shows its edges as steps: there the mean along the edge is taken
-    let (gx, gy) = (across.unwrap(), down.unwrap());
+    // direction and strength of the edge are taken between points: from whole points of the smaller picture they jump, and the edge gets teeth
+    let look = |x: f32, y: f32| split(p, p.sample(color, linear, place + (shift + p.two(x, y)) / from));
+    let (nw, ne, sw, se) = (look(-0.7, -0.7), look(0.7, -0.7), look(-0.7, 0.7), look(0.7, 0.7));
+    let soft = (nw + ne + sw + se) / 4.0;
+    let (gx, gy) = (((ne + se - nw - sw) * 1.5).at(0), ((sw + se - nw - ne) * 1.5).at(0));
+    let few = (one - much / 3.0).clamp(p.num(0.0), one);
+    let middle = look(0.0, 0.0);
+    let now = now.mix(middle, few);
+    // a point with no new one close by would else be made of the old picture nearly alone, also where that is known to be wrong: a comb along the edge
+    let weight = weight.max(few);
     let steep = (gx * gx + gy * gy).sqrt();
     let along = p.all(&[-gy, gx]) / steep.max(p.num(1e-4)) / from;
     let mut line: Option<V> = None;
     for k in [-1.5, -0.5, 0.5, 1.5] { put(&mut line, split(p, p.sample(color, linear, place + shift / from + along * k)), |a, b| a + b); }
-    let edge = ((steep / (mean.at(0) + 0.03) - 0.5) / 1.5).clamp(p.num(0.0), one);
-    let now = now.mix(line.unwrap() / 4.0, edge * (one - much / 3.0).clamp(p.num(0.0), one));
+    let edge = ((steep / (soft.at(0) + 0.03) - 0.5) / 1.5).clamp(p.num(0.0), one);
+    let now = now.mix(line.unwrap() / 4.0, edge * few);
     let total = much + weight;
     let new = fits.mix(now, weight / total.max(p.num(1e-4)));
     // what is shown gets back the bite that mixing takes: away from the mean around it, but never beyond what is there. The kept picture stays as it is

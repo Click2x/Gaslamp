@@ -160,6 +160,7 @@ The time limit is firm: the report begins up to 0.6 seconds before it, and at th
 - The graphics card may write everywhere in the title's memory, also where the title itself may only read.
 - A word in a graphics buffer that is no command (0x242) meant that the title had already used that buffer again: we were too late with a slow picture. We now wait up to 5 seconds before a buffer is given back.
 - The question what was seen of a draw is always answered with yes.
+- *Open: a wall lamp, papers and the tops of pillars were missing in one picture (24 Dec 2026).* Seen once in the clinic with the full look (run 081230, picture 1514); 75 pictures later all was there. Not found again in 608 pictures taken one after the other there. It is not the answer above: with "not seen" as the answer to all, the lamp and pillars stay. No program was being made in that second, and no draws were counted as left out.
 - Between the last file of the first room and its start the title waits about 90 pictures (3 seconds). Not explained; all its threads are idle then.
 - Test runs must begin with the same save: a run cut off while the title saves can leave one it does not go on with.
 - After 20 seconds without an answer from the card, drawing stops for the rest of the run.
