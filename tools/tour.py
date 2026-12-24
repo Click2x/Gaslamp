@@ -4,7 +4,7 @@
   python tools/tour.py list                 the stops
   python tools/tour.py run [walk menu ...]  all of them, or only those named
       --times 3   the whole round three times
-      --window    in a window that does not come to the front (default: none)
+      --window    in a window that does not come to the front (default: none); --window full: over the whole screen, to be watched
       --looks "height=1440 filter=16"   drawn better than the original, as in looks.txt (default: the original)
       --bare      no pictures: saving one holds everything up for a moment, so this alone gives the true speed
       --set BB_FLOW=1   one more setting for the runs, as often as needed
@@ -21,6 +21,7 @@ import pathlib
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -69,6 +70,17 @@ def mark(folder):
     for f in sorted(p for p in pathlib.Path(folder).rglob('*') if p.is_file()):
         h.update(f.relative_to(folder).as_posix().encode() + b'\0' + hashlib.sha256(f.read_bytes()).digest())
     return h.hexdigest()
+
+
+def moved(data, was, to):
+    """A save in which the hunter stands somewhere else on the same map. The place is three numbers and a 1.0; it has to be there exactly once."""
+    one, at, found = struct.pack('<f', 1.0), -1, []
+    while (at := data.find(one, at + 1)) >= 0:
+        if at >= 12 and all(abs(a - b) < 0.01 for a, b in zip(struct.unpack_from('<3f', data, at - 12), was)):
+            found.append(at - 12)
+    if len(found) != 1:
+        raise SystemExit(f'STOP  the place {was} is {len(found)} times in the save, not once')
+    return data[:found[0]] + struct.pack('<3f', *to) + data[found[0] + 12:]
 
 
 def picture_of(log, moment):
@@ -123,6 +135,8 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
     source = HOME / stop['save'] if stop['save'] else None
     if source and not (source.is_dir() and any(source.iterdir())):
         raise SystemExit(f'STOP  no save in {source}')
+    if (free := shutil.disk_usage(HOME).free) < 6 << 30:  # a run writes up to half a gigabyte, and others need the disk too
+        raise SystemExit(f'STOP  only {free / 2**30:.1f} GB free on the disk: move old folders out of logs/tour and logs/places first')
     out.mkdir(parents=True)
     saves, shots = out / 'saves', out / 'pictures'
     saves.mkdir()
@@ -130,6 +144,9 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
     before = mark(source) if source else None
     if source:
         shutil.copytree(source, saves, dirs_exist_ok=True)
+    if move := stop.get('move'):  # only ever in the copy
+        f = saves / move['file']
+        f.write_bytes(moved(f.read_bytes(), move['from'], move['to']))
     # settings left over in the shell must not change a tour
     env = {k: v for k, v in os.environ.items() if not k.startswith(('BB_', 'VK_'))}
     env |= {'BB_SAVES': str(saves), 'BB_SHOT': str(shots), 'BB_SHOTS': stop['pictures'], 'BB_FAST': stop['fast'], 'BB_PACE': '1',
@@ -139,7 +156,7 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
     env |= dict(more)
     env['BB_LOOKS'] = looks  # also when empty: a tour does not depend on the player's looks.txt
     if window:
-        env['BB_WINDOW'] = '1'
+        env['BB_WINDOW'] = 'full' if window == 'full' else '1'
     if check:
         env |= {'VK_LOADER_LAYERS_ENABLE': '*validation', 'VK_LAYER_PATH': str(checker()),
                 'VK_LOADER_DEBUG': 'layer'}  # the loader then says what it put in between
@@ -242,7 +259,7 @@ def main():
     p.add_argument('what', choices=['list', 'run'])
     p.add_argument('only', nargs='*')
     p.add_argument('--times', type=int, default=1, choices=range(1, 11), metavar='1..10')
-    p.add_argument('--window', action='store_true')
+    p.add_argument('--window', nargs='?', const=True, choices=['full'])
     p.add_argument('--looks', default='')
     p.add_argument('--check', action='store_true')
     p.add_argument('--bare', action='store_true')

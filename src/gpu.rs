@@ -109,6 +109,7 @@ impl Queue {
             let Some(b) = c.body.get(c.at + 1..c.at + 1 + n) else { note("a constant command runs over its end"); c.at = c.body.len(); return };
             if c.ram.is_empty() { c.ram.resize(0xc000, 0); }
             let at = (b[0] & 0xffff) as usize;
+            if crate::draw::stepping() && matches!(op, 0x80 | 0x81 | 0x83) { println!("STEP    constants {op:x} at {at:x}: {b:x?}"); }
             match op {
                 0x10 => {}
                 0x80 => { let (from, len) = (address(b[1], b[2]) , (b[1 + 2] & 0x7fff) as usize * 4); let _ = (from, len, at); note("constants are loaded from memory: not written yet"); }
@@ -207,7 +208,7 @@ impl Queue {
             0x46 => self.event(b),
             0x47 => self.done(address(b[1], b[2]), b[3] as u64 | (b[4] as u64) << 32, b[2] >> 29, b[2] >> 24 & 3, 0x40),
             0x48 if b[2] >> 29 == 2 && crate::draw::sign(address(b[1], b[2]), &b[3..4]) => {}
-            0x48 => { crate::draw::finish_for("waits: a write at the end of compute work"); match b[2] >> 29 { 2 => put32(address(b[1], b[2]), b[3]), 1 | 0 => { note("a write from the shared small memory is left out") } _ => {} } }
+            0x48 => { crate::draw::finish_for("waits: a write at the end of compute work"); match b[2] >> 29 { 2 => put32(address(b[1], b[2]), b[3]), 1 => { let (at, from, n) = (address(b[1], b[2]), crate::ours::small() + 4 * (b[3] & 0x3fff) as u64, 4 * (b[3] >> 16) as usize); unsafe { std::ptr::copy(from as *const u8, at as *mut u8, n) }; crate::draw::written(at, n as u64); } 0 => { note("a counter that is written at the end is left out") } _ => {} } }
             0x49 => self.done(address(b[2], b[3]), b[4] as u64 | (b[5] as u64) << 32, b[1] >> 29, b[1] >> 24 & 7, (self.number as u64).max(1) - 1),
             0x50 => self.dma(b),
             0x84 | 0x85 => if op == 0x85 { self.constants.ahead -= 1 },
@@ -256,7 +257,10 @@ impl Queue {
     fn dma(&mut self, b: &[u32]) {
         let (from, to, n) = (address(b[1], b[2]), address(b[3], b[4]), (b[5] & 0x1f_ffff) as usize);
         let (to_kind, from_kind) = (b[0] >> 20 & 3, b[0] >> 29 & 3);
-        if to_kind == 1 || from_kind == 1 { return note("a copy with the shared small memory is left out"); }
+        let small = |kind: u32, at: u64| if kind == 1 { crate::ours::small() + (at & 0xffff) } else { at };
+        let (from, to) = (small(from_kind, from), small(to_kind, to));
+        let from_kind = if from_kind == 1 { 0 } else { from_kind };
+        if (from.min(to) & 0xffff) + n as u64 > 0x1_0000 && (b[0] >> 20 & 3 == 1 || b[0] >> 29 & 3 == 1) { return note("a copy over the end of the shared small memory"); }
         if b[5] >> 26 & 3 != 0 || to == 0 { return; }
         crate::draw::wanted(to, n as u64); if from_kind != 2 { crate::draw::wanted(from, n as u64); }
         if from_kind == 2 { if crate::draw::blank(to, n as u64, b[1]) { return; } } else if (from_kind == 0 || from_kind == 3) && crate::draw::carry(from, to, n as u64) { return; }

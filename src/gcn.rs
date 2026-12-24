@@ -7,6 +7,8 @@ pub type Reg = u16;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Do {
     Sop2(u8), Sopk(u8), Sop1(u8), Sopc(u8), Sopp(u8),
+    /// what one of several programs in one leaves for the next (`shade::strip`): 0 and 1 a point's numbers, written and read; 2 and 3 those of the corners
+    Lap(u8),
     /// scalar load: number, `at`: first register of the address or description; `imm` in bytes, or `src[0]`
     Smrd(u8),
     Vop2(u8), Vop1(u8), Vopc(u8), Vop3(u16),
@@ -29,6 +31,7 @@ pub const COMPRESSED: u32 = 1 << 10;
 pub const LAST: u32 = 1 << 11;
 pub const VCC: Reg = 106;
 pub const EXEC: Reg = 126;
+pub const SECOND: Reg = 80;
 
 /// The instructions up to the end, or up to the return from a part that was called.
 pub fn read(code: impl Fn(usize) -> u32) -> Result<Vec<Ins>, String> {
@@ -107,7 +110,9 @@ fn known(f: &From) -> bool { match f { From::Unknown => false, From::Memory(b, _
 
 /// Follows the scalar registers and finds each description of a buffer, picture or sampler that is used. `which[i]`: the
 /// places in the list for instruction i; for a load of fixed words their slot.
-pub fn needs(code: &[Ins]) -> (Vec<Need>, Vec<[usize; 2]>, Vec<Fixed>) {
+pub fn needs(code: &[Ins]) -> (Vec<Need>, Vec<[usize; 2]>, Vec<Fixed>) { needs_of(code, false) }
+/// The same for two programs in one (`shade::disc`): what the second one is given stands from `SECOND` on.
+pub fn needs_of(code: &[Ins], two: bool) -> (Vec<Need>, Vec<[usize; 2]>, Vec<Fixed>) {
     let mut fixed: Vec<Fixed> = vec![];
     let mut aside: std::collections::HashMap<(Reg, Reg), (From, bool)> = Default::default(); // scalars put aside in lanes of vector registers
     // Registers are followed from top to bottom. Where ways of the program meet, one may hold another value than that: then it is
@@ -116,10 +121,16 @@ pub fn needs(code: &[Ins]) -> (Vec<Need>, Vec<[usize; 2]>, Vec<Fixed>) {
     let mut meet: Vec<(u32, Vec<From>, Vec<bool>)> = vec![];
     let jump = |n: &Ins| matches!(n.what, Do::Sopp(2 | 4..=9));
     let written = |n: &Ins| -> std::ops::Range<usize> { let d = n.dst as usize; let k = match n.what { Do::Smrd(op) => 1usize << (op & 7).min(4), Do::Sop1(_) | Do::Sop2(_) => 2, Do::Sopk(_) | Do::Vop1(2) | Do::Vop2(1) => 1, Do::Vopc(_) => 2, _ => 0 }; if d < 128 { d..(d + k).min(128) } else { 0..0 } };
-    let mut now: Vec<From> = (0..128).map(|i| if i < 16 { From::User(i) } else { From::Unknown }).collect();
+    let mut now: Vec<From> = (0..128).map(|i| if i < 16 || two && (SECOND..SECOND + 16).contains(&i) { From::User(i) } else { From::Unknown }).collect();
     let (mut list, mut which): (Vec<Need>, Vec<[usize; 2]>) = (vec![], vec![]);
     let get = |now: &[From], r: Reg, lit: u32| match r { 0..=127 => now[r as usize].clone(), 128..=192 => From::Value(r as u32 - 128), 193..=208 => From::Value((192 - r as i32) as u32), 255 => From::Value(lit), _ => From::Unknown };
+    // Behind a jump that is always taken, and behind an end, nothing arrives from above: what holds there is what held where it is jumped from.
+    // Read on from above, the second half of an if and else took a register that only the first half had written over: the place of the bones
+    // of one picture ago was not found, and cape and straps of the hunter were see-through in the title's blur.
+    let mut over = false;
     for n in code {
+        if over { if let Some(m) = meet.iter().find(|m| m.0 == n.place) { (now, sure) = (m.1.clone(), m.2.clone()); } }
+        over = matches!(n.what, Do::Sopp(1 | 2));
         for (_, f, s) in meet.iter().filter(|m| m.0 == n.place) { for r in 0..128 { if !s[r] || f[r] != now[r] { sure[r] = false; } } }
         for b in code.iter().filter(|b| b.place >= n.place && jump(b) && target(b) == n.place) { for m in code.iter().filter(|m| m.place >= n.place && m.place <= b.place) { for r in written(m) { sure[r] = false; } } }
         if jump(n) && target(n) > n.place { meet.push((target(n), now.clone(), sure.clone())); }
@@ -202,10 +213,29 @@ pub fn lamps(code: &[Ins]) -> Vec<Lamp> {
     found
 }
 
+/// Where a program's lamps stand among the words loaded for it: place and one over reach squared, then the colour.
+pub fn lamps_given(code: &[Ins], which: &[[usize; 2]], fixed: &[Fixed]) -> Vec<(usize, usize)> {
+    lamps(code).iter().filter_map(|l| {
+        let (n, w) = code.iter().zip(which).take(l.fade).rev().find(|(n, _)| matches!(n.what, Do::Smrd(op) if n.dst <= l.base && l.base + 4 <= n.dst + (1 << (op & 7).min(4))))?;
+        let f = fixed.iter().find(|f| f.slot as usize == w[0])?;
+        let off = f.off + 4 * (l.base - n.dst) as u32;
+        let c = fixed.iter().find(|c| c.base == f.base && c.off <= off + 16 && off + 28 <= c.off + 4 * c.words)?;
+        Some(((f.slot + (off - f.off) / 4) as usize, (c.slot + (off + 16 - c.off) / 4) as usize))
+    }).collect()
+}
+
 #[cfg(test)]
 mod lamp_tests {
     use super::*;
     /// Over the programs a run kept with BB_LOOK=logs/look2; without them nothing is looked at.
+    #[test]
+    fn the_other_half_of_an_if() {
+        // if: s0..s7 are loaded over, and past the end; else: a list is loaded from what s6 held before all this
+        let code = [0xbf85_0002u32, 0xc0c0_0700, 0xbf82_0003, 0xc080_070c, 0xebf32000, 0x80001c00, 0xbf81_0000];
+        let (list, _, _) = needs(&read(|i| code.get(i).copied().unwrap_or(0xbf81_0000)).unwrap());
+        let From::Memory(base, off) = &list[0].from[0] else { panic!("{list:?}") };
+        assert!(base.0 == From::User(6) && base.1 == From::User(7) && *off == 0x30, "{list:?}");
+    }
     #[test]
     fn lamps_of_kept_programs() {
         let Ok(all) = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/logs/look2")) else { return };
@@ -214,6 +244,8 @@ mod lamp_tests {
             if !name.starts_with("Pixel_10d1c") || !name.ends_with(".bin") { continue; }
             let b = std::fs::read(e.path()).unwrap();
             let Ok(code) = read(|i| b.get(4 * i..4 * i + 4).map_or(0xbf81_0000, |w| u32::from_le_bytes(w.try_into().unwrap()))) else { continue };
+            let (_, which, fixed) = needs(&code);
+            assert_eq!(lamps_given(&code, &which, &fixed).len(), lamps(&code).len(), "{name}");
             let clamps = code.iter().filter(|n| matches!(n.what, Do::Vop2(7 | 8)) && n.flags & CLAMP != 0).count();
             println!("LAMPS {name} {} of {clamps} clamped, scalars {:?}", lamps(&code).len(), lamps(&code).iter().map(|l| l.base).collect::<Vec<_>>());
         }

@@ -1,6 +1,7 @@
-# Gaslamp
-
-*Bloodborne (PS4, version 1.00) as a PC build of our own, for people who own the game.*
+<p align="center"><img src="tools/art/gaslamp.png" width="160" alt="A street lamp in the fog"></p>
+<h1 align="center">Gaslamp</h1>
+<p align="center"><i>Bloodborne (PS4, version 1.00) as a PC build of our own, for people who own the game.</i></p>
+<p align="center"><img src="docs/launcher.png" width="800" alt="The launcher: settings for sharpness, ray tracing, fog, shape and screen, and a button to play"></p>
 
 Gaslamp loads the game's program from your own copy and runs it on Windows. Everything it needs around it is written here from scratch: system functions, files and saves, controllers, and a Vulkan renderer that translates the console's graphics programs. It is written in Rust and uses no outside libraries.
 
@@ -11,19 +12,21 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 | Works | Not yet |
 |---|---|
 | Title screen, menus, character creator, opening scene | Sound and films |
-| Saving, and going on with a save | Anything beyond the first room is untested |
-| Walking and looking around in the first room | Graphics cards other than the RTX 3090 are untested |
+| Saving, and going on with a save | Most places: only the first room, a part of Central Yharnam and the Hunter's Dream were visited, and nobody has played for long |
+| Walking and looking around in those three places | Graphics cards other than the RTX 3090 are untested |
 | 29 to 30 pictures per second (the game's own limit is 30) | Typing a name, mouse, vibration on PlayStation controllers |
 
 Some system functions are still missing or simplified, so expect it to stop in places nobody has been to.
 
 ## Better than the original, if you like
 
-Set in `looks.txt`; delete the file for the original look.
+Set in the launcher, in the menu over the running game (F1, or both sticks pressed), or by hand in `looks.txt`. Everything can be switched off for the original look.
 
 - **Sharper:** drawn with up to 2160 rows, and our own upscaling over several pictures
 - **Ultra wide:** more to see at the sides, menus in their right shape
 - **Ray tracing:** shade in corners, shadows from lamps, reflections. It makes the scene somewhat darker than the original
+- **Clearer in movement:** the console's movement blur can be switched off
+- **Fog in the light (off):** lamps light up the air around them, and what stands in between throws a shadow into it
 - **Pictures in between (experiment, off):** shows close to 60 pictures per second in most scenes, with visible faults at edges in fast camera turns
 
 ## What you need
@@ -35,8 +38,8 @@ Set in `looks.txt`; delete the file for the original look.
 ## Try it
 
 1. `cargo build --release --offline`
-2. Write the path of your game folder into `folder.txt`, one line. It is only read, never changed
-3. Double-click `Play.cmd`
+2. Double-click `Play.cmd`: the launcher opens
+3. Choose your game folder there, once. It is only read, never changed. Then press Play
 
 Saves go into `play-saves`, and are copied before each start. The first minutes stutter while the graphics driver prepares. Keys and controllers: [working notes](docs/notes.md).
 

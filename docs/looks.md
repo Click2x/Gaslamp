@@ -40,6 +40,32 @@ Step 4 may change places with 3 or 5.
 
 All light replaced by traced light is not planned: the title's light is set by hand, and the look would no longer be its own.
 
+## Lit air
+
+`fog=0..100` in the looks, off by default, needs `rays=3` (`src/fog.rs`). After an idea seen in the PS5 version of Demon's Souls, where light hangs in the air around lamps and in shafts. The title's programs for light are given each lamp's place, reach and colour; `gcn::lamps_given` finds these numbers, so nothing is placed by hand. For each second point across and down one lamp is picked by chance and one place on the way there, one ray says whether the lamp reaches it, and neighbours and earlier pictures are brought together. A faint grey lamp that the title hangs on the player is left out. 30 suits Central Yharnam. Not covered: the sun and the moon, lamps of the family of four programs, and what is see-through (flames, glass) lies above the air.
+
+## Finer textures: tried, not worth it so far
+
+182 colour textures of Central Yharnam made twice as fine with Real-ESRGAN (x4plus, then halved) and corrected back so that the title's own grain stays (`tools/finer.py`). By themselves they have clearer cracks and edges; in the game, at the usual distance, there is hardly a difference: the relief of stone comes from the textures for direction and gloss, which were left as they are. Loading them made the slowest second 13 instead of 25 pictures. They are the title's pictures still and never part of this repository.
+
+## What the title's own names tell
+
+The program holds no remarks of its makers, but some 2,900 names of drawing programs and labels of tools that were left inside. They show what the title does, and so where better ways exist today:
+
+| Name in the title | What it is | Better way |
+|---|---|---|
+| `GXSsr` | reflections taken from what is on the screen | ours: traced (`rays=3`) |
+| `AlchemySsao` | shade in corners, guessed from depth | ours: traced (`rays=1`) |
+| `TemporalAntialias`, `FXAA` | smooth edges | ours: upscaling over time |
+| `ScreenSpaceCascadedShadow_Soft`, `_PCF9` | shadows of sun and moon from maps in steps | next: traced, soft with distance |
+| `GXFfxLightShaft` | shafts of light, painted | next: sun and moon in our lit air |
+| `mg_TessellationMode` | surfaces divided finely, pushed out by a texture | the soft discs of mist and dust are drawn since 24 Dec; walls pushed out by a texture have not been met yet |
+| `GXSss` | light that goes through skin | later: more samples |
+| `BokehBlur` | what is out of focus | later: more samples |
+| lens names: chromatic aberration, vignette, noise, distortion | faults of a lens, added on purpose | a switch for those who want it sharper |
+
+"20Fps", "30Fps" and "60Fps" also stand there. They belong to a window for tests, not to a hidden faster mode.
+
 ## How it looks and runs (24 December 2026)
 
 - `looks.txt` holds the settings meant for playing: 1440 rows made into 2160, `rays=3`. Five stops while screenshots were saved: 28.9 to 29.6 pictures per second (the title's own limit is 30); walk and turns without screenshots 30; 21:9, the walk, 28.9 with screenshots. These hold only while nothing else loads the PC: during a large build of another project the same runs fell to 26 and below.
@@ -49,6 +75,7 @@ All light replaced by traced light is not planned: the title's light is set by h
 - **Shade in corners and reflections were not drawn from the evening of 23 Dec 2026 until the next night**, the first public version included, and numbers from between (also the 7.17 and 4.22 above) are without them. A check for equal sizes threw both out in silence: the directions of surfaces are twice as fine as the shade. Now what is left out is said in the log, and the tour calls it wrong.
 - Put right with it: the camera's turn leads from the world to the camera, not back (directions from depth fit the title's to 0.98 at five angles, before anywhere from 0.80 to -0.90); reflections took distances from a picture half as fine; in about one picture of ten they were one picture late.
 - With all three parts drawn: fine detail in the walk 6.96, without rays 7.14; in turns 4.27.
+- **Movement blur and softened edges, 24 Dec 2026.** The title smears what moves fast, twice in a row, and softens edges before our upscaling sees the picture. The first is a choice now (`smear=0`), the second is left out whenever we upscale. Both programs are only given another number, with which they do nothing. Fine detail over nine places in Central Yharnam: 4.06 before, 4.36 without the early softening, **5.12** without both; in two camera turns 3.2 and 2.3 before, 6.9 and 4.2 now.
 - The upscaled picture is sharpened as it is shown; the kept one is not.
 - The Vulkan checker started (the tour script now demands proof of that) and had nothing to say, one run of the walk.
 - Known blemish: in 21:9 the sides beside the character creator are grey instead of black.

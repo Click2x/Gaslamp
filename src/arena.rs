@@ -90,6 +90,8 @@ impl Arena {
     /// The area an address lies in.
     pub fn at(&self, a: u64) -> Option<(u64, &Area)> { self.areas.range(..=a).next_back().filter(|(s, x)| a < **s + x.size).map(|(s, x)| (*s, x)) }
 
+    /// Where the title's range ends.
+    pub fn end(&self) -> u64 { self.to }
     fn free_place(&self, want: u64, size: u64, align: u64) -> Option<u64> {
         let up = |a: u64| a.div_ceil(align) * align;
         let mut at = up(want.clamp(self.from, self.to));

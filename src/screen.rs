@@ -2,7 +2,7 @@
 //! Our window, and the way of a finished picture into it. The window has a thread of its own; pictures come from the screen's
 //! clock. A picture is scaled to fit, with black beside it. F11 or Alt+Enter: the whole screen, and back. Closing the window
 //! ends the program, but not in the middle of a save.
-use crate::{gfx::{at, ok, whole, Gfx, Res, QUEUE}, pad::WINDOW, vk::*};
+use crate::{gfx::{at, ok, whole, Gfx, Piece, Res, QUEUE}, pad::WINDOW, vk::*};
 use std::{sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc, Mutex}, time::Duration};
 
 #[repr(C)]
@@ -29,8 +29,11 @@ extern "system" {
     fn ShowWindow(w: u64, how: i32) -> i32;
     fn SetForegroundWindow(w: u64) -> i32;
     fn SetWindowTextW(w: u64, t: *const u16) -> i32;
+    fn PostMessageW(w: u64, m: u32, a: u64, b: i64) -> i32;
     fn SetTimer(w: u64, id: u64, ms: u32, f: u64) -> u64;
     fn LoadCursorW(i: u64, name: u64) -> u64;
+    fn LoadImageW(i: u64, name: u64, kind: u32, w: i32, h: i32, how: u32) -> u64;
+    fn GetSystemMetrics(n: i32) -> i32;
     fn SetCursor(c: u64) -> u64;
     fn GetClientRect(w: u64, r: *mut Rect) -> i32;
     fn GetWindowPlacement(w: u64, p: *mut Placement) -> i32;
@@ -59,7 +62,8 @@ pub fn open(quiet: bool) -> Res<()> {
         SetConsoleCtrlHandler(told_to_end, 1);
         SetProcessDpiAwarenessContext(-4); // real points, not scaled ones
         let (instance, name) = (GetModuleHandleW(std::ptr::null()), wide("bb-port"));
-        RegisterClassExW(&Class { size: size_of::<Class>() as u32, style: 0, f: message, more: [0; 2], instance, icon: 0, cursor: LoadCursorW(0, 32512), brush: GetStockObject(4), menu: 0, name: name.as_ptr(), small: 0 });
+        let icon = |n: i32| LoadImageW(instance, 1, 1, GetSystemMetrics(n), GetSystemMetrics(n), 0); // put into the program by build.rs
+        RegisterClassExW(&Class { size: size_of::<Class>() as u32, style: 0, f: message, more: [0; 2], instance, icon: icon(11), cursor: LoadCursorW(0, 32512), brush: GetStockObject(4), menu: 0, name: name.as_ptr(), small: icon(49) });
         let mut frame = Rect::default();
         AdjustWindowRectEx(&mut frame, STYLE, 0, 0);
         let (fw, fh, work) = (frame.right - frame.left, frame.bottom - frame.top, monitor(MonitorFromPoint(0, 1)).work);
@@ -69,11 +73,13 @@ pub fn open(quiet: bool) -> Res<()> {
         let (lw, lh) = (looks.width as i32, looks.height as i32);
         let w = lw.min((room_w * 4 / 5 - fw).min((room_h * 9 / 10 - fh) * lw / lh)).max(320);
         let (cx, cy) = (w + fw, w * lh / lw + fh);
-        let h = CreateWindowExW(0, name.as_ptr(), name.as_ptr(), STYLE, work.left + (room_w - cx) / 2, work.top + (room_h - cy) / 2, cx, cy, 0, 0, instance, 0);
+        let h = CreateWindowExW(0, name.as_ptr(), wide("Gaslamp").as_ptr(), STYLE, work.left + (room_w - cx) / 2, work.top + (room_h - cy) / 2, cx, cy, 0, 0, instance, 0);
         if h != 0 {
             SetTimer(h, 1, 1000, 0);
             ShowWindow(h, if quiet { 4 } else { 5 });
-            if !quiet { SetForegroundWindow(h); SetThreadExecutionState(0x8000_0003); } // the screen stays on while somebody plays with a controller
+            // BB_WINDOW=full: a run to be watched. It covers the whole screen, but what is typed still goes where it went before
+            if quiet && std::env::var("BB_WINDOW").is_ok_and(|v| v == "full") { full(h); SetWindowPos(h, u64::MAX, 0, 0, 0, 0, 0x13); }
+            if !quiet { if looks.full { full(h); } SetForegroundWindow(h); SetThreadExecutionState(0x8000_0003); } // the screen stays on while somebody plays with a controller
         }
         WINDOW.store(h, Relaxed);
         let _ = tell.send(h);
@@ -85,6 +91,9 @@ pub fn open(quiet: bool) -> Res<()> {
     Ok(())
 }
 static FULL: AtomicBool = AtomicBool::new(false);
+const WHOLE: u32 = 0x8002;
+/// From another thread: the whole screen, or not.
+pub fn whole_screen(yes: bool) { unsafe { PostMessageW(WINDOW.load(Relaxed), WHOLE, yes as u64, 0); } }
 static BEFORE: Mutex<Placement> = Mutex::new(Placement { size: 44, rest: [0; 10] });
 fn full(w: u64) { unsafe {
     let mut p = BEFORE.lock().unwrap();
@@ -105,6 +114,8 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x100 if a == 0x7a => { if b >> 30 & 1 == 0 { full(w); } 0 }
         0x104 if a == 0x0d => { if b >> 30 & 1 == 0 { full(w); } 0 }
         0x106 if a == 0x0d => 0, // no sound for it
+        0x100 if a == 0x70 || a == 0x1b && crate::launch::open() => { if b >> 30 & 1 == 0 { crate::launch::toggle(); } 0 } // F1: our menu; Esc closes it
+        WHOLE => { if FULL.load(Relaxed) != (a != 0) { full(w); } 0 }
         0x112 if a & 0xfff0 == 0xf100 => 0, // Alt alone would open a menu we do not have, and everything would wait
         0x20 if FULL.load(Relaxed) && b & 0xffff == 1 => { unsafe { SetCursor(0) }; 1 }
         0x113 => {
@@ -113,7 +124,7 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
             static LAST_PUT: AtomicU64 = AtomicU64::new(0);
             let put = PUT.load(Relaxed);
             let (own, all) = (n - LAST.swap(n, Relaxed).min(n), put - LAST_PUT.swap(put, Relaxed).min(put));
-            let title = if LEAVING.load(Relaxed) { "bb-port: ending".into() } else if crate::looks::looks().frames > 30 { format!("bb-port: {own} pictures per second, {all} shown") } else { format!("bb-port: {own} pictures per second") };
+            let title = if LEAVING.load(Relaxed) { "Gaslamp: ending".into() } else if crate::looks::looks().frames > 30 { format!("Gaslamp: {own} pictures per second, {all} shown") } else { format!("Gaslamp: {own} pictures per second") };
             unsafe { SetWindowTextW(w, wide(&title).as_ptr()) };
             0
         }
@@ -155,7 +166,7 @@ pub struct Handed { pub real: Shown, pub between: Option<Shown> }
 /// Our own stretch: the program, the numbers it is pushed, and the picture it writes.
 #[derive(Clone, Copy)]
 pub struct Own { pub pipe: u64, pub push: [u32; 2], pub image: u64, pub size: (u32, u32) }
-struct Screen { g: Card, surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool, was: Option<std::time::Instant> }
+struct Screen { g: Card, surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool, was: Option<std::time::Instant>, /** the menu's points on their way to the card */ panel: Option<Piece> }
 impl Screen {
     fn new(g: &Gfx, window: u64) -> Res<Screen> { unsafe {
         let i = Win32SurfaceCreateInfoKHR { hinstance: GetModuleHandleW(std::ptr::null()), hwnd: window, ..Default::default() };
@@ -173,7 +184,7 @@ impl Screen {
         let mut pool = 0;
         ok((g.c.create_command_pool)(g.device, &i, std::ptr::null(), &mut pool), "the window's commands")?;
         let i = CommandBufferAllocateInfo { command_pool: pool, level: COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: WAYS as u32, ..Default::default() };
-        let mut s = Screen { g: Card { c: g.c, device: g.device, physical: g.physical, queue: g.window, shared: g.window == g.queue, set: g.set, layout: g.layout }, surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true, was: None };
+        let mut s = Screen { g: Card { c: g.c, device: g.device, physical: g.physical, queue: g.window, shared: g.window == g.queue, set: g.set, layout: g.layout }, surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true, was: None, panel: g.buffer(crate::launch::MOST, true).ok() };
         ok((g.c.allocate_command_buffers)(g.device, &i, s.lines.as_mut_ptr()), "the window's commands")?;
         for k in 0..WAYS {
             ok((g.c.create_fence)(g.device, &FenceCreateInfo { flags: FENCE_CREATE_SIGNALED_BIT, ..Default::default() }, std::ptr::null(), &mut s.fences[k]), "a sign")?;
@@ -254,6 +265,12 @@ impl Screen {
         let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
         let b = ImageBlit { src_subresource: part, src_offsets: [Offset3D::default(), Offset3D { x: pic.0 as i32, y: pic.1 as i32, z: 1 }], dst_subresource: part, dst_offsets: fit(pic, self.size) };
         (g.c.cmd_blit_image)(l, image, IMAGE_LAYOUT_GENERAL, to, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, FILTER_LINEAR);
+        // our menu lies on top, at the right
+        if let Some([w, h, row, away]) = crate::launch::panel(self.size, self.panel.map(|p| p.seen as *mut u32)).filter(|_| self.panel.is_some()) {
+            (g.c.cmd_pipeline_barrier2)(l, &DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, src_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, dst_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, ..Default::default() }), ..Default::default() });
+            let b = BufferImageCopy { buffer_offset: away as u64 * 4, buffer_row_length: row, image_subresource: part, image_offset: Offset3D { x: (self.size.0 - w - (self.size.1 - h) / 4) as i32, y: (self.size.1 - h) as i32 / 2, z: 0 }, image_extent: Extent3D { width: w, height: h, depth: 1 }, ..Default::default() };
+            (g.c.cmd_copy_buffer_to_image)(l, self.panel.unwrap().buffer, to, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b);
+        }
         turn(IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, IMAGE_LAYOUT_PRESENT_SRC_KHR, ACCESS_2_TRANSFER_WRITE_BIT, 0);
         ok((g.c.end_command_buffer)(l), "the window's commands")?;
         let of = |s: u64| SemaphoreSubmitInfo { semaphore: s, stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..Default::default() };

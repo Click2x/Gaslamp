@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `check` loads the title's program and shows what it needs; nothing of it is run. `run` runs it to the first gap, for a minute at most; `play`
-//! opens a window and has no limit.
+//! opens a window and has no limit. Without a word: the launcher.
+mod ahead; mod finer; mod fog;
 mod ajm;
 mod arena;
 mod audio;
@@ -13,6 +14,7 @@ mod gcn;
 mod gfx;
 mod gpu;
 mod image;
+mod launch;
 mod link;
 mod looks;
 mod memory;
@@ -107,7 +109,9 @@ fn main() {
             }
         }),
         ["shaders", folder] => shade::offline(folder),
-        _ => Err("usage: bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>".into()),
+        [] | ["launch"] => launch::go_on(None),
+        ["launch", picture] => launch::go_on(Some(picture)),
+        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>".into()),
     };
     if let Err(e) = r { eprintln!("STOP  {e}"); std::process::exit(1); }
 }

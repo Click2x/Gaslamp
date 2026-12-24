@@ -2,7 +2,7 @@
 //! What we draw better than the original, as the player set it: looks.txt beside Play.cmd (only `play` reads it), or BB_LOOKS="height=1440 filter=16" for one run
 //! (BB_LOOKS="" is the original). Without either, all is as the title asks for it. width=3440 beside height=1440 is a wide picture:
 //! the title's camera then sees more at the sides, menus stay in shape in the middle.
-use std::sync::OnceLock;
+use std::sync::{atomic::{AtomicPtr, Ordering}, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Looks {
@@ -20,8 +20,17 @@ pub struct Looks {
     pub rays: u32,
     /// how many pictures a second are shown: 30, the title's own, or 60 with ours in between. Needs `upscale`, which knows how things move
     pub frames: u32,
+    /// how thick the air is that lamps light up: 0 to 100, 0 is the title's own. Needs `rays=3`
+    pub fog: u32,
+    /// the game begins on the whole screen
+    pub full: bool,
+    /// what moves fast is smeared, as the title does it
+    pub smear: bool,
 }
-const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30 };
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true };
+/// The title's programs for that, and for soft edges in the finished scene (as `upscale::MOVES`).
+pub const SMEAR: u64 = 0xf36e_5b34_d991_e017;
+pub const SOFTEN: u64 = 0x71f0_24b3_9a37_a0a0;
 
 fn read(s: &str) -> (Looks, Vec<String>) {
     let (mut l, mut odd, mut width) = (ORIGINAL, vec![], None);
@@ -34,6 +43,9 @@ fn read(s: &str) -> (Looks, Vec<String>) {
             Some(("upscale", v)) if v == 0 || (1080..=2160).contains(&v) && v % 180 == 0 => l.upscale = v,
             Some(("rays", v)) if v < 4 => l.rays = v,
             Some(("frames", v)) if v == 30 || v == 60 => l.frames = v,
+            Some(("fog", v)) if v <= 100 => l.fog = v,
+            Some(("full", v)) if v < 2 => l.full = v == 1,
+            Some(("smear", v)) if v < 2 => l.smear = v == 1,
             _ => odd.push(w.to_string()),
         }
     }
@@ -43,17 +55,34 @@ fn read(s: &str) -> (Looks, Vec<String>) {
     if !(plain..=2 * plain).contains(&l.width) { odd.push(format!("width={} beside height={}", l.width, l.height)); l.width = plain; }
     if l.upscale > 0 && l.upscale < l.height { odd.push(format!("upscale={} below height={}", l.upscale, l.height)); l.upscale = 0; }
     if l.frames > 30 && l.upscale == 0 { odd.push(format!("frames={} without upscale", l.frames)); l.frames = 30; }
+    if l.fog > 0 && l.rays < 3 { odd.push(format!("fog={} without rays=3", l.fog)); l.fog = 0; }
     (l, odd)
 }
+/// The settings as text: BB_LOOKS, or for `play` looks.txt.
+pub fn text() -> String { std::env::var("BB_LOOKS").ok().or_else(|| std::fs::read_to_string("looks.txt").ok().filter(|_| std::env::args().nth(1).as_deref() == Some("play"))).unwrap_or_default() }
+static NOW: AtomicPtr<Looks> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT: AtomicPtr<Looks> = AtomicPtr::new(std::ptr::null_mut());
 pub fn looks() -> &'static Looks {
-    static L: OnceLock<Looks> = OnceLock::new();
-    L.get_or_init(|| {
-        let (l, odd) = read(&std::env::var("BB_LOOKS").ok().or_else(|| std::fs::read_to_string("looks.txt").ok().filter(|_| std::env::args().nth(1).as_deref() == Some("play"))).unwrap_or_default());
+    if let Some(l) = unsafe { NOW.load(Ordering::Acquire).as_ref() } { return l; }
+    static FIRST: OnceLock<Looks> = OnceLock::new();
+    FIRST.get_or_init(|| {
+        let (l, odd) = read(&text());
         for w in odd { println!("NOTE  looks: {w} is not understood"); }
         if l != ORIGINAL { println!("      {l:?}"); }
         l
     })
 }
+/// The menu in the game: other settings from the next picture on, as far as that goes without a new start. Whether all of them count now.
+pub fn change(text: &str) -> bool {
+    let (was, l) = (*looks(), read(text).0);
+    // without rays at the start the card was not made ready for them; and the shade in corners cannot be handed back to the title
+    let rays = was.rays > 0 && l.rays > 0;
+    let now = Looks { smear: l.smear, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
+    NEXT.store(Box::into_raw(Box::new(now)), Ordering::Release); // a few bytes for each press, never given back: others may still read the old ones
+    now == l
+}
+/// Between two pictures.
+pub fn turn() { let n = NEXT.swap(std::ptr::null_mut(), Ordering::AcqRel); if !n.is_null() { println!("      the menu: {:?}", unsafe { &*n }); NOW.store(n, Ordering::Release); } }
 /// Pictures of the screen come in three sizes. The title's own; MORE: as many points as the scene is drawn with; MOST: as many as
 /// it has after the upscaling, for the menus and what is shown.
 pub const MORE: u8 = 1;
@@ -92,9 +121,9 @@ mod tests {
     use super::*;
     #[test]
     fn settings_and_shapes() {
-        assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, rays: 0, frames: 30 }, vec![]));
-        assert_eq!(read("width=3440 height=1440 stretch=1").0, Looks { height: 1440, width: 3440, filter: 0, stretch: true, upscale: 0, rays: 0, frames: 30 });
-        assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, rays: 0, frames: 30 });
+        assert_eq!(read("height=1440 # sharper\nfilter=16\n"), (Looks { height: 1440, width: 2560, filter: 16, stretch: false, upscale: 0, ..ORIGINAL }, vec![]));
+        assert_eq!(read("width=3440 height=1440 stretch=1").0, Looks { height: 1440, width: 3440, filter: 0, stretch: true, upscale: 0, ..ORIGINAL });
+        assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, ..ORIGINAL });
         assert_eq!(read("height=1440 upscale=1080").1, vec!["upscale=1080 below height=1440".to_string()]);
         assert_eq!(read("height=1440 upscale=2160 frames=60").0.frames, 60);
         assert_eq!(read("frames=60"), (ORIGINAL, vec!["frames=60 without upscale".to_string()]));

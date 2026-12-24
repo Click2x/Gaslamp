@@ -270,6 +270,12 @@ extern "sysv64" fn empty_number() -> i32 { note("services were set up that do no
 fn number(r: Result<(), i32>) -> i32 { sce(r.err().unwrap_or(0)) }
 fn put(at: *mut u64, r: Result<u64, i32>) -> i32 { number(r.map(|v| unsafe { *at = v })) }
 fn mem() -> std::sync::MutexGuard<'static, Arena> { arena().lock().unwrap() }
+/// The console's small memory that all graphics programs share, 64 KB. Ours lies at the end of the title's range, where copies and
+/// counting work as anywhere else.
+pub fn small() -> u64 {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| { let mut m = mem(); let at = m.end() - 0x1_0000; m.map(at, 0x1_0000, 0, arena::FIXED | arena::KEEP_OTHERS, Kind::Flexible, 0, 3, "shared small memory").unwrap_or_else(|e| { println!("NOTE  no room for the shared small memory: {e}"); 0 }) })
+}
 
 extern "sysv64" fn map_flexible_named(at: *mut u64, size: u64, protect: i32, flags: i32, name: *const u8) -> i32 {
     put(at, mem().map(unsafe { *at }, size, 0, flags, Kind::Flexible, 0, protect, &t::text(name)))

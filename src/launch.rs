@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The launcher: a window with the settings of looks.txt, the game's folder, and Play. It writes looks.txt and folder.txt, which can
+//! still be changed by hand; what it does not know there it leaves alone. Keys: arrows, Enter, Esc. The game runs as a program of its own;
+//! when it ends, the launcher comes back and says how. The same page is the menu in the game: F1, or both sticks pressed. `launch FILE.png` only draws the window into a picture.
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}, Mutex}};
+
+type Set = &'static [(&'static str, Option<&'static str>)];
+struct Row { name: &'static str, help: &'static str, choices: &'static [(&'static str, Set)] }
+/// `None` is what the title itself does. width=wide stands for the width that suits the height.
+const ROWS: [Row; 7] = [
+    Row { name: "Sharpness", help: "How many rows of points the scene has. The console drew 1080.", choices: &[
+        ("Original, 1080 rows", &[("height", None), ("upscale", None), ("filter", None), ("stretch", None)]),
+        ("Sharp, 1440 rows", &[("height", Some("1440")), ("upscale", None), ("filter", Some("16")), ("stretch", Some("1"))]),
+        ("Sharper, 1440 made into 4K", &[("height", Some("1440")), ("upscale", Some("2160")), ("filter", Some("16")), ("stretch", Some("1"))]),
+        ("Full 4K, for very fast cards", &[("height", Some("2160")), ("upscale", None), ("filter", Some("16")), ("stretch", Some("1"))])] },
+    Row { name: "Ray tracing", help: "Real light rays for shade in corners, shadows from lamps, reflections. Needs a card that can do it.", choices: &[
+        ("Off", &[("rays", None)]), ("Shade in corners", &[("rays", Some("1"))]), ("Shade and shadows", &[("rays", Some("2"))]), ("All, reflections too", &[("rays", Some("3"))])] },
+    Row { name: "Fog in the light", help: "Light hangs in the air around lamps. Goes together with all ray tracing.", choices: &[
+        ("Off", &[("fog", None)]), ("Thin", &[("fog", Some("15"))]), ("Medium", &[("fog", Some("30"))]), ("Thick", &[("fog", Some("60"))])] },
+    Row { name: "Movement blur", help: "The console smears what moves fast. Off is clearer when you turn the camera.", choices: &[
+        ("As on the console", &[("smear", None)]), ("Off", &[("smear", Some("0"))])] },
+    Row { name: "Shape", help: "A wide picture shows more at both sides. Only for wide screens.", choices: &[
+        ("Normal, 16:9", &[("width", None)]), ("Wide, 21:9", &[("width", Some("wide"))])] },
+    Row { name: "Pictures per second", help: "60 is an experiment: every second picture is ours, with ragged edges in fast turns. Needs 4K upscaling.", choices: &[
+        ("30, as in the original", &[("frames", None)]), ("60, experiment", &[("frames", Some("60"))])] },
+    Row { name: "Screen", help: "F11 or Alt+Enter changes it while you play.", choices: &[
+        ("Window", &[("full", None)]), ("Whole screen", &[("full", Some("1"))])] },
+];
+
+// ---- looks.txt
+fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> { text.lines().map(|l| l.split('#').next().unwrap()).flat_map(str::split_whitespace).filter_map(|w| w.split_once('=')).filter(|w| w.0 == key).last().map(|w| w.1) }
+/// What a setting is, in the words of ROWS.
+fn chosen<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    match (key, value(text, key)) { ("smear", Some("0")) => Some("0"), ("smear", _) => None, (_, None | Some("0")) | ("height", Some("1080")) | ("frames", Some("30")) => None, ("width", Some(_)) => Some("wide"), (_, v) => v }
+}
+fn choice(text: &str, row: &Row) -> Option<usize> { row.choices.iter().position(|c| c.1.iter().all(|(k, v)| chosen(text, k) == *v)) }
+/// Writes one setting into the text and leaves the rest, remarks too, as it stands. A line of a setting that is switched off stays as a remark.
+fn put(text: &str, key: &str, v: Option<&str>) -> String {
+    let (mut out, mut done, start) = (String::new(), false, format!("{key}="));
+    let words = |l: &str| l.split_whitespace().any(|w| w.starts_with(&start));
+    let active = text.lines().any(|l| words(l.split('#').next().unwrap()));
+    for l in text.lines() {
+        let (own, asleep) = (l.split('#').next().unwrap(), l.trim_start().strip_prefix('#').map(str::trim_start));
+        let line = match (words(own), v) {
+            (true, None) if own.split_whitespace().count() == 1 => format!("# {l}"),
+            (true, _) => {
+                let i = own.split_inclusive(char::is_whitespace).scan(0, |at, w| { let i = *at; *at += w.len(); Some((i, w)) }).find(|(_, w)| w.starts_with(&start)).map_or(0, |x| x.0);
+                let end = i + own[i..].find(char::is_whitespace).unwrap_or(own.len() - i);
+                if done { format!("{}{}", &l[..i], &l[end..]) } else { done = true; format!("{}{}{}", &l[..i], v.map_or(String::new(), |v| format!("{start}{v}")), &l[end..]) }
+            }
+            (false, Some(v)) if !active && !done && asleep.is_some_and(|a| a.starts_with(&start)) => {
+                done = true;
+                let a = asleep.unwrap();
+                format!("{start}{v}{}", &a[a.find(char::is_whitespace).unwrap_or(a.len())..])
+            }
+            _ => l.to_string(),
+        };
+        out += &line; out += "\n";
+    }
+    if let (false, Some(v)) = (done, v) { out += &format!("{start}{v}\n"); }
+    out
+}
+fn choose(text: &str, row: usize, to: usize) -> String {
+    let mut t = text.to_string();
+    let mut set = |s: Set| for (k, v) in s { t = put(&t, k, *v); };
+    set(ROWS[row].choices[to].1);
+    // what needs another one takes it along
+    match row { 2 if to > 0 => set(ROWS[1].choices[3].1), 1 if to < 3 => set(ROWS[2].choices[0].1), 5 if to > 0 => set(ROWS[0].choices[2].1), 0 if to != 2 => set(ROWS[5].choices[0].1), _ => {} }
+    if chosen(&t, "width").is_some() { let w = match value(&t, "height") { Some("1440") => "3440", Some("2160") => "5120", _ => "2560" }; t = put(&t, "width", Some(w)); }
+    t
+}
+
+// ---- what is drawn by ourselves: the lamp of tools/art/icon.py, and boxes with round corners
+type Rgb = [f32; 3];
+struct Page { w: usize, h: usize, s: f32, dots: *mut u32 }
+impl Page {
+    fn mix(&mut self, x: usize, y: usize, c: Rgb, a: f32) {
+        if x >= self.w || y >= self.h || a <= 0.0 { return; }
+        let p = unsafe { &mut *self.dots.add(y * self.w + x) };
+        let a = a.min(1.0);
+        *p = (0..3).fold(0, |v, k| { let old = (*p >> (16 - 8 * k) & 255) as f32; v | ((old + (c[k] - old) * a + 0.5) as u32).min(255) << (16 - 8 * k) });
+    }
+    fn round(&mut self, b: Box4, r: f32, c: Rgb, a: f32) {
+        let [x, y, w, h] = b.map(|v| v * self.s); let r = r * self.s;
+        for j in y as usize..(y + h).ceil() as usize { for i in x as usize..(x + w).ceil() as usize {
+            let (dx, dy) = ((i as f32 + 0.5 - x - w / 2.0).abs() - w / 2.0 + r, (j as f32 + 0.5 - y - h / 2.0).abs() - h / 2.0 + r);
+            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            self.mix(i, j, c, a * (0.5 - d).clamp(0.0, 1.0));
+        } }
+    }
+    fn art(&mut self) {
+        let inside = |p: (f32, f32), q: &[(f32, f32)]| { let n = q.len(); (0..n).all(|i| { let (a, b) = (q[i], q[(i + 1) % n]); (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) >= 0.0 }) };
+        let near = |p: (f32, f32), a: (f32, f32), b: (f32, f32), w: f32| { let (d, e) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1)); let t = ((d.0 * e.0 + d.1 * e.1) / (d.0 * d.0 + d.1 * d.1)).clamp(0.0, 1.0); (e.0 - d.0 * t).hypot(e.1 - d.1 * t) < w };
+        let glow = |p: (f32, f32), x: f32, y: f32, r: f32, c: Rgb, n: f32| { let v = (1.0 - (p.0 - x).hypot(p.1 - y) / r).max(0.0).powf(n); c.map(|c| c * v) };
+        let add = |a: Rgb, b: Rgb| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        const IRON: Rgb = [13.0, 15.0, 21.0];
+        let dot = |p: (f32, f32), down: f32| -> Rgb {
+            let night = [30.0 - 20.0 * down, 42.0 - 28.0 * down, 66.0 - 40.0 * down];
+            let mut c = add(add(night, glow(p, 512.0, 430.0, 1500.0, [150.0, 78.0, 26.0], 2.6)), glow(p, 512.0, 430.0, 420.0, [235.0, 150.0, 56.0], 1.7));
+            if inside(p, &[(322.0, 292.0), (702.0, 292.0), (618.0, 660.0), (406.0, 660.0)]) {
+                c = add([214.0, 120.0, 34.0], glow(p, 512.0, 520.0, 300.0, [120.0, 118.0, 90.0], 1.0));
+                let flame = ((p.0 - 512.0) / 56.0).hypot((p.1 - 545.0) / 74.0) < 1.0 || inside(p, &[(512.0, 352.0), (560.0, 505.0), (464.0, 505.0)]);
+                if flame { c = [255.0, 244.0, 206.0]; }
+            }
+            let iron = inside(p, &[(486.0, 690.0), (538.0, 690.0), (560.0, 2000.0), (464.0, 2000.0)]) || inside(p, &[(428.0, 704.0), (596.0, 704.0), (596.0, 736.0), (428.0, 736.0)])
+                || near(p, (322.0, 292.0), (406.0, 660.0), 13.0) || near(p, (702.0, 292.0), (618.0, 660.0), 13.0) || near(p, (448.0, 292.0), (470.0, 660.0), 5.5) || near(p, (576.0, 292.0), (554.0, 660.0), 5.5)
+                || inside(p, &[(376.0, 648.0), (648.0, 648.0), (648.0, 692.0), (376.0, 692.0)]) || inside(p, &[(384.0, 176.0), (640.0, 176.0), (762.0, 300.0), (262.0, 300.0)])
+                || inside(p, &[(246.0, 284.0), (778.0, 284.0), (778.0, 322.0), (246.0, 322.0)]) || inside(p, &[(464.0, 112.0), (560.0, 112.0), (592.0, 180.0), (432.0, 180.0)])
+                || (p.0 - 512.0).hypot(p.1 - 86.0) < 26.0;
+            if iron { c = if p.1 > 317.0 && p.1 < 322.0 && p.0 > 262.0 && p.0 < 762.0 { [92.0, 62.0, 38.0] } else { IRON }; }
+            c
+        };
+        for y in 0..self.h { for x in 0..self.w {
+            let mut c = [0.0; 3];
+            for (a, b) in [(0.17, 0.5), (0.5, 0.17), (0.5, 0.83), (0.83, 0.5)] {
+                let (u, v) = ((x as f32 + a) / self.s, (y as f32 + b) / self.s);
+                c = add(c, dot(((u - 185.0) * 2.05 + 512.0, (v - 250.0) * 2.05 + 430.0), v / (self.h as f32 / self.s)).map(|v| v.min(255.0) / 4.0));
+            }
+            if x as f32 >= 370.0 * self.s { c = [0, 1, 2].map(|k| c[k] * 0.4 + [6.0, 7.2, 10.8][k]); } // behind the settings
+            // a little noise, so that the slow change of the night shows no steps
+            let n = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77);
+            let n = (n ^ n >> 15).wrapping_mul(0x2c1b_3c6d); let n = (n ^ n >> 12) & 1023;
+            unsafe { *self.dots.add(y * self.w + x) = 0; }
+            self.mix(x, y, c.map(|v| (v + n as f32 / 1023.0 - 0.5).max(0.0)), 1.0);
+        } }
+    }
+}
+
+// ---- Windows
+type Box4 = [f32; 4];
+#[repr(C)]
+struct Class { size: u32, style: u32, f: extern "system" fn(u64, u32, u64, i64) -> i64, more: [i32; 2], instance: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: *const u16, small: u64 }
+#[repr(C)]
+#[derive(Default)]
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+#[repr(C)]
+struct Info { size: u32, w: i32, h: i32, planes: u16, bits: u16, rest: [u32; 7] }
+#[repr(C)]
+struct Browse { owner: u64, root: u64, name: *mut u16, title: *const u16, flags: u32, call: u64, with: u64, image: i32 }
+#[link(name = "user32")]
+extern "system" {
+    fn SetProcessDpiAwarenessContext(v: isize) -> i32; fn GetDpiForSystem() -> u32;
+    fn RegisterClassExW(c: *const Class) -> u16;
+    fn CreateWindowExW(more: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, with: u64) -> u64;
+    fn AdjustWindowRectEx(r: *mut Rect, style: u32, menu: i32, more: u32) -> i32;
+    fn DefWindowProcW(w: u64, m: u32, a: u64, b: i64) -> i64; fn GetMessageW(m: *mut [u64; 6], w: u64, from: u32, to: u32) -> i32; fn DispatchMessageW(m: *const [u64; 6]) -> i64;
+    fn PostQuitMessage(code: i32); fn PostMessageW(w: u64, m: u32, a: u64, b: i64) -> i32;
+    fn ShowWindow(w: u64, how: i32) -> i32; fn SetForegroundWindow(w: u64) -> i32; fn InvalidateRect(w: u64, r: *const Rect, clear: i32) -> i32;
+    fn BeginPaint(w: u64, p: *mut [u64; 10]) -> u64; fn EndPaint(w: u64, p: *const [u64; 10]) -> i32;
+    fn LoadCursorW(i: u64, name: u64) -> u64; fn SetCursor(c: u64) -> u64; fn LoadImageW(i: u64, name: u64, kind: u32, w: i32, h: i32, how: u32) -> u64; fn GetSystemMetrics(n: i32) -> i32;
+    fn DrawTextW(dc: u64, t: *const u16, n: i32, r: *mut Rect, how: u32) -> i32;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(dc: u64) -> u64; fn CreateDIBSection(dc: u64, i: *const Info, how: u32, dots: *mut *mut u32, from: u64, at: u32) -> u64;
+    fn SelectObject(dc: u64, o: u64) -> u64; fn BitBlt(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, how: u32) -> i32; fn GdiFlush() -> i32;
+    fn CreateFontW(h: i32, w: i32, a: i32, b: i32, weight: i32, i: u32, u: u32, s: u32, set: u32, p: u32, c: u32, q: u32, f: u32, name: *const u16) -> u64;
+    fn SetBkMode(dc: u64, m: i32) -> i32; fn SetTextColor(dc: u64, c: u32) -> u32;
+}
+#[link(name = "kernel32")]
+extern "system" { fn GetModuleHandleW(n: *const u16) -> u64; fn FreeConsole() -> i32; fn GetLocalTime(t: *mut [u16; 8]); }
+#[link(name = "shell32")]
+extern "system" { fn SHBrowseForFolderW(b: *const Browse) -> u64; fn SHGetPathFromIDListW(i: u64, to: *mut u16) -> i32; }
+#[link(name = "ole32")]
+extern "system" { fn OleInitialize(none: u64) -> i32; fn CoTaskMemFree(p: u64); }
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+const SIZE: (f32, f32) = (1000.0, 640.0);
+const ENDED: u32 = 0x8001;
+const AMBER: Rgb = [240.0, 170.0, 72.0];
+const PALE: Rgb = [236.0, 226.0, 206.0];
+const QUIET: Rgb = [158.0, 160.0, 170.0];
+/// The parts that can be clicked: a row (its left arrow, its right one), the folder, Play. In this order they are also gone through with the keys.
+const FOLDER: usize = ROWS.len();
+const PLAY: usize = FOLDER + 1;
+fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], r => [620.0, 112.0 + 46.0 * r as f32, 340.0, 36.0] } }
+
+struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, /** the menu in the running game */ inside: bool }
+unsafe impl Send for Launch {}
+static IT: Mutex<Option<Launch>> = Mutex::new(None);
+
+impl Launch {
+    fn new(s: f32) -> Launch { unsafe {
+        let (w, h) = ((SIZE.0 * s) as usize, (SIZE.1 * s) as usize);
+        let dc = CreateCompatibleDC(0);
+        let mut dots = std::ptr::null_mut();
+        let map = CreateDIBSection(dc, &Info { size: 40, w: w as i32, h: -(h as i32), planes: 1, bits: 32, rest: [0; 7] }, 0, &mut dots, 0, 0);
+        assert!(map != 0 && !dots.is_null(), "Windows gives no picture for the launcher");
+        SelectObject(dc, map); SetBkMode(dc, 1);
+        let font = |h: f32, weight: i32, name: &str| CreateFontW(-(h * s) as i32, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, wide(name).as_ptr());
+        let fonts = [font(46.0, 400, "Georgia"), font(15.0, 400, "Segoe UI"), font(16.0, 600, "Segoe UI"), font(13.0, 400, "Segoe UI"), font(22.0, 400, "Georgia")];
+        let mut page = Page { w, h, s, dots };
+        page.art();
+        let back = std::slice::from_raw_parts(dots, w * h).to_vec();
+        let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim_start_matches('\u{feff}').to_string();
+        let folder = read("folder.txt").trim().to_string();
+        Launch { page, dc, back, fonts, looks: read("looks.txt"), at: if folder.is_empty() { FOLDER } else { PLAY }, folder, says: (String::new(), false), playing: false, inside: false }
+    } }
+    fn text(&self, t: &str, font: usize, b: Box4, c: Rgb, how: u32) { unsafe {
+        let v = b.map(|v| (v * self.page.s) as i32);
+        SelectObject(self.dc, self.fonts[font]);
+        SetTextColor(self.dc, c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16);
+        DrawTextW(self.dc, wide(t).as_ptr(), -1, &mut Rect { left: v[0], top: v[1], right: v[0] + v[2], bottom: v[1] + v[3] }, how);
+    } }
+    fn draw(&mut self) {
+        const LINE: u32 = 0x8824; // one line, in the middle of its height, the end of what is too long as dots; & is a plain letter
+        unsafe { GdiFlush(); std::ptr::copy_nonoverlapping(self.back.as_ptr(), self.page.dots, self.back.len()); }
+        for p in 0..=PLAY {
+            let (b, here) = (place(p), p == self.at);
+            if self.inside && p == FOLDER { continue; }
+            if here { self.page.round([b[0] - 1.5, b[1] - 1.5, b[2] + 3.0, b[3] + 3.0], 9.5, AMBER, if p == PLAY { 0.45 } else { 0.9 }); }
+            if p == PLAY { self.page.round([b[0] + 1.5, b[1] + 1.5, b[2] - 3.0, b[3] - 3.0], 7.0, AMBER, if here { 1.0 } else { 0.8 }); } else { self.page.round(b, 8.0, [26.0, 30.0, 42.0], if here { 1.0 } else { 0.85 }); }
+        }
+        self.text("Gaslamp", 0, [398.0, 24.0, 400.0, 60.0], PALE, LINE);
+        self.text("How it looks", 1, [400.0, 80.0, 400.0, 24.0], QUIET, LINE);
+        for (k, row) in ROWS.iter().enumerate() {
+            let (b, now) = (place(k), choice(&self.looks, row));
+            let (last, on) = (row.choices.len() - 1, now != Some(0));
+            self.text(row.name, 2, [400.0, b[1], 210.0, b[3]], if k == self.at { AMBER } else { PALE }, LINE);
+            self.text(now.map_or("Set by hand in looks.txt", |n| row.choices[n].0), 1, [b[0] + 40.0, b[1], b[2] - 80.0, b[3]], if on { PALE } else { QUIET }, LINE | 1);
+            let dim = [70.0, 74.0, 88.0];
+            self.text("\u{2039}", 4, [b[0], b[1] - 3.0, 40.0, b[3]], if now == Some(0) { dim } else { AMBER }, LINE | 1);
+            self.text("\u{203a}", 4, [b[0] + b[2] - 40.0, b[1] - 3.0, 40.0, b[3]], if now == Some(last) { dim } else { AMBER }, LINE | 1);
+        }
+        let help = ROWS.get(self.at).map_or("", |r| r.help);
+        self.text(help, 3, [400.0, 438.0, 560.0, 44.0], QUIET, 0x810);
+        if self.inside { self.text("F1, or both sticks pressed: the menu. Arrows choose and change.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE); } else {
+        self.text("Game folder", 2, [400.0, 496.0, 200.0, 24.0], if self.at == FOLDER { AMBER } else { PALE }, LINE);
+        self.text(if self.folder.is_empty() { "Your own copy, version 1.00: the folder with eboot.bin in it" } else { &self.folder }, 3, [400.0, 520.0, 425.0, 24.0], QUIET, LINE);
+        self.text("Choose", 1, place(FOLDER), PALE, LINE | 1);
+        }
+        self.text(if self.inside { "Go on" } else { "Play" }, 4, place(PLAY), [24.0, 18.0, 12.0], LINE | 1);
+        let (says, bad) = &self.says;
+        let hint = "The first minutes in a new place may stutter while the graphics driver prepares.";
+        self.text(if self.inside && says.is_empty() { "The game goes on behind this." } else if says.is_empty() { hint } else { says }, 3, [400.0, 566.0, 340.0, 56.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
+        unsafe { GdiFlush(); }
+    }
+    fn step(&mut self, by: i32) {
+        if self.at >= FOLDER { return; }
+        let n = ROWS[self.at].choices.len() as i32;
+        let to = choice(&self.looks, &ROWS[self.at]).map_or(0, |c| (c as i32 + by).clamp(0, n - 1));
+        self.looks = choose(&self.looks, self.at, to as usize);
+        let now = !self.inside || crate::looks::change(&self.looks);
+        if self.inside && std::env::var_os("BB_LOOKS").is_some() { return; } // a run with settings of its own does not write them down
+        self.says = match std::fs::write("looks.txt", &self.looks) { Ok(()) if !now => ("Some of this counts from the next start.".into(), false), Ok(()) => Default::default(), Err(e) => (format!("looks.txt cannot be written: {e}"), true) };
+    }
+    fn part(&self, x: f32, y: f32) -> Option<usize> { (0..=PLAY).find(|p| { let b = place(*p); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }) }
+}
+
+// ---- the menu in the game
+static OPEN: AtomicBool = AtomicBool::new(false);
+/// Goes up with each change of what is to be seen.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+pub fn open() -> bool { OPEN.load(Relaxed) }
+pub fn toggle() { OPEN.fetch_xor(true, Relaxed); SEEN.fetch_add(1, Relaxed); }
+/// Every look at the controller passes here. True while the menu is open: then the title gets nothing of it.
+pub fn buttons(b: u32) -> bool {
+    static WAS: AtomicU32 = AtomicU32::new(0);
+    static LET: AtomicBool = AtomicBool::new(false);
+    let new = b & !WAS.swap(b, Relaxed);
+    if b & 6 == 6 && new & 6 != 0 { toggle(); LET.store(true, Relaxed); return true; }
+    // what closed the menu is not to reach the title as well, until it is let go
+    if !open() { if b == 0 { LET.store(false, Relaxed); } return LET.load(Relaxed); }
+    LET.store(true, Relaxed);
+    if new & 0x60f0 == 0 { return true; }
+    if new & 0x2000 != 0 { toggle(); return true; }
+    let mut it = IT.lock().unwrap();
+    let Some(it) = it.as_mut() else { return true };
+    let rows = FOLDER as i32;
+    let at = it.at.min(FOLDER) as i32; // here FOLDER stands for Go on
+    if new & 0x10 != 0 { it.at = (at - 1).max(0) as usize; }
+    if new & 0x40 != 0 { it.at = (at + 1).min(rows) as usize; }
+    if it.at >= FOLDER { it.at = PLAY; }
+    if new & 0x80 != 0 { it.step(-1); }
+    if new & 0x20 != 0 { it.step(1); }
+    if new & 0x4000 != 0 { if it.at == PLAY { toggle(); } else { it.step(1); } }
+    if new & 0xa0 != 0 && ROWS.get(it.at).is_some_and(|r| r.name == "Screen") { crate::screen::whole_screen(chosen(&it.looks, "full").is_some()); }
+    SEEN.fetch_add(1, Relaxed);
+    true
+}
+/// How many bytes the menu may have: at most twice the page across and down.
+pub const MOST: u64 = (SIZE.0 * SIZE.1 * 16.0) as u64;
+/// If the menu is open: its width and height, how wide the page is and how much of its left side stays away: the lamp, so that
+/// the scene is seen while it changes. It is drawn into `to` when anything of it has changed.
+pub fn panel(room: (u32, u32), to: Option<*mut u32>) -> Option<[u32; 4]> {
+    static LAST: Mutex<(u32, u32, u32)> = Mutex::new((u32::MAX, 0, 0));
+    if !open() { return None; }
+    let to = to?;
+    let s = (room.1 as f32 * 0.72 / SIZE.1).min(room.0 as f32 * 0.94 / SIZE.0).min(2.0);
+    if s < 0.3 { return None; }
+    let mut it = IT.lock().unwrap();
+    let it = it.get_or_insert_with(|| Launch::new(s));
+    if it.page.s != s || !it.inside {
+        let (looks, at) = if it.inside { (it.looks.clone(), it.at) } else { (crate::looks::text(), 0) };
+        let new = Launch::new(s);
+        *it = Launch { looks, at, inside: true, ..new };
+        SEEN.fetch_add(1, Relaxed);
+    }
+    let now = (SEEN.load(Relaxed), room.0, room.1);
+    let mut last = LAST.lock().unwrap();
+    if *last != now { *last = now; it.draw(); unsafe { std::ptr::copy_nonoverlapping(it.page.dots, to, it.page.w * it.page.h); } }
+    let away = (it.page.w as f32 * 0.37) as u32;
+    Some([it.page.w as u32 - away, it.page.h as u32, it.page.w as u32, away])
+}
+
+fn folder(w: u64) {
+    let (mut path, title) = ([0u16; 1024], wide("The folder of your own copy, with eboot.bin in it"));
+    let some = unsafe { OleInitialize(0); let i = SHBrowseForFolderW(&Browse { owner: w, root: 0, name: path.as_mut_ptr(), title: title.as_ptr(), flags: 0x241, call: 0, with: 0, image: 0 }); let r = i != 0 && SHGetPathFromIDListW(i, path.as_mut_ptr()) != 0; if i != 0 { CoTaskMemFree(i); } r };
+    if !some { return; }
+    let p = String::from_utf16_lossy(&path[..path.iter().position(|c| *c == 0).unwrap_or(0)]);
+    let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+    if !Path::new(&p).join("eboot.bin").is_file() { it.says = ("There is no eboot.bin in that folder.".into(), true); return; }
+    it.says = match std::fs::write("folder.txt", &p) { Ok(()) => { it.folder = p; it.at = PLAY; Default::default() } Err(e) => (format!("folder.txt cannot be written: {e}"), true) };
+}
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? { let e = e?; let t = to.join(e.file_name()); if e.file_type()?.is_dir() { copy(&e.path(), &t)?; } else { std::fs::copy(e.path(), t)?; } }
+    Ok(())
+}
+/// Starts the game as a program of its own; the saves are copied first, and it does not start if that fails.
+fn start() -> Result<std::process::Child, String> {
+    let saves = std::env::var_os("BB_SAVES").map_or(PathBuf::from("play-saves"), PathBuf::from);
+    let t = unsafe { let mut t = [0u16; 8]; GetLocalTime(&mut t); format!("{}-{:02}-{:02}-{:02}{:02}{:02}", t[0], t[1], t[3], t[4], t[5], t[6]) };
+    if saves.is_dir() { copy(&saves, &Path::new("play-saves-kept").join(t)).map_err(|e| format!("The saves could not be copied first: {e}"))?; }
+    std::fs::create_dir_all("logs").map_err(|e| format!("logs: {e}"))?;
+    let _ = std::fs::rename("logs/play.txt", "logs/play-before.txt");
+    let log = std::fs::File::create("logs/play.txt").map_err(|e| format!("logs/play.txt: {e}"))?;
+    let also = log.try_clone().map_err(|e| e.to_string())?;
+    use std::os::windows::process::CommandExt;
+    std::env::current_exe().and_then(|me| std::process::Command::new(me).arg("play").env("BB_SAVES", &saves).stdin(std::process::Stdio::null()).stdout(log).stderr(also).creation_flags(0x0800_0000).spawn()).map_err(|e| format!("It does not start: {e}"))
+}
+fn play(w: u64) {
+    let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+    if it.playing { return; }
+    if !Path::new(it.folder.trim()).join("eboot.bin").is_file() { it.at = FOLDER; it.says = ("First choose the folder of your own copy, with eboot.bin in it.".into(), true); return; }
+    match start() {
+        Err(e) => it.says = (e, true),
+        Ok(mut c) => {
+            (it.playing, it.says) = (true, ("The game is starting. This window comes back when it ends.".into(), false));
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let early = c.try_wait().ok().flatten();
+                if early.is_none() { unsafe { ShowWindow(w, 0) }; }
+                let good = c.wait().is_ok_and(|s| s.success());
+                let log = std::fs::read("logs/play.txt").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let why = log.lines().rev().find(|l| ["STOP", "CRASH", "GAP"].iter().any(|k| l.starts_with(k))).unwrap_or("").to_string();
+                { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); it.playing = false; it.says = if good { Default::default() } else { (format!("It stopped by itself. {why}\nMore in logs\\play.txt"), true) }; }
+                unsafe { PostMessageW(w, ENDED, 0, 0); }
+            });
+        }
+    }
+}
+fn go(w: u64, part: usize) { match part { FOLDER => folder(w), PLAY => play(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
+
+extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
+    let again = || unsafe { InvalidateRect(w, std::ptr::null(), 0); };
+    let point = || { let it = IT.lock().unwrap(); let it = it.as_ref().unwrap(); let (x, y) = ((b & 0xffff) as i16 as f32 / it.page.s, (b >> 16 & 0xffff) as i16 as f32 / it.page.s); (it.part(x, y), x) };
+    match m {
+        0x0f => unsafe {
+            let mut p = [0u64; 10];
+            let dc = BeginPaint(w, &mut p);
+            if let Some(it) = IT.lock().unwrap().as_mut() { it.draw(); BitBlt(dc, 0, 0, it.page.w as i32, it.page.h as i32, it.dc, 0, 0, 0x00cc_0020); }
+            EndPaint(w, &p);
+            0
+        },
+        0x14 => 1,
+        0x200 => { // the mouse goes over a part
+            let (p, _) = point();
+            unsafe { SetCursor(LoadCursorW(0, if p.is_some() { 32649 } else { 32512 })); }
+            let moved = p.is_some_and(|p| { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); std::mem::replace(&mut it.at, p) != p });
+            if moved { again(); }
+            0
+        }
+        0x201 => {
+            let (p, x) = point();
+            if let Some(p) = p {
+                IT.lock().unwrap().as_mut().unwrap().at = p;
+                if p < FOLDER { let b = place(p); IT.lock().unwrap().as_mut().unwrap().step(if x < b[0] + b[2] / 2.0 { -1 } else { 1 }); } else { go(w, p); }
+                again();
+            }
+            0
+        }
+        0x100 => {
+            let at = IT.lock().unwrap().as_ref().unwrap().at;
+            let to = |p: usize| IT.lock().unwrap().as_mut().unwrap().at = p;
+            match a { 0x26 => to(at.saturating_sub(1)), 0x28 => to((at + 1).min(PLAY)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
+            again();
+            0
+        }
+        ENDED => { unsafe { ShowWindow(w, 5); SetForegroundWindow(w); } again(); 0 }
+        2 => { unsafe { PostQuitMessage(0) }; 0 }
+        _ => unsafe { DefWindowProcW(w, m, a, b) },
+    }
+}
+/// The folder all our files are in: the first from the program upwards that holds looks.txt or Play.cmd, else the program's own.
+fn home() {
+    let here = |p: &Path| p.join("looks.txt").is_file() || p.join("Play.cmd").is_file();
+    if here(Path::new(".")) { return; }
+    if let Ok(me) = std::env::current_exe() { let up: Vec<&Path> = me.ancestors().skip(1).take(4).collect(); if let Some(p) = up.iter().find(|p| here(p)).or(up.first()) { let _ = std::env::set_current_dir(p); } }
+}
+pub fn go_on(picture: Option<&str>) -> Result<(), String> {
+    home();
+    if let Some(f) = picture {
+        let mut it = Launch::new(1.6);
+        (it.at, it.folder) = (1, "D:/Games/my own copy".into()); // nobody's real folder in a picture that is shown around
+        it.draw();
+        let dots = unsafe { std::slice::from_raw_parts(it.page.dots, it.page.w * it.page.h) };
+        let rows: Vec<u8> = dots.chunks(it.page.w).flat_map(|r| std::iter::once(0).chain(r.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]))).collect();
+        return std::fs::write(f, crate::draw::png(it.page.w as u32, it.page.h as u32, &rows)).map_err(|e| format!("{f}: {e}"));
+    }
+    unsafe {
+        FreeConsole();
+        SetProcessDpiAwarenessContext(-4);
+        let s = (GetDpiForSystem() as f32 / 96.0).min(GetSystemMetrics(1) as f32 * 0.88 / SIZE.1);
+        *IT.lock().unwrap() = Some(Launch::new(s));
+        let (instance, name) = (GetModuleHandleW(std::ptr::null()), wide("gaslamp-launcher"));
+        let icon = |n: i32| LoadImageW(instance, 1, 1, GetSystemMetrics(n), GetSystemMetrics(n), 0);
+        RegisterClassExW(&Class { size: size_of::<Class>() as u32, style: 0, f: message, more: [0; 2], instance, icon: icon(11), cursor: 0, brush: 0, menu: 0, name: name.as_ptr(), small: icon(49) });
+        const STYLE: u32 = 0x00ca_0000; // a frame that keeps its size
+        let mut r = Rect { left: 0, top: 0, right: (SIZE.0 * s) as i32, bottom: (SIZE.1 * s) as i32 };
+        AdjustWindowRectEx(&mut r, STYLE, 0, 0);
+        let (cx, cy) = (r.right - r.left, r.bottom - r.top);
+        let w = CreateWindowExW(0, name.as_ptr(), wide("Gaslamp").as_ptr(), STYLE, (GetSystemMetrics(0) - cx) / 2, (GetSystemMetrics(1) - cy) / 2, cx, cy, 0, 0, instance, 0);
+        if w == 0 { return Err("Windows gives no window".into()); }
+        ShowWindow(w, 5); SetForegroundWindow(w);
+        let mut m = [0u64; 6];
+        while GetMessageW(&mut m, 0, 0, 0) > 0 { DispatchMessageW(&m); }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_into_the_text() {
+        let t = "# How it looks\nheight=1440     # rows\nupscale=2160    # ours\nfilter=16\nstretch=1\nrays=3          # rays\n# frames=60     # experiment\n# width=3440    # wide\n";
+        let now = |t: &str| ROWS.iter().map(|r| choice(t, r)).collect::<Vec<_>>();
+        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0].map(Some));
+        let a = choose(t, 5, 1);
+        assert!(a.contains("\nframes=60     # experiment\n") && now(&a)[5] == Some(1), "{a}");
+        let a = choose(&a, 0, 0); // without upscaling there are no pictures in between
+        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0].map(Some), "{a}");
+        assert_eq!(now(&choose(&a, 0, 2)), now(t));
+        let a = choose(&choose(t, 4, 1), 0, 3);
+        assert!(value(&a, "width") == Some("5120") && now(&a)[4] == Some(1), "{a}");
+        let a = choose(&choose(t, 1, 0), 2, 2); // fog brings all rays with it, and they take it away again
+        assert_eq!(now(&a)[1..3], [Some(3), Some(2)], "{a}");
+        assert_eq!(now(&choose(&a, 1, 1))[1..3], [Some(1), Some(0)]);
+        assert_eq!(put("height=1440 filter=16 # x\n", "height", Some("2160")), "height=2160 filter=16 # x\n");
+        assert_eq!(now(""), [Some(0); 7]);
+        let a = choose(t, 3, 1);
+        assert!(a.contains("smear=0") && now(&a)[3] == Some(1) && now(&choose(&a, 3, 0)) == now(t), "{a}");
+        assert_eq!(now("height=1800")[0], None);
+        assert_eq!(now(&choose("", 0, 2))[0], Some(2));
+    }
+}

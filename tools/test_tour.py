@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import struct
 import sys
 import tempfile
 import unittest
@@ -56,6 +57,14 @@ class Tour(unittest.TestCase):
         self.assertEqual((self.dir / 'fine/saves/S/a').read_bytes(), b'played')
         self.assertEqual((self.dir / 'save/S/a').read_bytes(), b'first')
 
+    def test_the_hunter_is_moved(self):
+        place = struct.pack('<4f', -195.6, -40.5304, 220.33, 1)
+        new = tour.moved(b'abc' + place + b'xyz', [-195.6, -40.53, 220.33], [1, 2, 3])
+        self.assertEqual(new, b'abc' + struct.pack('<4f', 1, 2, 3, 1) + b'xyz')
+        for bad in (b'abc', place * 2):
+            with self.assertRaises(SystemExit):
+                tour.moved(bad, [-195.6, -40.53, 220.33], [1, 2, 3])
+
     def test_what_is_found_wrong(self):
         for how, says in [('crash', 'crashed'), ('lost', 'never got there'), ('black', 'black'), ('still', 'nothing moved'), ('spoil', 'has changed')]:
             with self.subTest(how):
@@ -95,7 +104,7 @@ class Tour(unittest.TestCase):
         log = 'FILE  opened: /a/one.x after 1.0 s, picture 100\nFILE  opened: /a/two.x after 2.0 s, picture 150\nFILE  opened: /a/one.x after 3.0 s, picture 200\n'
         self.assertEqual([tour.picture_of(log, m) for m in ('one.x', 'one.x#2+30', 'one.x#3', 'no')], [100, 230, None, None])
         self.assertEqual(tour.speed('PACE  1.0 s: picture 130, 30 in a second\nPACE  2.0 s: picture 155, 25 in a second\n', 120), [25])
-        self.assertEqual(len(tour.stops()), 6)
+        self.assertEqual(len(tour.stops()), 7)
 
 
 if __name__ == '__main__':

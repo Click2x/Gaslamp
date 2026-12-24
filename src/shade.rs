@@ -13,11 +13,13 @@ pub struct Ask {
     pub user: u32,
     /// compute: which group numbers (3 bits), how many local numbers; group size
     pub groups: u32, pub locals: u32, pub size: [u32; 3],
+    /// vertex: several programs in one, that make more of each point: 1 a disc (`disc`), from 3 on a strip of up to so many corners (`strip`)
+    pub discs: u32,
     /// vertex: three corners make a rectangle; depth runs from -1
     pub rectangle: bool, pub both_ways: bool,
     /// vertex: it also writes down where each corner went, for `rays`; pixel: its lamps ask with a ray whether they reach the point
     pub record: bool,
-    /// pixel: inputs that are there; for each attribute its settings; for each target the kind of numbers (0 none, 1 fractions, 2 whole, 3 whole with sign)
+    /// vertex: places the pixel program reads that this one does not write; they are filled with 0. pixel: inputs that are there; for each attribute its settings; for each target the kind of numbers (0 none, 1 fractions, 2 whole, 3 whole with sign)
     pub inputs: u32, pub attributes: Vec<u32>, pub targets: [u8; 8], pub depth: bool,
     /// pixel: the targets have more points than the title knows of
     pub big: u8,
@@ -32,7 +34,11 @@ pub static FIRST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 pub struct Shader { pub words: Vec<u32>, #[allow(dead_code)] pub notes: Vec<String> }
 
-struct Make<'a> { /** for each part of a way to a lamp: the instruction, the lamp's scalar, where the part and the point's own place are kept */ ways: Vec<(u32, Reg, [Id; 2])>, /** for each lamp: the instruction that fades it, and those places */ fades: Vec<(u32, [Id; 6])>, /** the point's place on the target */ spot: Option<Id>, b: Build, ask: &'a Ask, s: Vec<Option<Id>>, v: Vec<Option<Id>>, scc: Id, u: Id, f: Id, i: Id, bo: Id, void: Id, long: Id, read: Id, write: Id, /** where a word lies on the card; only if a program counts in memory */ find: Option<Id>, /** the buffer now read is a copy on the card */ near: bool, /** lanes that hold scalars put aside: which there are, and our variables for them */ lanes: std::collections::HashSet<(Reg, Reg)>, asides: std::collections::HashMap<(Reg, Reg), Id>, push: Id, out: Vec<Option<Id>>, colors: Vec<Option<Id>>, depth_out: Option<Id>, inputs: Vec<(u32, bool, Id)>, pictures: Vec<(u32, Id, Id)>, sampler: Option<Id>, notes: Vec<String>, group: Option<Id>, flat_ij: Vec<u16> }
+/// What goes from corners to points: the places a program writes, or the ones it names for reading.
+pub fn passes(code: &[Ins], stage: Stage) -> u32 { code.iter().fold(0, |m, n| match n.what { Do::Export(to @ 32..=63) if stage == Stage::Vertex => m | 1 << (to - 32), Do::Interp(1..) if stage == Stage::Pixel && n.imm < 128 => m | 1 << (n.imm >> 2), _ => m }) }
+/// The places that are then truly read: each may be set to another one, or to a fixed number. Beyond the settings it is the one it names.
+pub fn reads(names: u32, set: &[u32]) -> u32 { (0..32).filter(|k| names >> k & 1 == 1).map(|k| set.get(k as usize).copied().unwrap_or(k)).filter(|a| a >> 5 & 1 == 0).fold(0, |m, a| m | 1 << (a & 31)) }
+struct Make<'a> { /** what one of several programs leaves for the next */ lap: Option<Id>, lap2: Option<Id>, /** which corner of a strip this is, the last one of its triangle, and how many were made */ strip: Option<(Id, Id, Id)>, /** for each part of a way to a lamp: the instruction, the lamp's scalar, where the part and the point's own place are kept */ ways: Vec<(u32, Reg, [Id; 2])>, /** for each lamp: the instruction that fades it, and those places */ fades: Vec<(u32, [Id; 6])>, /** the point's place on the target */ spot: Option<Id>, b: Build, ask: &'a Ask, s: Vec<Option<Id>>, v: Vec<Option<Id>>, scc: Id, u: Id, f: Id, i: Id, bo: Id, void: Id, long: Id, read: Id, write: Id, /** where a word lies on the card; only if a program counts in memory */ find: Option<Id>, /** the buffer now read is a copy on the card */ near: bool, /** lanes that hold scalars put aside: which there are, and our variables for them */ lanes: std::collections::HashSet<(Reg, Reg)>, asides: std::collections::HashMap<(Reg, Reg), Id>, push: Id, out: Vec<Option<Id>>, colors: Vec<Option<Id>>, depth_out: Option<Id>, inputs: Vec<(u32, bool, Id)>, pictures: Vec<(u32, Id, Id)>, sampler: Option<Id>, notes: Vec<String>, group: Option<Id>, flat_ij: Vec<u16> }
 
 type Res<T> = Result<T, String>;
 /// How many times as many points a large picture has, across and down.
@@ -49,8 +55,8 @@ pub fn make(code: &[Ins], which: &[[usize; 2]], ask: &Ask) -> Res<Shader> {
     // and, if corners are written down: where to, the number of the first, how many; for lamps: what rays search, a number that changes, how large a lamp is
     let block = if ask.record { b.block(&[(long, 0), (long, 8), (long, 16), (long, 24), (long, 32), if ask.stage == Stage::Pixel { (f, 40) } else { (u, 40) }, if ask.stage == Stage::Pixel { (f, 44) } else { (u, 44) }], true) } else { b.block(&[(long, 0), (long, 8), (long, 16), (long, 24)], true) };
     let push = b.global(StorageClassPushConstant, block, &[]);
-    let (read, write, find) = memory(&mut b, code.iter().any(|n| matches!(n.what, Do::Buffer(48..=59))));
-    let mut m = Make { ways: vec![], fades: vec![], b, ask, s: vec![None; 128], v: vec![None; 256], scc: 0, u, f, i, bo, void, long, read, write, push, find, near: false, asides: Default::default(), lanes: code.iter().filter(|n| n.what == Do::Vop2(2)).map(|n| (n.dst, n.src[1])).collect(), out: vec![None; 64], colors: vec![None; 8], depth_out: None, spot: None, inputs: vec![], pictures: vec![], sampler: None, notes: vec![], group: None, flat_ij: vec![] };
+    let (read, write, find) = memory(&mut b, code.iter().any(|n| matches!(n.what, Do::Buffer(48..=59) | Do::Share(61 | 62))));
+    let mut m = Make { lap: None, lap2: None, strip: None, ways: vec![], fades: vec![], b, ask, s: vec![None; 128], v: vec![None; 256], scc: 0, u, f, i, bo, void, long, read, write, push, find, near: false, asides: Default::default(), lanes: code.iter().filter(|n| n.what == Do::Vop2(2)).map(|n| (n.dst, n.src[1])).collect(), out: vec![None; 64], colors: vec![None; 8], depth_out: None, spot: None, inputs: vec![], pictures: vec![], sampler: None, notes: vec![], group: None, flat_ij: vec![] };
     for l in &lamps {
         let slot: [Id; 6] = std::array::from_fn(|_| m.b.local(f, None));
         for (k, w) in l.way.iter().enumerate() { m.ways.push((code[*w].place, l.base + k as Reg, [slot[k], slot[k + 3]])); }
@@ -175,6 +181,11 @@ impl Make<'_> {
     fn pushed(&mut self, k: u32) -> Id { let p = self.b.ptr(StorageClassPushConstant, self.long); let k = self.c(k); let push = self.push; let p = self.b.op(AccessChain, p, &[push, k]); self.b.load(self.long, p) }
     /// A word of our own numbers for this program: 16 registers the title set, then one for each need, then further ones.
     fn own(&mut self, k: u32) -> Id {
+        // where programs are merged, the first one's own 16 stand behind those of the main one
+        let k = if self.ask.discs > 0 && k >= 16 { k + 16 } else { k };
+        self.given(k)
+    }
+    fn given(&mut self, k: u32) -> Id {
         let base = self.pushed(if self.ask.stage == Stage::Pixel { 3 } else { 2 });
         let o = self.b.cl(4 * k as u64);
         let at = self.b.op(IAdd, self.long, &[base, o]);
@@ -205,13 +216,49 @@ impl Make<'_> {
 
     // ---- what the registers hold at the start
     fn start(&mut self, vertex: Option<Id>) -> Res<()> {
-        for k in 0..self.ask.user.min(16) { let v = self.own(k); self.set_s(k as Reg, v); }
+        // the first of merged programs finds its lists by its own numbers, not by those of the main one
+        if self.ask.discs > 0 { for k in 0..16 { let v = self.given(16 + k); self.set_s(k as Reg, v); } }
+        else { for k in 0..self.ask.user.min(16) { let v = self.own(k); self.set_s(k as Reg, v); } }
         let all = self.c(u32::MAX);
         self.set_s(EXEC, all); self.set_s(EXEC + 1, all);
         let v3 = self.b.vec(self.u, 3);
         match self.ask.stage {
             Stage::Vertex => {
-                let v = vertex.unwrap(); let p = self.vv(0); self.b.store(p, v);
+                let mut v = vertex.unwrap();
+                if self.ask.discs > 0 {
+                    for k in 0..self.ask.user.min(16) { let v = self.own(k); self.set_s(gcn::SECOND + k as Reg, v); }
+                    let (n, three, twelve) = (self.c(corners(self.ask.discs)), self.c(3), self.c(12));
+                    let corner = self.u2(UMod, v, n);
+                    v = self.u2(UDiv, v, n);
+                    let p = self.vv(253); self.b.store(p, v);
+                    let (t, j) = (self.u2(UDiv, corner, three), self.u2(UMod, corner, three));
+                    if self.ask.discs > 1 {
+                        // each three neighbours of the strip are a triangle; every other one goes round the other way
+                        let (one, two) = (self.c(1), self.c(2));
+                        let odd = self.u2(BitwiseAnd, t, one); let odd = self.any(odd); let not = self.any(j);
+                        let turned = self.u2(ISub, three, j); let turned = self.pick(not, turned, j); let j = self.pick(odd, turned, j);
+                        let zero = self.c(0);
+                        let (corner, last, made) = (self.u2(IAdd, t, j), self.u2(IAdd, t, two), self.b.local(self.u, Some(zero)));
+                        self.strip = Some((corner, last, made));
+                    }
+                    // corner 0 of each triangle is the middle; the others go round the square, three steps to a side
+                    let (zero, one, two) = (self.c(0), self.c(1), self.c(2));
+                    let last = self.b2(IEqual, j, two); let more = self.pick(last, one, zero);
+                    let k = self.u2(IAdd, t, more); let k = self.u2(UMod, k, twelve);
+                    let (side, step) = (self.u2(UDiv, k, three), self.u2(UMod, k, three));
+                    let step = self.b.op(ConvertUToF, self.f, &[step]); let third = self.cf(1.0 / 3.0); let way = self.f2(FMul, step, third);
+                    let (none, full, half) = (self.cf(0.0), self.cf(1.0), self.cf(0.5));
+                    let back = self.f2(FSub, full, way);
+                    let is: [Id; 3] = [zero, one, two].map(|s| self.b2(IEqual, side, s));
+                    let middle = self.b2(IEqual, j, zero);
+                    for (r, [a, b, c, d]) in [(254, [way, full, back, none]), (255, [none, way, full, back])] {
+                        let mut x = d;
+                        for (i, y) in [(2, c), (1, b), (0, a)] { x = self.b.op(Select, self.f, &[is[i], y, x]); }
+                        let x = self.b.op(Select, self.f, &[middle, half, x]);
+                        let x = self.fu(x); let p = self.vv(r); self.b.store(p, x);
+                    }
+                }
+                let p = self.vv(0); self.b.store(p, v);
                 let n = self.b.global(StorageClassInput, self.i, &[&[DecorationBuiltIn, BuiltInInstanceIndex]]);
                 let n = self.b.load(self.i, n); let n = self.iu(n);
                 let p = self.vv(3); self.b.store(p, n);
@@ -257,6 +304,12 @@ impl Make<'_> {
         let position = self.b.global(StorageClassOutput, v4, &[&[DecorationBuiltIn, BuiltInPosition]]);
         let used: Vec<(usize, Id)> = (0..64).filter_map(|k| self.out[k].map(|o| (k, o))).collect();
         let to: Vec<Id> = used.iter().map(|(k, _)| match k { 12 => position, 13..=15 => 0, _ => self.b.global(StorageClassOutput, v4, &[&[DecorationLocation, *k as u32 - 32]]) }).collect();
+        for k in 0..32usize {
+            if self.ask.inputs >> k & 1 == 0 || self.out[32 + k].is_some() { continue; }
+            let (o, zero) = (self.b.global(StorageClassOutput, v4, &[&[DecorationLocation, k as u32]]), self.cf(0.0));
+            let zero = self.b.op(CompositeConstruct, v4, &[zero; 4]);
+            self.b.store(o, zero);
+        }
         let void = self.void;
         if self.ask.rectangle {
             // the fourth corner lies opposite of the first: second + third - first
@@ -429,7 +482,45 @@ impl Make<'_> {
     fn plain(&mut self, n: &Ins, w: [usize; 2]) -> Res<()> {
         match n.what {
             Do::Sopp(0 | 10 | 12..=15 | 19..=22 | 1 | 8) => Ok(()),
-            Do::Sopp(16) => Ok(()),
+            Do::Sopp(16) => {
+                // one more corner of the strip is done
+                if let (Some((_, _, made)), 0x22) = (self.strip, n.imm & 0x3f) {
+                    let e = self.active(); let (one, zero) = (self.c(1), self.c(0));
+                    let was = self.b.load(self.u, made); let more = self.pick(e, one, zero); let now = self.u2(IAdd, was, more);
+                    self.b.store(made, now);
+                }
+                Ok(())
+            }
+            Do::Lap(way) => {
+                let (corner, last, made) = self.strip.ok_or("numbers for a strip outside of one")?;
+                let many = self.ask.discs;
+                let array = |m: &mut Self, corners: bool, n: u32| { let old = if corners { m.lap2 } else { m.lap }; old.unwrap_or_else(|| { let t = m.b.array(m.u, Some(n), None); let a = m.b.local(t, None); if corners { m.lap2 = Some(a) } else { m.lap = Some(a) }; a }) };
+                let (all, room) = if way < 2 { (array(self, false, 64), 64) } else { (array(self, true, 32 * many + 1), 32 * many + 1) };
+                let k = self.c(n.imm);
+                let v = if n.flags & OFFEN != 0 { self.get(n.src[0] + 256, 0) } else { self.c(0) };
+                let far = self.get(n.src[1], n.lit);
+                let by = |k: u32| k.trailing_zeros();
+                let i = match way {
+                    // the console keeps 64 points side by side: from one number to the next it is 4 bytes when written, 256 when read
+                    0 => { let two = self.c(2); self.u2(ShiftRightLogical, k, two) }
+                    1 => { let i = self.u2(IAdd, far, k); let i = self.u2(IAdd, i, v); let e = self.c(8); self.u2(ShiftRightLogical, i, e) }
+                    2 => { let i = self.u2(IAdd, v, k); let two = self.c(2); self.u2(ShiftRightLogical, i, two) }
+                    _ => { let i = self.u2(IAdd, far, k); let s = self.c(by(64 * many)); let i = self.u2(ShiftRightLogical, i, s); let m = self.c(many); let i = self.u2(IMul, i, m); self.u2(IAdd, i, corner) }
+                };
+                let most = self.c(room - 1);
+                let i = self.b.ext(self.u, GUMin, &[i, most]);
+                let p = self.b.ptr(StorageClassFunction, self.u); let p = self.b.op(AccessChain, p, &[all, i]);
+                if way & 1 == 0 {
+                    let new = self.get(n.dst + 256, 0); let e = self.active();
+                    let old = self.b.load(self.u, p); let x = self.pick(e, new, old); self.b.store(p, x);
+                } else {
+                    let mut x = self.b.load(self.u, p);
+                    // a triangle that was not made is nothing: all its corners are 0
+                    if way == 3 { let made = self.b.load(self.u, made); let there = self.b2(ULessThan, last, made); let zero = self.c(0); x = self.pick(there, x, zero); }
+                    self.set_v(n.dst as usize, x);
+                }
+                Ok(())
+            }
             Do::Sop1(0x20 | 0x21) => Ok(()), // the call that fetches vertices, already in its place, and its way back
             Do::Sop1(op) => self.sop1(op, n),
             Do::Sop2(op) => self.sop2(op, n),
@@ -503,6 +594,42 @@ impl Make<'_> {
             Do::Typed(op) => self.typed(op, n, w[0], n.lit & 15, n.lit >> 4 & 7),
             Do::Image(op) => self.image(op, n, w),
             Do::Share(53) if self.ask.stage == Stage::Pixel => self.neighbours(n),
+            // what the first of two programs leaves for the second: 32 words, for this corner alone
+            Do::Share(op @ (13 | 14 | 54 | 55)) if self.ask.discs == 1 && n.flags & 2 == 0 => {
+                let at = self.get(n.src[0] + 256, 0);
+                let array = if let Some(a) = self.lap { a } else { let t = self.b.array(self.u, Some(32), None); let a = self.b.local(t, None); self.lap = Some(a); a };
+                let offs = if op == 13 || op == 54 { vec![n.imm] } else { vec![4 * (n.imm & 255), 4 * (n.imm >> 8)] };
+                for (k, o) in offs.into_iter().enumerate() {
+                    let (o, two, most) = (self.c(o), self.c(2), self.c(31));
+                    let i = self.u2(IAdd, at, o); let i = self.u2(ShiftRightLogical, i, two); let i = self.u2(BitwiseAnd, i, most);
+                    let p = self.b.ptr(StorageClassFunction, self.u); let p = self.b.op(AccessChain, p, &[array, i]);
+                    if op < 50 { let v = self.get(n.src[1 + k] + 256, 0); self.b.store(p, v); } else { let v = self.b.load(self.u, p); self.set_v(n.dst as usize + k, v); }
+                }
+                Ok(())
+            }
+            // one counter for all: a lane takes one off, or adds one, and gets what stood there before; a count of the lanes before it is always none here
+            Do::Share(op @ (61 | 62)) if n.flags & 2 != 0 && crate::ours::small() != 0 => {
+                let find = self.find.ok_or("counting in memory was not foreseen")?;
+                let base = self.get(124, 0);
+                let (k, off) = (self.c(16), self.c((crate::ours::small() as u32).wrapping_add(n.imm)));
+                let base = self.u2(ShiftRightLogical, base, k);
+                let (lo, hi) = (self.u2(IAdd, base, off), self.c((crate::ours::small() >> 32) as u32));
+                let before = self.b.local(self.u, None);
+                let none = self.c(0); self.b.store(before, none);
+                let c = self.active();
+                self.guarded(c, |m| {
+                    let (t, start) = (m.pushed(0), m.pushed(1));
+                    let at = m.b.op(FunctionCall, m.long, &[find, t, start, lo, hi]);
+                    let pu = m.b.ptr(StorageClassPhysicalStorageBuffer, m.u);
+                    let word = m.b.block(&[(m.u, 0)], true); let p = m.b.ptr(StorageClassPhysicalStorageBuffer, word);
+                    let (zero, one) = (m.c(0), m.c(1));
+                    let q = m.b.op(ConvertUToPtr, p, &[at]); let q = m.b.op(AccessChain, pu, &[q, zero]);
+                    let was = m.b.op(if op == 61 { AtomicISub } else { AtomicIAdd }, m.u, &[q, one, zero, one]);
+                    m.b.store(before, was);
+                });
+                let was = self.b.load(self.u, before); self.set_v(n.dst as usize, was);
+                Ok(())
+            }
             Do::Share(op) => Err(format!("shared small memory, {op}")),
             Do::Flat(op) => Err(format!("a flat access, {op}")),
             Do::Sopp(op) => Err(format!("a control operation, {op}")),
@@ -1041,7 +1168,9 @@ impl Make<'_> {
         let sizes: &[u32] = match data { 1 => &[8], 2 => &[16], 3 => &[8, 8], 4 => &[32], 5 => &[16, 16], 6 => &[11, 11, 10], 7 => &[10, 11, 11], 8 => &[2, 10, 10, 10], 9 => &[10, 10, 10, 2], 10 => &[8; 4], 11 => &[32, 32], 12 => &[16; 4], 13 => &[32; 3], 14 => &[32; 4],
             0 => { if !stores { for k in 0..count { let z = self.c(0); self.set_v(n.dst as usize + k, z); } } return Ok(()); } _ => return Err(format!("a buffer of form {data}")) };
         let (lo, hi, inside) = self.place(n, form, need);
-        let choice = |k: usize| form >> (3 * k) & 7;
+        // an instruction that names the form itself takes the parts as they come; the list's own order of them is for the others
+        let own = matches!(n.what, Do::Typed(_));
+        let choice = |k: usize| if own { 4 + k as u32 } else { form >> (3 * k) & 7 };
         let total: u32 = sizes.iter().sum();
         if stores {
             // which of the values becomes which part: the other way round
@@ -1286,6 +1415,44 @@ pub fn whole(read: impl Fn(u64) -> u32, at: u64, call: impl Fn(Reg) -> Option<u6
     Ok(o)
 }
 
+/// The title's soft discs (smoke, mist, glow): for the console each is one point that is divided into twelve triangles round a
+/// middle. The division is always the same, so no special way of the card is needed: for each corner the first program fetches the
+/// point and leaves it in a small memory of its own, and the second one goes on from there with the corner's place on a square.
+pub fn disc(first: Vec<Ins>, second: Vec<Ins>) -> Res<Vec<Ins>> {
+    if first.iter().any(|n| matches!(n.what, Do::Sopp(2 | 4..=9))) { return Err("the first of two programs has jumps".into()); }
+    let mut o: Vec<Ins> = first.into_iter().filter(|n| n.what != Do::Sopp(1)).collect();
+    let from = o.iter().map(|n| n.place).max().unwrap_or(0) + 1;
+    let one = |place, what, dst, src| Ins { place, what, dst, src: [src, 0, 0], at: 0, at2: 0, imm: 0, lit: 0, flags: 0, carry: gcn::VCC };
+    o.extend((0..16).map(|k| one(from + k, Do::Sop1(3), k as Reg, gcn::SECOND + k as Reg)));
+    // across and down on the square, the number of the point in its group and among all
+    o.extend([(0, 256 + 254), (1, 256 + 255), (2, 128), (3, 256 + 253)].into_iter().zip(16..).map(|((d, s), k)| one(from + k, Do::Vop1(1), d, s)));
+    o.extend(second.into_iter().map(|mut n| { n.place += from + 32; n }));
+    Ok(o)
+}
+/// The title's sparks and trails: a point goes through a program that makes a strip of up to so many corners of it, and a third one
+/// hands those on. Here too all run one after the other, for each corner of each triangle.
+pub fn strip(first: Vec<Ins>, second: Vec<Ins>, third: Vec<Ins>) -> Res<Vec<Ins>> {
+    let turn = |c: Vec<Ins>, from: u8, to: u8| -> Res<Vec<Ins>> {
+        if c.iter().rposition(|n| n.what == Do::Sopp(1)) != c.iter().position(|n| n.what == Do::Sopp(1)) { return Err("a program for strips with several ends".into()); }
+        Ok(c.into_iter().map(|mut n| { match n.what { Do::Buffer(12) => n.what = Do::Lap(from), Do::Buffer(28) => n.what = Do::Lap(to), Do::Sopp(1) => n.what = Do::Sopp(0), _ => {} } n }).collect())
+    };
+    let first = turn(first, 1, 0)?;
+    if first.iter().any(|n| matches!(n.what, Do::Sopp(2 | 4..=9))) { return Err("the first of three programs has jumps".into()); }
+    let mut o = first;
+    let one = |place, what, dst, src| Ins { place, what, dst, src: [src, 0, 0], at: 0, at2: 0, imm: 0, lit: 0, flags: 0, carry: gcn::VCC };
+    let from = o.iter().map(|n| n.place).max().unwrap_or(0) + 1;
+    o.extend((0..16).map(|k| one(from + k, Do::Sop1(3), k as Reg, gcn::SECOND + k as Reg)));
+    o.extend((0..8).map(|k| one(from + 16 + k, Do::Vop1(1), k as Reg, 128)));
+    o.extend(turn(second, 1, 2)?.into_iter().map(|mut n| { n.place += from + 32; n }));
+    let from = o.iter().map(|n| n.place).max().unwrap_or(0) + 1;
+    o.push(one(from, Do::Sop1(3), 2, 128));
+    // where the console keeps the corners does not matter here
+    o.extend(turn(third, 3, 3)?.into_iter().filter(|n| !matches!(n.what, Do::Smrd(_))).map(|mut n| { n.place += from + 1; n }));
+    Ok(o)
+}
+/// How many corners are drawn for each point.
+pub fn corners(discs: u32) -> u32 { match discs { 0 => 1, 1 => 36, n => 3 * (n - 2) } }
+
 /// Translates programs kept earlier (vs_, ps_, cs_ .bin), for a check without the title: their words go beside them as .spv.
 pub fn offline(folder: &str) -> Res<()> {
     let (mut good, mut bad) = (0, 0);
@@ -1299,7 +1466,7 @@ pub fn offline(folder: &str) -> Res<()> {
             // all kinds of pictures and numbers a program may meet; an array program may refuse some
             for (v, (ty, numbers)) in [(9, 0), (9, 1), (9, 2), (8, 0), (10, 0), (11, 0), (12, 0), (13, 0)].into_iter().enumerate() {
                 let (rectangle, both_ways) = (v == 1, v == 1);
-                let ask = Ask { stage, user: 16, groups: 1, locals: 0, size: [64, 1, 1], rectangle, both_ways, record: false, inputs: 0x302, attributes: (0..8).collect(), targets: [1, 0, 0, 0, 0, 0, 0, 0], depth: false, big: 0, forms: needs.iter().map(|n| if n.kind == Use::Buffer { 0x7_7fac } else { ty | numbers << 4 }).collect() };
+                let ask = Ask { stage, user: 16, groups: 1, locals: 0, size: [64, 1, 1], discs: 0, rectangle, both_ways, record: false, inputs: 0x302, attributes: (0..8).collect(), targets: [1, 0, 0, 0, 0, 0, 0, 0], depth: false, big: 0, forms: needs.iter().map(|n| if n.kind == Use::Buffer { 0x7_7fac } else { ty | numbers << 4 }).collect() };
                 let s = make(&code, &which, &ask)?;
                 std::fs::write(path.with_extension(format!("{v}.spv")), s.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
             }
@@ -1309,4 +1476,40 @@ pub fn offline(folder: &str) -> Res<()> {
     }
     println!("{}  {good} programs translated, {bad} not", if bad == 0 { "PASS" } else { "STOP" });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn read(w: &[u32]) -> Vec<Ins> { gcn::read(|i| w.get(i as usize).copied().unwrap_or(0xbf81_0000)).unwrap() }
+    /// Three programs become one: what they leave for each other goes from hand to hand, and only the last end stays.
+    #[test]
+    fn three_programs_in_one() {
+        let (store, load, end) = ([0xe070_4000, 0x8000_0100], [0xe030_4000, 0x8003_0100], 0xbf81_0000);
+        let a = read(&[store[0], store[1], end]);
+        let b = read(&[load[0], load[1], store[0], store[1], 0xbf90_0022, end]);
+        let c = read(&[load[0], load[1], end]);
+        let o = strip(a, b, c).unwrap();
+        let laps: Vec<u8> = o.iter().filter_map(|n| if let Do::Lap(k) = n.what { Some(k) } else { None }).collect();
+        assert_eq!(laps, [0, 1, 2, 3]);
+        assert!(o.windows(2).all(|w| w[0].place < w[1].place), "places must go up");
+        assert!(o.iter().any(|n| n.what == Do::Sopp(16) && n.imm & 0x3f == 0x22));
+        assert!(strip(read(&[0xbf82_0000, end]), read(&[end]), read(&[end])).is_err(), "jumps in the first are not known");
+    }
+    /// The list's own order of its parts holds for reads that take their form from the list, not for those that name it.
+    #[test]
+    fn whose_order_of_parts() {
+        let words = |code: [u32; 3], order: u32| {
+            let code = read(&code);
+            let (needs, which, _) = gcn::needs(&code);
+            let ask = Ask { stage: Stage::Compute, user: 16, groups: 1, locals: 0, size: [64, 1, 1], discs: 0, rectangle: false, both_ways: false, record: false, inputs: 0, attributes: vec![], targets: [0; 8], depth: false, big: 0, forms: vec![order | 7 << 12 | 14 << 15; needs.len()] };
+            make(&code, &which, &ask).unwrap().words
+        };
+        // four numbers: named by the instruction (dfmt 14, nfmt 7), then by the list
+        let (named, listed) = ([0xebf3_2000, 0x8001_0100, 0xbf81_0000], [0xe00c_2000, 0x8001_0100, 0xbf81_0000]);
+        assert!(words(named, 0o1004) == words(named, 0o7654));
+        assert!(words(listed, 0o1004) != words(listed, 0o7654));
+    }
+    #[test]
+    fn corners_for_each_point() { assert_eq!([0, 1, 4, 8].map(corners), [1, 36, 6, 18]); }
 }

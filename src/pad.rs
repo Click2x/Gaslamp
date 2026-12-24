@@ -119,6 +119,11 @@ pub fn still() { shake_all([0, 0]); }
 fn shake_all(v: [u16; 2]) { if let Ok(s) = SLOT.lock() { if let Some((Some(n), _)) = *s { unsafe { XInputSetState(n, &v) }; } } }
 
 fn read() -> (u32, [u8; 4], [u8; 2]) {
+    let r = hands();
+    // both sticks pressed: our own menu, which then keeps everything for itself
+    if crate::launch::buttons(r.0) { (0, [128; 4], [0; 2]) } else { r }
+}
+fn hands() -> (u32, [u8; 4], [u8; 2]) {
     let (mut b, mut s) = planned(crate::ours::world().began.elapsed().as_secs_f32(), crate::video::shown());
     let mut p = [0u8; 2];
     let w = WINDOW.load(Ordering::Relaxed);

@@ -13,7 +13,7 @@ pub const MANY: usize = 32;
 
 /// The numbers the program is given, in this order.
 #[repr(C)]
-pub struct Given { pub color: u32, pub depth: u32, pub moved: u32, pub before: u32, pub keep: u32, pub out: u32, pub sampler: u32, pub fresh: f32, pub shift: [f32; 2], pub from: [f32; 2], pub to: [f32; 2], pub title: [f32; MANY], /** only for `program(true)`: where the motion goes */ pub flow: u32 }
+pub struct Given { pub color: u32, pub depth: u32, pub moved: u32, pub before: u32, pub keep: u32, pub out: u32, pub sampler: u32, pub fresh: f32, pub shift: [f32; 2], pub from: [f32; 2], pub to: [f32; 2], pub title: [f32; MANY], /** only for `program(true)`: where the motion goes */ pub flow: u32, /** how far away what was seen lay one picture ago, and where this picture's goes */ pub far_before: u32, pub far_now: u32 }
 
 /// The title's matrix (from its eighth number on) carries a point of the last picture into this one, or this one's into the next:
 /// for a blur both are as good. We ask where a point was, so it is turned round. Seen in fast turns: the title's own direction put
@@ -83,6 +83,7 @@ pub fn program(flow: bool) -> Vec<u32> {
     let mid = (here + shift).floor();
     let last = (from - 1.0).to_whole();
     let zero = p.whole(0);
+    let (mut across, mut down) = (None::<V>, None::<V>);
     let (mut sum, mut weight, mut mean, mut square, mut low, mut high, mut near) = (None::<V>, None::<V>, None::<V>, None::<V>, None::<V>, None::<V>, None::<V>);
 
     fn put<'a>(s: &mut Option<V<'a>>, v: V<'a>, f: impl Fn(V<'a>, V<'a>) -> V<'a>) { *s = Some(match *s { Some(s) => f(s, v), None => v }); }
@@ -96,6 +97,7 @@ pub fn program(flow: bool) -> Vec<u32> {
         put(&mut sum, c * w, |a, b| a + b); put(&mut weight, w, |a, b| a + b);
         put(&mut mean, c, |a, b| a + b); put(&mut square, c * c, |a, b| a + b);
         put(&mut low, c, |a, b| a.min(b)); put(&mut high, c, |a, b| a.max(b));
+        put(&mut across, c.at(0) * x as f32, |a, b| a + b); put(&mut down, c.at(0) * y as f32, |a, b| a + b);
         put(&mut near, p.fetch(depth, at).at(0), |a, b| a.min(b));
     } }
     let (sum, weight, mean, square, low, high, near) = (sum.unwrap(), weight.unwrap(), mean.unwrap() / 9.0, square.unwrap() / 9.0, low.unwrap(), high.unwrap(), near.unwrap());
@@ -122,14 +124,16 @@ pub fn program(flow: bool) -> Vec<u32> {
     let turn = p.two(0.5, -0.5);
     let still = p.two(0.0, 0.0);
     fn light<'a>(p: &'a Pen, c: V<'a>) -> V<'a> { c.dot(p.all(&[p.num(0.25), p.num(0.5), p.num(0.25), p.num(0.0)])) }
-    let (mut by_own, mut by_camera, mut by_none) = (None::<V>, None::<V>, None::<V>);
+    let (mut by_own, mut by_camera, mut by_none, mut lit_was, mut lit) = (None::<V>, None::<V>, None::<V>, None::<V>, None::<V>);
     // two rings of six around the point; smaller ones leave ragged edges
     let around = |far: f32, turned: f32| (0..6).map(move |k| { let a = (k as f32 + turned) * std::f32::consts::FRAC_PI_3; (far * a.cos(), far * a.sin()) });
-    for (x, y) in [(0.0, 0.0)].into_iter().chain(around(10.0, 0.2)).chain(around(24.0, 0.7)) {
+    for (k, (x, y)) in [(0.0, 0.0)].into_iter().chain(around(10.0, 0.2)).chain(around(24.0, 0.7)).enumerate() {
         let by = p.two(x, y) / 2160.0 * to.at(1) / to;
         let new = light(p, p.sample(color, linear, place + shift / from + by));
-        for (sum, way) in [(&mut by_own, own), (&mut by_camera, camera), (&mut by_none, still)] {
-            put(sum, (light(p, p.sample(before, linear, place + by + way * turn)) - new).abs(), |a, b| a + b);
+        for (n, (sum, way)) in [(&mut by_own, own), (&mut by_camera, camera), (&mut by_none, still)].into_iter().enumerate() {
+            let old = light(p, p.sample(before, linear, place + by + way * turn));
+            put(sum, (old - new).abs(), |a, b| a + b);
+            if n == 1 && k < 7 { put(&mut lit_was, old, |a, b| a + b); put(&mut lit, new, |a, b| a + b); }
         }
     }
     let (by_own, by_camera, by_none) = (by_own.unwrap(), by_camera.unwrap(), by_none.unwrap());
@@ -143,6 +147,17 @@ pub fn program(flow: bool) -> Vec<u32> {
     let match_ = ((p.num(0.6) - other.choose(least, by_camera) / 13.0 / lively) / 0.4).clamp(p.num(0.0), p.num(1.0));
     let way = camera.mix(own, alone) * turn;
     let was = place + way;
+    // something else may have stood there: the hunter, say, who then went on. Its distance tells, against the one this point had by the camera
+    // alone, or keeps when it goes along with the camera. Without this, what moves leaves see-through copies of itself behind
+    let spot = was * to;
+    let edge = (to - 1.0).to_whole();
+    let mut off_far: Option<V> = None;
+    for (x, y) in [(0.0, 0.0), (-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0)] {
+        let f = p.fetch(p.given(15 + MANY as u32), (spot + p.two(x, y)).to_whole().max(p.all(&[zero, zero])).min(edge)).at(0);
+        let (a, b) = ((f - w).abs() / w, (f - away).abs() / away);
+        put(&mut off_far, a.min(a.mix(b, alone)), |a, b| a.min(b));
+    }
+    let same = p.num(1.0) - ((off_far.unwrap() - 0.04) / 0.06).clamp(p.num(0.0), p.num(1.0));
 
     // the picture kept so far, there: Catmull and Rom's cubic from nine mixed looks
     let q = was * to;
@@ -170,9 +185,20 @@ pub fn program(flow: bool) -> Vec<u32> {
     let off = (off.at(0) + off.at(1) + off.at(2)) / (spread.at(0) + 0.02);
     // how much it counts: as many pictures as are in it, fewer where it did not fit or something moves by itself
     let inside = p.num(0.0).less(was.at(0)).and(was.at(0).less(one)).and(p.num(0.0).less(was.at(1))).and(was.at(1).less(one)).and(fresh.less(p.num(0.5)));
-    let most = p.num(14.0).mix(match_ * 3.0, alone);
-    let much = inside.choose((much * 16.0).min(most) * (one / (one + off * 0.5)), p.num(0.0));
+    // a shadow that goes over the ground: all around is darker or brighter than it was, so less of the old counts
+    let (lit_was, lit) = (lit_was.unwrap() / 7.0, lit.unwrap() / 7.0);
+    let changed = (((lit_was - lit).abs() / (lit + 0.01) - 0.06) / 0.14).clamp(p.num(0.0), one);
+    let most = p.num(14.0).mix(p.num(3.0), changed).mix(match_ * 3.0, alone);
+    let much = inside.choose((much * 16.0).min(most) * (one / (one + off * 0.5)) * same, p.num(0.0));
     let weight = weight.clamp(p.num(0.0), one);
+    // where hardly anything old counts, in fast turns above all, one picture alone shows its edges as steps: there the mean along the edge is taken
+    let (gx, gy) = (across.unwrap(), down.unwrap());
+    let steep = (gx * gx + gy * gy).sqrt();
+    let along = p.all(&[-gy, gx]) / steep.max(p.num(1e-4)) / from;
+    let mut line: Option<V> = None;
+    for k in [-1.5, -0.5, 0.5, 1.5] { put(&mut line, split(p, p.sample(color, linear, place + shift / from + along * k)), |a, b| a + b); }
+    let edge = ((steep / (mean.at(0) + 0.03) - 0.5) / 1.5).clamp(p.num(0.0), one);
+    let now = now.mix(line.unwrap() / 4.0, edge * (one - much / 3.0).clamp(p.num(0.0), one));
     let total = much + weight;
     let new = fits.mix(now, weight / total.max(p.num(1e-4)));
     // what is shown gets back the bite that mixing takes: away from the mean around it, but never beyond what is there. The kept picture stays as it is
@@ -180,6 +206,7 @@ pub fn program(flow: bool) -> Vec<u32> {
     let (new, sharp) = (join(p, new).clamp(p.num(0.0), one), join(p, sharp).clamp(p.num(0.0), one));
     p.write(keep, me, p.all(&[new, total.min(p.num(16.0)) / 16.0]));
     p.write(out, me, p.all(&[sharp, one]));
+    p.write(p.given(16 + MANY as u32), me, p.all(&[away, away, away, one]));
     if flow { p.write(p.given(14 + MANY as u32), me, p.all(&[way, away, alone])); }
     }
     pen.done()

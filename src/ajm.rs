@@ -22,7 +22,7 @@ pub fn shape(c: [u8; 4]) -> Option<Shape> {
 }
 
 #[derive(Default, Clone)]
-struct Stream { shape: Option<Shape>, channels: u32, total: u32, skip: u32, made: u64, cut: u32 }
+struct Stream { shape: Option<Shape>, total: u32, skip: u32, made: u64, cut: u32, /** since the start, for `busy` */ jobs: u64, read: u64, given: u64, rounds: u32, last: (u64, u64, u64, u32, u32) }
 static STREAMS: Mutex<(u32, Option<HashMap<u32, Stream>>)> = Mutex::new((0, None));
 
 impl Stream {
@@ -30,7 +30,9 @@ impl Stream {
     /// Goes through whole blocks while there is room for what they give. Returns bytes read, bytes made, pieces done.
     fn run(&mut self, input: &[u8], out: &mut [u8], many: bool) -> (u32, u32, u32) {
         let Some(s) = self.shape else { return (0, 0, 0) };
-        let one = (self.channels * 2) as usize;
+        // the sound says how many channels it has; the title makes its decoders for two, also for sounds with one. Counted as two,
+        // a piece never fits, nothing is ever given, and the title asks again for good while it holds a lock
+        let one = (s.channels * 2) as usize;
         let (mut read, mut made, mut pieces) = (0, 0, 0);
         while read + s.block as usize <= input.len() {
             let whole = s.samples * s.parts;
@@ -41,7 +43,7 @@ impl Stream {
             out[made..made + give as usize * one].fill(0);
             read += s.block as usize; made += give as usize * one; pieces += s.parts;
             self.cut -= cut; self.made += give as u64;
-            if self.total != 0 && self.made == self.total as u64 { self.reset(); break; } // the sound is over: from the start again
+            if self.total != 0 && self.made == self.total as u64 { self.reset(); self.rounds += 1; break; } // the sound is over: from the start again
             if !many { break; }
         }
         (read as u32, made as u32, pieces)
@@ -83,6 +85,7 @@ fn work(j: &Job, s: &mut Stream) {
     } else {
         let room: &mut [u8] = if j.out == 0 || j.out_size == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(j.out as *mut u8, j.out_size as usize) } };
         let (read, made, pieces) = s.run(input, room, j.flags & 0x1000 != 0);
+        s.jobs += 1; s.read += read as u64; s.given += made as u64; s.last = (j.flags, j.input_size, j.out_size, read, made);
         if j.flags >> 47 & 1 != 0 { say.extend(read.to_le_bytes()); say.extend(made.to_le_bytes()); say.extend(s.made.to_le_bytes()); }
         if j.flags & 0x800 != 0 {
             let x = s.shape.unwrap_or(Shape { block: 0, parts: 0, samples: 0, channels: 0, rate: 0 });
@@ -117,6 +120,14 @@ pub extern "sysv64" fn batch_wait(_with: u32, _batch: u32, _ms: u32, _wrong: u64
 pub extern "sysv64" fn batch_cancel(_with: u32, _batch: u32) -> i32 { 0 }
 pub extern "sysv64" fn error_dump(_batch: u64, _wrong: u64) -> i32 { println!("NOTE  the title reports a wrong batch of sound jobs"); 0 }
 
+/// The streams that did the most so far, for a run that is stuck.
+pub fn busy() {
+    let Ok(all) = STREAMS.try_lock() else { println!("SOUND the decoder itself is at work"); return };
+    let mut l: Vec<_> = all.1.iter().flatten().collect();
+    l.sort_by_key(|(_, s)| std::cmp::Reverse(s.jobs));
+    for (k, s) in l.iter().take(3) { println!("SOUND stream {k:x}: {} jobs, {} KB read, {} KB given, {} times to its end, {} of {} samples, the last job (flags, room in, room out, read, given) {:x?}, {:?}", s.jobs, s.read >> 10, s.given >> 10, s.rounds, s.made, s.total, s.last, s.shape); }
+}
+
 pub extern "sysv64" fn initialize(_room: i64, out: *mut u32) -> i32 { note("compressed sound is counted right, but it is silent for now"); unsafe { *out = 1 }; 0 }
 pub extern "sysv64" fn finalize(_with: u32) -> i32 { 0 }
 pub extern "sysv64" fn module(_with: u32, codec: u32, _room: i64) -> i32 { if codec == AT9 { 0 } else { println!("NOTE  a sound decoder that is not written: {codec}"); BAD } }
@@ -127,7 +138,7 @@ pub extern "sysv64" fn create(_with: u32, codec: u32, flags: u64, out: *mut u32)
     let mut all = STREAMS.lock().unwrap();
     let streams = all.1.get_or_insert_default();
     let Some(n) = (1..0x4000).map(|n| codec << 14 | n).find(|n| !streams.contains_key(n)) else { return BAD };
-    streams.insert(n, Stream { channels: (flags >> 3 & 15) as u32, ..Default::default() });
+    streams.insert(n, Stream::default());
     unsafe { *out = n };
     0
 }
@@ -142,6 +153,14 @@ mod tests {
         let v: u32 = 0xfe << 24 | 7 << 20 | 2 << 17 | 191 << 5 | 2 << 3;
         assert_eq!(shape(v.to_be_bytes()), Some(Shape { block: 768, parts: 4, samples: 256, channels: 2, rate: 48000 }));
         assert_eq!((shape([0; 4]), shape((v | 1 << 16).to_be_bytes()), shape((v | 7 << 17).to_be_bytes())), (None, None, None));
+    }
+    #[test]
+    fn a_sound_with_one_channel_fits_its_room() {
+        let mut s = Stream { shape: shape((0xfeu32 << 24 | 7 << 20 | 39 << 5 | 2 << 3).to_be_bytes()), total: 31744, skip: 256, ..Default::default() };
+        s.reset();
+        let mut out = [1u8; 2048];
+        assert_eq!(s.run(&[1; 320], &mut out, true), (160, 1536, 4));
+        assert_eq!(s.run(&[1; 320], &mut out, true), (160, 2048, 4));
     }
     #[test]
     fn a_batch_counts_right() {

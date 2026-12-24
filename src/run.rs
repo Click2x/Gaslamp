@@ -118,7 +118,10 @@ pub fn go(l: Linked, slot: u32, folder: &std::path::Path, seconds: Option<u64>, 
         unsafe { TerminateProcess(GetCurrentProcess(), 4); }
     }); }
     // BB_PACE=1: how many pictures were shown, once a second
-    if std::env::var_os("BB_PACE").is_some() { std::thread::spawn(|| { let mut last = 0; let mut was = crate::gpu::so_far(); loop { std::thread::sleep(Duration::from_secs(1)); let n = crate::video::shown(); println!("PACE  {:.1} s: picture {n}, {} in a second", WORLD.get().unwrap().began.elapsed().as_secs_f32(), n - last); last = n;
+    if std::env::var_os("BB_PACE").is_some() { std::thread::spawn(|| { let (mut last, mut still) = (0, 0); let mut was = crate::gpu::so_far(); loop { std::thread::sleep(Duration::from_secs(1)); let n = crate::video::shown(); println!("PACE  {:.1} s: picture {n}, {} in a second", WORLD.get().unwrap().began.elapsed().as_secs_f32(), n - last);
+        // stuck: where everything stands, a few times, to tell what is busy from what waits for good
+        still = if n == last && n > 0 { still + 1 } else { 0 }; last = n;
+        if (3..6).contains(&still) { println!("STILL no picture for {still} seconds"); where_all(); crate::ajm::busy(); }
         let now = crate::gpu::so_far(); println!("PACE  of it: {}", now.iter().filter_map(|(k, v)| { let d = v - was.get(k).unwrap_or(&0); (d > 0).then(|| format!("{k} {d}")) }).collect::<Vec<_>>().join(", ")); was = now; } }); }
     if let Some(seconds) = seconds { std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(seconds * 1000 - 600.min(seconds * 500)));
