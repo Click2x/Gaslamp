@@ -74,7 +74,7 @@ struct Up {
 /// A picture in between, and the place of the title's that follows it.
 struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ waits: bool, /** the window has it */ given: bool }
 /// Menus are drawn onto a picture of their own; the scene below stays as it is. Newest last in each pair.
-struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64 }
+struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64 }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
 struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
@@ -1363,10 +1363,10 @@ impl State {
         let new = !self.up.layer.as_ref().is_some_and(|l| (self.pics[l.pic].width, self.pics[l.pic].height) == (w, h));
         if new {
             let mut pic = |f: u32| self.new_pic(OURS, w, h, 1, 1, 1, f, None, w, 0, MOST);
-            let (a, tint, scenes, flows) = (pic(LAYER)?, pic(TINT)?, [pic(FORMAT_R8G8B8A8_UNORM)?, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]);
-            let (over, halfway) = (crate::rays::pipe(&self.g, &crate::between::over())?, crate::rays::pipe(&self.g, &crate::between::halfway())?);
-            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint].into_iter().chain(l.scenes).chain(l.flows) { self.gone.push((k, self.frame)); } }
-            self.up.layer = Some(Layer { open: None, pic: a, tint, scenes, flows, good: false, over, halfway });
+            let (a, calm, tint, scenes, flows) = (pic(LAYER)?, pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(TINT)?, [pic(FORMAT_R8G8B8A8_UNORM)?, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]);
+            let (over, halfway, steady) = (crate::rays::pipe(&self.g, &crate::between::over())?, crate::rays::pipe(&self.g, &crate::between::halfway())?, crate::rays::pipe(&self.g, &crate::between::steady())?);
+            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint, l.calm].into_iter().chain(l.scenes).chain(l.flows) { self.gone.push((k, self.frame)); } }
+            self.up.layer = Some(Layer { open: None, pic: a, tint, scenes, flows, calm, good: false, over, halfway, steady });
             println!("      pictures in between: the layer for menus is ready");
         }
         let l = self.up.layer.as_mut().unwrap();
@@ -1386,15 +1386,17 @@ impl State {
     fn lay(&mut self, between: bool) -> Res<()> {
         let l = self.up.layer.as_mut().unwrap();
         let Some(q) = l.open else { return Ok(()) };
-        let (pic, tint, scenes, flows, pipe) = (l.pic, l.tint, l.scenes, l.flows, if between { l.halfway } else { l.over });
+        let (pic, tint, scenes, flows, calm, steady, pipe) = (l.pic, l.tint, l.scenes, l.flows, l.calm, l.steady, if between { l.halfway } else { l.over });
         self.close();
         self.g.begin()?;
         let [w, h] = crate::looks::screen(MOST);
         let (now, layer, tint, out) = (self.look(scenes[1], false)?, self.look(pic, false)?, self.look(tint, false)?, self.look(q, true)?);
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| if between { "between: the scene halfway".into() } else { "between: menus over the scene".into() }); }
         if between {
+            let given = crate::between::Steady { flow: self.look(flows[1], false)?, out: self.look(calm, true)?, size: [w as f32, h as f32] };
+            crate::rays::run(&mut self.g, steady, &given, (w, h))?;
             let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
-            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(flows[1], false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint };
+            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(calm, false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint };
             crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
         } else {
             crate::rays::run(&mut self.g, pipe, &crate::between::Over { now, layer, out, tint }, (w, h))?;
@@ -1973,10 +1975,10 @@ impl State {
         self.save(p, &file)?;
         if let Some(b) = self.up.between.iter().find(|b| b.at == a && (b.waits || b.given)).map(|b| b.pic) { let folder = format!("{folder}/between"); let _ = std::fs::create_dir_all(&folder); self.save(b, &format!("{folder}/{n:05}.png"))?; }
         // BB_FLOW=1: also what ours is made from, as plain bytes: the last two scenes, and motion with distance (four half-size floats)
-        if let (Some((scenes, flows)), true) = (self.up.layer.as_ref().map(|l| (l.scenes, l.flows)), std::env::var_os("BB_FLOW").is_some()) {
+        if let (Some((scenes, flows, calm)), true) = (self.up.layer.as_ref().map(|l| (l.scenes, l.flows, l.calm)), std::env::var_os("BB_FLOW").is_some()) {
             let folder = format!("{folder}/flow"); let _ = std::fs::create_dir_all(&folder);
             let _ = std::fs::write(format!("{folder}/{n:05}-title.raw"), self.up.title.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-            for (k, p) in [("scene-before", scenes[0]), ("scene", scenes[1]), ("flow-before", flows[0]), ("flow", flows[1])] { self.save(p, &format!("{folder}/{n:05}-{k}.raw"))?; }
+            for (k, p) in [("scene-before", scenes[0]), ("scene", scenes[1]), ("flow-before", flows[0]), ("flow", flows[1]), ("flow-calm", calm)] { self.save(p, &format!("{folder}/{n:05}-{k}.raw"))?; }
         }
         // and as our own stretch put it into the window
         if let (Some((q, _)), true) = (self.stretches.2, self.stretches.1 > 26) { let folder = format!("{folder}/window"); let _ = std::fs::create_dir_all(&folder); self.save(q, &format!("{folder}/{n:05}.png"))?; }

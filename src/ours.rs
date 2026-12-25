@@ -95,7 +95,7 @@ fn clock(id: i32, out: *mut t::Time) -> i32 {
 extern "sysv64" fn clock_get(id: i32, out: *mut t::Time) -> i32 { posix(clock(id, out)) }
 extern "sysv64" fn k_clock_get(id: i32, out: *mut t::Time) -> i32 { sce(clock(id, out)) }
 extern "sysv64" fn time_of_day(out: *mut t::Time) -> i32 { clock(0, out); unsafe { (*out).rest /= 1000 }; 0 }
-extern "sysv64" fn time_zone(out: *mut [i32; 2]) -> i32 { note("the time zone is given as UTC"); unsafe { *out = [0, 0] }; 0 }
+extern "sysv64" fn time_zone(out: *mut [i32; 2]) -> i32 { let (west, summer) = crate::services::zone(); unsafe { *out = [west, summer as i32] }; 0 }
 extern "sysv64" fn ticks() -> u64 { let more = passed().saturating_sub(world().began.elapsed()); unsafe { std::arch::x86_64::_rdtsc() + more.as_micros() as u64 * 3600 } } // near enough: only a run with BB_FAST adds anything
 extern "sysv64" fn sleep(s: u32) -> i32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
 extern "sysv64" fn usleep(us: u32) -> i32 { std::thread::sleep(Duration::from_micros(us as u64) / pace()); 0 }

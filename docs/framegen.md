@@ -28,12 +28,13 @@ If a draw needs the scene itself (a blur behind a menu, another way of mixing), 
 - The upscaling also writes down where each point was one picture ago, and how far away it is.
 - For what stands still in the world that follows from the two cameras (`upscale::between`). The title keeps a matrix for its own blur too, but a rounded one; it serves as a check, and where the cameras are not known.
 - For what moves by itself (the hunter) the title's own numbers are often far off, above all for cloth and while turning. So three motions are compared for each point: the title's, the camera's and none. For each, 13 points of the new picture are held against the old one; the camera's stays unless another fits clearly better.
+- Single points of the hunter choose wrongly between the camera's motion and none: flecks. For the picture in between each point is held against twelve on two rings around it, as far as they are on the same thing, and goes with most of them (`steady`). The upscaling keeps its own choice.
 - At an edge the motion is that of the nearest thing around the point, and never a mixture: nothing moves the way a mixture says.
 - For each point of our picture we look for the thing that passes there halfway: motions from eleven places around are tried, and from half the ground's own way to both sides (in a fast turn that is how far off a near thing is); of those that lead there the nearest thing wins.
 - Its colour is mixed from both pictures. Where something stood in front of it in the old one, only the new one counts. Where the new one has nothing that leads there, the old one goes on as it went. Where both differ much, only the new one is used, so that there are no double lines.
 - What leaves the picture lies beyond the edge of the new one already: there only the old one counts.
 - The layer goes over it, and the title's own last pass (brightness curves) runs once more for ours.
-- After a jump of the camera (three of five places move by more than a quarter of the picture), and while there is no scene, there is none in between.
+- After a jump of the camera (three of five places move by more than a quarter of the picture), and while there is no scene, there is none in between. When the camera goes through a board or a shelf, which then fills the view for a picture a hand from the eye, or 8 of 20 places move by more than a quarter of the picture, ours repeats the last one.
 
 ## Even steps
 
@@ -56,7 +57,7 @@ RTX 3090, `height=1440 upscale=2160 filter=16 stretch=1 rays=3 frames=60`, in a 
 - The Vulkan checker had nothing to say, one run of the walk. The original look is unchanged.
 - Bars and menus: sharp, the same as in the title's own picture.
 - Walking: the room is clean; the hunter's edges can be flecked when one of ours is held still and enlarged.
-- Fast turns: much better since the movement comes from the cameras, the hunter and the room are whole. A bottle close to the camera that was torn in two is whole since 25 December. Still wrong: ragged edges around the hunter, above all flecks on the cape. The streaks at the edges of the picture are gone but for some on the cape. This is why it is not in the settings meant for playing.
+- Fast turns: much better since the movement comes from the cameras, the hunter and the room are whole. A bottle close to the camera that was torn in two is whole since 25 December. Flecks on the cape are fewer since the points agree with each other: in one captured picture the part of the cape for which nothing was found went from 12.4 to 6.3 %. Still wrong: ragged edges around the hunter, some flecks and streaks low on the cape. This is why it is not in the settings meant for playing.
 - In the menu some pictures get none in between, because a draw there needs the scene itself.
 
 ## Known limits

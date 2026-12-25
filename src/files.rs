@@ -51,9 +51,12 @@ fn find_to_change(path: *const u8) -> Result<PathBuf, i32> {
     let (p, save) = (text(path), SAVE.lock().unwrap().clone());
     let r = save.filter(|s| s.1).and_then(|s| real(&s.0, "/savedata0", &p).filter(|r| *r != s.0));
     if r.is_none() { println!("FILE  only for reading: {p}"); }
-    r.ok_or(EROFS)
+    let r = r.ok_or(EROFS)?;
+    let save = SAVE.lock().unwrap().clone().ok_or(EROFS)?.0;
+    crate::saves::before(&save, &r).map_err(|e| { let e = why(e); crate::saves::failed(e); e })?;
+    Ok(r)
 }
-fn why(e: std::io::Error) -> i32 { use std::io::ErrorKind as K; match e.kind() { K::NotFound => ENOENT, K::AlreadyExists => 17, K::DirectoryNotEmpty => 66, K::NotADirectory => 20, K::PermissionDenied => 13, K::StorageFull => 28, _ => EIO } }
+pub fn why(e: std::io::Error) -> i32 { use std::io::ErrorKind as K; match e.kind() { K::NotFound => ENOENT, K::AlreadyExists => 17, K::DirectoryNotEmpty => 66, K::NotADirectory => 20, K::PermissionDenied => 13, K::StorageFull => 28, _ => EIO } }
 fn info(m: &fs::Metadata) -> Info {
     Info { size: m.len(), folder: m.is_dir(), changed: m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64) }
 }
@@ -158,7 +161,10 @@ fn write_at(o: &Open, from: *const u8, n: u64, place: u64) -> Result<u64, i32> {
     let mut done = 0;
     while done < n {
         let part = unsafe { std::slice::from_raw_parts(from.add(done as usize), (n - done).min(1 << 30) as usize) };
-        done += f.seek_write(part, place + done).map_err(why)? as u64;
+        // BB_FULL=1: as if the disk were full
+        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let r = if *FULL.get_or_init(|| std::env::var_os("BB_FULL").is_some()) { Err(28) } else { f.seek_write(part, place + done).map_err(why) };
+        done += r.inspect_err(|e| crate::saves::failed(*e))? as u64;
     }
     Ok(n)
 }

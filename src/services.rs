@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Smaller services of the console: is all installed, dates, dialogs, trophies, and everything online. The console is
 //! never online here, and each online function says so with an error; none pretends.
-use crate::{ours::{note, posix, world}, threads::text};
+use crate::ours::{note, posix, world};
 use std::{collections::HashMap, sync::atomic::{AtomicI32, Ordering::SeqCst}, time::{Duration, SystemTime}};
 
 extern "sysv64" fn done() -> i32 { 0 }
@@ -34,11 +34,22 @@ fn date(t: u64) -> Date {
     let s = us / 1_000_000;
     Date { year: (y + era * 400 + (month <= 2) as i64) as u16, month: month as u16, day: day as u16, hour: (s / 3600) as u16, minute: (s / 60 % 60) as u16, second: (s % 60) as u16, micro: (us % 1_000_000) as u32 }
 }
+/// How many minutes the clock on the wall is behind the one in Greenwich today, and whether it is summer time.
+pub fn zone() -> (i32, bool) {
+    #[repr(C)]
+    struct Zone { bias: i32, winter: [u16; 32], from: [u16; 8], more: i32, summer: [u16; 32], until: [u16; 8], less: i32 }
+    #[link(name = "kernel32")]
+    extern "system" { fn GetTimeZoneInformation(z: *mut Zone) -> u32; }
+    let mut z: Zone = unsafe { std::mem::zeroed() };
+    match unsafe { GetTimeZoneInformation(&mut z) } { 1 => (z.bias + z.more, false), 2 => (z.bias + z.less, true), 0 => (z.bias, false), _ => (0, false) }
+}
+fn here(t: u64, back: i64) -> u64 { t.wrapping_add_signed(-back * zone().0 as i64 * 60_000_000) }
+extern "sysv64" fn to_local(from: *const u64, to: *mut u64) -> i32 { unsafe { to.write_unaligned(here(from.read_unaligned(), 1)) }; 0 }
+extern "sysv64" fn from_local(from: *const u64, to: *mut u64) -> i32 { unsafe { to.write_unaligned(here(from.read_unaligned(), -1)) }; 0 }
 fn now() -> u64 { TO_1970 + SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_micros() as u64 }
-extern "sysv64" fn local_now(out: *mut Date) -> i32 { unsafe { out.write_unaligned(date(now())) }; 0 }
+extern "sysv64" fn local_now(out: *mut Date) -> i32 { unsafe { out.write_unaligned(date(here(now(), 1))) }; 0 }
 extern "sysv64" fn get_tick(d: *const Date, out: *mut u64) -> i32 { unsafe { out.write_unaligned(tick(&d.read_unaligned())) }; 0 }
 extern "sysv64" fn set_tick(out: *mut Date, t: *const u64) -> i32 { unsafe { out.write_unaligned(date(t.read_unaligned())) }; 0 }
-extern "sysv64" fn same_tick(from: *const u64, to: *mut u64) -> i32 { unsafe { *to = *from }; 0 }
 extern "sysv64" fn now_tick(out: *mut u64) -> i32 { unsafe { *out = now() }; 0 }
 extern "sysv64" fn ticks_a_second() -> u32 { 1_000_000 }
 extern "sysv64" fn set_seconds(out: *mut Date, s: i64) -> i32 { unsafe { out.write_unaligned(date((TO_1970 as i64 + s * 1_000_000) as u64)) }; 0 }
@@ -84,7 +95,7 @@ pub fn list(out: &mut HashMap<&'static str, u64>) {
     macro_rules! all { ($f:expr => $($n:ident)*) => { $(out.insert(stringify!($n), $f as *const () as u64);)* } }
     add![scePlayGoInitialize done, scePlayGoOpen installed_open, scePlayGoGetChunkId installed_parts, scePlayGoGetLocus installed_where, scePlayGoSetInstallSpeed done,
         sceSystemServiceGetStatus status, sceSystemServiceReceiveEvent no_news, sceSystemServiceLaunchWebBrowser signed_out, sceUserServiceTerminate done, sceAppContentGetAddcontInfoList extras,
-        sceRtcGetCurrentClockLocalTime local_now, sceRtcGetTick get_tick, sceRtcSetTick set_tick, sceRtcConvertUtcToLocalTime same_tick, sceRtcConvertLocalTimeToUtc same_tick, sceRtcGetCurrentNetworkTick now_tick,
+        sceRtcGetCurrentClockLocalTime local_now, sceRtcGetTick get_tick, sceRtcSetTick set_tick, sceRtcConvertUtcToLocalTime to_local, sceRtcConvertLocalTimeToUtc from_local, sceRtcGetCurrentNetworkTick now_tick,
         sceRtcGetTickResolution ticks_a_second, sceRtcSetTime_t set_seconds, sceRtcGetDayOfWeek day_of_week,
         sceMsgDialogOpen dialog_open, sceMsgDialogUpdateStatus dialog_status, sceMsgDialogTerminate dialog_end, sceSaveDataDialogOpen dialog_open, sceSaveDataDialogUpdateStatus dialog_status, sceSaveDataDialogTerminate dialog_end,
         sceImeDialogInit words_open, sceImeDialogGetStatus words_status, sceImeDialogGetResult words_result, sceImeDialogTerm done, sceImeDialogAbort done,
@@ -125,6 +136,7 @@ mod tests {
     fn dates_there_and_back() {
         let d = Date { year: 2026, month: 12, day: 23, hour: 9, minute: 1, second: 2, micro: 3 };
         assert_eq!((date(tick(&d)), date(TO_1970), date(0).year, day_of_week(2026, 12, 23)), (d, Date { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, micro: 0 }, 1, 3));
+        assert!(zone().0.abs() <= 14 * 60 && here(here(TO_1970, 1), -1) == TO_1970);
         for n in 0..5000u64 { let t = n * 86_400_000_000 * 151; assert_eq!(tick(&date(t)), t); }
     }
 }

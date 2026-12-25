@@ -42,6 +42,48 @@ fn cubic<'a>(p: &'a Pen, picture: V<'a>, sampler: V<'a>, at: V<'a>, size: V<'a>)
     all.unwrap().clamp(p.num(0.0), p.num(1.0))
 }
 
+/// Numbers for `steady`: the motion as the upscaling chose it, where the steadied one goes, and the size.
+#[repr(C)]
+pub struct Steady { pub flow: u32, pub out: u32, pub size: [f32; 2] }
+/// On the hunter each point chose for itself whether it goes with the camera or stays, and single points chose wrongly: flecks. Here they
+/// go with most of those around them on the same thing. Only for the picture in between; the upscaling keeps its own choice.
+pub fn steady() -> Vec<u32> {
+    let pen = Pen::new(false);
+    { let p = &pen;
+    let (flow, out, size) = (p.given(0), p.given(1), p.given_many(2, 2));
+    let me = p.spot();
+    let at = me.to_whole();
+    let (zero, one, half) = (p.num(0.0), p.num(1.0), p.num(0.5));
+    let (none, last) = (p.all(&[p.whole(0), p.whole(0)]), (size - 1.0).to_whole());
+    let step = size.at(1) / 2160.0;
+    let own = p.fetch(flow, at);
+    fn way<'a>(p: &'a Pen, m: V<'a>) -> V<'a> { p.all(&[m.at(0), m.at(1)]) }
+    // two rings around it; who is not on the same thing, or stands much nearer or farther, has no voice
+    let mut all = vec![(way(p, own), one)];
+    for (ring, r) in [90.0f32, 45.0].into_iter().enumerate() { for k in 0..6 {
+        let a = (k as f32 + ring as f32 * 0.4) * std::f32::consts::FRAC_PI_3;
+        let m = p.fetch(flow, (me.to_num() + p.two(r * a.cos(), r * a.sin()) * step).to_whole().max(none).min(last));
+        let same = half.less(m.at(3)).and((m.at(2) - own.at(2)).abs().less(own.at(2) * 0.25));
+        all.push((way(p, m), same.choose(one, zero)));
+    } }
+    fn like<'a>(a: V<'a>, b: V<'a>, size: V<'a>) -> V<'a> { let d = (a - b) * size; d.dot(d).sqrt().less(size.at(1) / 2160.0 * 24.0) }
+    // itself and the outer ring stand for election
+    let mut best: Option<(V, V)> = None;
+    let mut mine = one;
+    for &(a, counts) in &all[..7] {
+        let mut votes = zero;
+        for &(b, voice) in &all { votes = votes + like(a, b, size).choose(voice, zero); }
+        let votes = votes * counts;
+        best = Some(match best { None => { mine = votes; (votes, a) }, Some((v, w)) => { let more = v.less(votes); (more.choose(votes, v), more.choose(a, w)) } });
+    }
+    let (votes, won) = best.unwrap();
+    let (mut sum, mut n) = (p.two(0.0, 0.0), zero);
+    for &(a, voice) in &all { let k = like(a, won, size).choose(voice, zero); sum = sum + a * k; n = n + k; }
+    let to = half.less(own.at(3)).and((mine + 1.0).less(votes)).choose(sum / n.max(one), way(p, own));
+    p.write(out, me, p.all(&[to.at(0), to.at(1), own.at(2), own.at(3)])); }
+    pen.done()
+}
+
 pub fn halfway() -> Vec<u32> {
     let pen = Pen::new(false);
     { let p = &pen;
@@ -62,8 +104,8 @@ pub fn halfway() -> Vec<u32> {
     let ground = way(p, motion(p, flow, place, size, none, last)) * 0.5;
     let near = [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (28.0, 28.0), (-28.0, 28.0), (28.0, -28.0), (-28.0, -28.0), (64.0, 0.0), (-64.0, 0.0)];
     for from in near.map(|(x, y)| place + p.two(x, y) * step / size).into_iter().chain([place + ground, place - ground]) {
-        let m = motion(p, flow, from, size, none, last);
-        let m = motion(p, flow, place - way(p, m) * 0.5, size, none, last);
+        let mut m = motion(p, flow, from, size, none, last);
+        for _ in 0..3 { m = motion(p, flow, place - way(p, m) * 0.5, size, none, last); }
         let from = place - way(p, m) * 0.5;
         let m = motion(p, flow, from, size, none, last);
         let miss = (from + way(p, m) * 0.5 - place) * size;
@@ -90,8 +132,22 @@ pub fn halfway() -> Vec<u32> {
     // nothing of the new picture leads here: it was only to be seen in the old one, and goes on as it went
     let w = motion(p, flow_before, place, size, none, last);
     let w = motion(p, flow_before, place + way(p, w) * 0.5, size, none, last);
-    let gone = cubic(p, before, linear, place + way(p, w) * 0.5, size);
+    // right after a jump that motion is the jump itself: then as this place moves now, if that is no jump too
+    fn most<'a>(m: V<'a>) -> V<'a> { m.at(0).abs().max(m.at(1).abs()) }
+    let w = p.num(0.15).less(most(w)).and(most(ground).less(p.num(0.075))).choose(ground * 2.0, way(p, w));
+    let gone = cubic(p, before, linear, place + w * 0.5, size);
     let scene = p.num(3.0).less(bad).choose(gone, mixed);
+    // the camera went through a board: for one picture it fills the view, a hand from the eye. Nothing sensible lies between that and
+    // the next, so the last picture stays. Looked for at a few places; the hunter, who may be that close, does not count
+    let (mut close, mut wide) = (zero, zero);
+    for (k, f) in [flow, flow_before].into_iter().enumerate() { for x in 0..5 { for y in 0..4 {
+        let m = motion(p, f, p.two((x as f32 + 0.5) / 5.0, (y as f32 + 0.5) / 4.0), size, none, last);
+        close = close + m.at(3).less(p.num(0.5)).and(zero.less(m.at(2))).and(m.at(2).less(p.num(0.4))).choose(one, zero);
+        // and a jump that `jumped` does not see, because it knows no distances: many places move by more than a quarter of the picture
+        if k == 0 { wide = wide + p.num(0.25).less(most(m)).choose(one, zero); }
+    } } }
+    let stays = three(p, p.fetch(before, me.to_whole()));
+    let scene = p.num(7.5).less(wide).choose(stays, p.num(1.5).less(close).choose(stays, scene));
     p.write(out, me, p.all(&[lay(p, scene, layer, p.given(9), me.to_whole()), one]));
     }
     pen.done()
@@ -137,7 +193,7 @@ pub fn blend(b: u32) -> Option<Mix> {
 mod tests {
     use super::*;
     #[test]
-    fn programs() { for (n, w) in [("over", over()), ("halfway", halfway())] { std::fs::write(format!("{}/target/between-{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); } }
+    fn programs() { for (n, w) in [("over", over()), ("halfway", halfway()), ("steady", steady())] { std::fs::write(format!("{}/target/between-{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); } }
     #[test]
     fn a_layer_gives_what_drawing_on_the_scene_gives() {
         use crate::vk::*;
