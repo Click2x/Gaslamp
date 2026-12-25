@@ -36,6 +36,8 @@ struct Pic {
     filled: Option<u32>,
     /// draws go into it
     targeted: bool,
+    /// the picture in which it was last drawn into or read
+    used: u64,
     /// it has more points on the card than the title knows of (`looks`); width and height are the title's
     big: u8,
     /// how often in a row its memory was found unchanged, and what a few places of it held: calm ones are looked at whole more seldom
@@ -407,7 +409,18 @@ impl State {
         let now = self.frame; self.still.retain(|_, s| s.0 + 600 >= now);
         static LESS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let (most, age) = match LESS.get_or_init(|| std::env::var("BB_KEEP").ok()?.parse().ok()) { Some(mb) => (mb << 20, 60), None => (self.g.many / 5 * 3, 600) };
+        // What was drawn is only on the card. It may go where the title has used the same memory for something else since: there
+        // it is gone on the console too. The rest only when the card is nearly full, and after a minute.
+        let idle: Vec<(usize, bool)> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && x.bytes > 0 && (x.drawn || x.targeted) && x.used + age < now }).filter(|k| !self.on_screen(*k)).map(|k| {
+            let x = &self.pics[k];
+            (k, self.pics_over(x.at, x.bytes).into_iter().any(|q| { let y = &self.pics[q]; q != k && y.used > x.used + 2 && (y.drawn || y.targeted || y.looked != u64::MAX && y.looked > x.used) }))
+        }).collect();
+        let mb = |over: bool| idle.iter().filter(|i| i.1 == over).map(|i| self.pics[i.0].memory.1).sum::<u64>() >> 20;
+        crate::gpu::most("MB of drawn pictures long unused, their memory used anew, at most", mb(true));
+        crate::gpu::most("MB of drawn pictures long unused, their memory not used since, at most", mb(false));
         if self.g.held < most && self.g.places() < gfx::IMAGES / 2 { return; }
+        let full = self.g.held > self.g.many / 20 * 17;
+        for (p, over) in idle { if over || full && self.pics[p].used + 3 * age < now { self.replaced(p); count(if over { "drawn pictures given back, their memory used anew" } else { "drawn pictures given back, the card nearly full" }); } }
         let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.looked + age < self.frame }).collect();
         for p in old { self.replaced(p); count("pictures given back unused"); }
     }
@@ -775,7 +788,7 @@ impl State {
         count("pictures made");
         self.by.entry(a).or_default().push(self.pics.len());
         if bytes > 0 { for page in a >> 16..=(a + bytes - 1) >> 16 { self.over.entry(page).or_default().push(self.pics.len()); } }
-        self.pics.push(Pic { at: a, bytes, width, height, depth, layers, levels, format, order, pitch, image, room, memory: (memory, size), views: HashMap::default(), drawn: false, stale: true, looked: u64::MAX, sum: 0, fresh: 0, beside: 0, wipe: false, filled: None, targeted: false, big, calm: 0, few: 0, fine: None });
+        self.pics.push(Pic { at: a, bytes, width, height, depth, layers, levels, format, order, pitch, image, room, memory: (memory, size), views: HashMap::default(), drawn: false, stale: true, looked: u64::MAX, sum: 0, fresh: 0, beside: 0, wipe: false, filled: None, targeted: false, used: self.frame, big, calm: 0, few: 0, fine: None });
         Ok(self.pics.len() - 1)
     }
     fn clear(&mut self, p: usize, color: [f32; 4]) {
@@ -827,6 +840,7 @@ impl State {
             self.roomy(t.at, t.width, t.height, t.depth, t.layers, t.all_levels, form, order, t.pitch, all, 0, if store { chain(t).max(t.all_levels) } else { t.all_levels })?
         } };
 
+        self.pics[p].used = self.frame;
         if store { if let Err(e) = self.refresh(p) { self.say(&e); } let x = &mut self.pics[p]; x.drawn = true; x.stale = false; x.fresh = self.stretch; x.sum = 0; } else { self.refresh(p)?; }
         if !store && t.ty == 9 && t.base == 0 && pressed(form) { if let Some(q) = self.finer(p)? {
             let form = if srgb(form) { FORMAT_R8G8B8A8_SRGB } else { FORMAT_R8G8B8A8_UNORM };
@@ -912,7 +926,7 @@ impl State {
         // so many are never needed at once: old ones go
         if self.up.twins.len() > 24 { let (_, k) = self.up.twins.remove(0); self.gone.push((k, self.frame)); }
         let x = &mut self.pics[p];
-        (x.beside, x.wipe, x.sum, x.filled, x.drawn, x.stale, x.targeted) = (beside, wipe, 0, None, true, false, true);
+        (x.beside, x.wipe, x.sum, x.filled, x.drawn, x.stale, x.targeted) = (beside, wipe, 0, None, true, false, true); x.used = self.frame;
         if beside != 0 && !self.besides.contains(&p) { self.besides.push(p); }
         Ok(p)
     }
@@ -1451,7 +1465,7 @@ impl State {
         let p = if layer < self.pics[p].layers { p } else { self.grow(p, (layer + 1).next_multiple_of(6), 1, 1, size)? };
         let x = &mut self.pics[p];
         // the sum is that of memory it no longer shows: when the title fills that memory with the same again, it must be taken again
-        x.drawn = true; x.stale = false; x.targeted = true; x.sum = 0;
+        x.drawn = true; x.stale = false; x.targeted = true; x.sum = 0; x.used = self.frame;
         Ok((p, form, kind_of(number), layer))
     }
     fn deep(&mut self, r: &Regs) -> Res<Option<(usize, bool, u32)>> {
@@ -1470,7 +1484,7 @@ impl State {
         } };
         let p = self.enough(p)?;
         let p = if layer < self.pics[p].layers { p } else { self.grow(p, (layer + 1).next_multiple_of(6), 1, 1, if z & 3 == 1 { 2 } else { 4 })? };
-        self.pics[p].drawn = true; self.pics[p].stale = false;
+        { let x = &mut self.pics[p]; x.drawn = true; x.stale = false; x.used = self.frame; }
         // bit 29: the small memory beside the depth is in use
         if !self.besides.contains(&p) { self.besides.push(p); }
         self.pics[p].beside = if z >> 29 & 1 == 1 { (r.context[5] as u64) << 8 & 0xff_ffff_ffff } else { 0 };

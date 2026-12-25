@@ -247,9 +247,9 @@ impl Queue {
     fn event(&mut self, b: &[u32]) {
         if b[0] >> 8 & 15 != 1 || b.len() < 3 { return; } // caches
         // how much of a draw was seen: eight counters, each with a sign that it is ready. All say "seen".
-        static SEEN: AtomicU64 = AtomicU64::new(0);
+        static SEEN: AtomicU64 = AtomicU64::new(0); static NOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); // BB_UNSEEN=1: all say "not seen", to find what the title asks it for
         note("the question what was seen of a draw is always answered with yes");
-        let (at, n) = (address(b[1] & !7, b[2]), SEEN.fetch_add(1000, Ordering::Relaxed));
+        let (at, n) = (address(b[1] & !7, b[2]), SEEN.fetch_add(if *NOT.get_or_init(|| std::env::var_os("BB_UNSEEN").is_some()) { 0 } else { 1000 }, Ordering::Relaxed)); crate::gpu::count("questions what was seen");
         if at < 0x1_0000_0000 { count("questions without a place for the answer"); static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| println!("NOTE  graphics: a question what was seen, with no place for the answer: {b:x?}")); return; }
         // in the order of the card's work: the title lets the card empty the place first
         for i in 0..8 { let v = 1 << 63 | n; if !crate::draw::sign(at + 16 * i, &[v as u32, (v >> 32) as u32]) { put64(at + 16 * i, v); } }

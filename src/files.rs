@@ -161,6 +161,15 @@ fn write_at(o: &Open, from: *const u8, n: u64, place: u64) -> Result<u64, i32> {
     let mut done = 0;
     while done < n {
         let part = unsafe { std::slice::from_raw_parts(from.add(done as usize), (n - done).min(1 << 30) as usize) };
+        // BB_CUT=3: the program dies in the middle of the third write into a save, to see what the next start makes of it
+        static CUT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let cut = *CUT.get_or_init(|| std::env::var("BB_CUT").ok().and_then(|n| n.parse().ok()).unwrap_or(0));
+        if cut > 0 && WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == cut {
+            let _ = f.seek_write(&part[..part.len() / 2], place + done);
+            println!("SAVE  cut off after {} of {n} bytes at {place}", part.len() / 2);
+            std::process::abort();
+        }
         // BB_FULL=1: as if the disk were full
         static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let r = if *FULL.get_or_init(|| std::env::var_os("BB_FULL").is_some()) { Err(28) } else { f.seek_write(part, place + done).map_err(why) };
