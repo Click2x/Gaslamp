@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `check` loads the title's program and shows what it needs; nothing of it is run. `run` runs it to the first gap, for a minute at most; `play`
 //! opens a window and has no limit. Without a word: the launcher.
-mod ahead; mod finer; mod fog;
+mod ahead; mod early; mod finer; mod fog;
 mod ajm;
 mod at9; mod at9_tables;
 mod arena;

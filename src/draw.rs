@@ -403,8 +403,10 @@ impl State {
     /// They are read again from there if they are needed. BB_KEEP=600: already from so many MB on, and after 2 seconds, for tests.
     fn spare(&mut self) {
         if self.frame % 32 != 0 { return; }
+        // lists not drawn for 20 seconds: looked up again when they come back
+        let now = self.frame; self.still.retain(|_, s| s.0 + 600 >= now);
         static LESS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let (most, age) = match LESS.get_or_init(|| std::env::var("BB_KEEP").ok()?.parse().ok()) { Some(mb) => (mb << 20, 60), None => (6 << 30, 600) };
+        let (most, age) = match LESS.get_or_init(|| std::env::var("BB_KEEP").ok()?.parse().ok()) { Some(mb) => (mb << 20, 60), None => (self.g.many / 5 * 3, 600) };
         if self.g.held < most && self.g.places() < gfx::IMAGES / 2 { return; }
         let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.looked + age < self.frame }).collect();
         for p in old { self.replaced(p); count("pictures given back unused"); }
@@ -526,7 +528,7 @@ impl State {
     /// The first picture at this address that fits.
     fn find(&self, a: u64, fits: impl Fn(&Pic) -> bool) -> Option<usize> { self.by.get(&a)?.iter().copied().find(|k| fits(&self.pics[*k])) }
     /// A picture was replaced: it stays for what already uses it, but is found no more.
-    fn replaced(&mut self, p: usize) { let (a, n) = (self.pics[p].at, self.pics[p].bytes); if n > 0 { for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get_mut(&page) { l.retain(|k| *k != p); } } } let a = std::mem::replace(&mut self.pics[p].at, 1); if let Some(l) = self.by.get_mut(&a) { l.retain(|k| *k != p); } self.gone.push((p, self.frame)); }
+    fn replaced(&mut self, p: usize) { let (a, n) = (self.pics[p].at, self.pics[p].bytes); if n > 0 { for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get_mut(&page) { l.retain(|k| *k != p); } } } let a = std::mem::replace(&mut self.pics[p].at, 1); if let Some(l) = self.by.get_mut(&a) { l.retain(|k| *k != p); } self.besides.retain(|k| *k != p); self.gone.push((p, self.frame)); }
     /// Whether work that is not finished yet may write there.
     fn busy(&self, a: u64, n: u64) -> bool {
         self.pending.has(a, n)

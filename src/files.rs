@@ -10,7 +10,7 @@ const EBADF: i32 = 9;
 const EISDIR: i32 = 21;
 const EROFS: i32 = 30;
 
-struct Open { file: Option<fs::File>, info: Info, place: Mutex<u64>, entries: Vec<(String, bool)>, write: bool, end: bool }
+struct Open { name: String, file: Option<fs::File>, info: Info, place: Mutex<u64>, entries: Vec<(String, bool)>, write: bool, end: bool }
 impl Open { fn size(&self) -> u64 { if self.write { self.file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len()) } else { self.info.size } } }
 #[derive(Clone, Copy)]
 struct Info { size: u64, folder: bool, changed: i64 }
@@ -67,7 +67,7 @@ fn open(path: *const u8, flags: i32, _mode: u32) -> Result<i64, i32> {
         let file = o.open(&p).map_err(why)?;
         println!("FILE  opened to write: {}", text(path));
         let m = file.metadata().map_err(why)?;
-        return keep(Open { file: Some(file), info: info(&m), place: Mutex::new(0), entries: vec![], write: true, end: flags & 8 != 0 });
+        return keep(Open { name: String::new(), file: Some(file), info: info(&m), place: Mutex::new(0), entries: vec![], write: true, end: flags & 8 != 0 });
     }
     let m = fs::metadata(&p).map_err(|_| { println!("FILE  not found: {}", text(path)); ENOENT })?;
     let mut entries = vec![];
@@ -79,7 +79,7 @@ fn open(path: *const u8, flags: i32, _mode: u32) -> Result<i64, i32> {
     let file = if m.is_dir() { None } else { Some(fs::File::open(&p).map_err(|_| EIO)?) };
     println!("FILE  opened: {} after {:.1} s, picture {}", text(path), world().began.elapsed().as_secs_f64(), crate::video::shown());
     crate::pad::opened(&text(path));
-    keep(Open { file, info: info(&m), place: Mutex::new(0), entries, write: false, end: false })
+    keep(Open { name: text(path), file, info: info(&m), place: Mutex::new(0), entries, write: false, end: false })
 }
 fn keep(new: Open) -> Result<i64, i32> {
     let mut o = OPEN.lock().unwrap();
@@ -93,12 +93,14 @@ fn close(n: i32) -> Result<i64, i32> { OPEN.lock().unwrap().get_mut(n.wrapping_s
 fn read_at(o: &Open, to: *mut u8, n: u64, place: u64) -> Result<u64, i32> {
     let _t = crate::gpu::took("reading files");
     let f = o.file.as_ref().ok_or(EISDIR)?;
+    if !o.write && place < o.info.size { crate::early::note(&o.name, place, n.min(o.info.size - place)); }
     let mut done = 0;
     while done < n {
         // Windows checks the place itself and says so when it may not be written
         let part = unsafe { std::slice::from_raw_parts_mut(to.add(done as usize), (n - done).min(1 << 30) as usize) };
         match f.seek_read(part, place + done) { Ok(0) => break, Ok(k) => done += k as u64, Err(e) if e.raw_os_error() == Some(38) => break, Err(_) => return Err(EIO) }
     }
+    crate::gpu::add("KB read from files", done >> 10);
     Ok(done)
 }
 fn read(n: i32, to: *mut u8, size: u64) -> Result<i64, i32> {

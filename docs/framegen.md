@@ -28,7 +28,8 @@ If a draw needs the scene itself (a blur behind a menu, another way of mixing), 
 - The upscaling also writes down where each point was one picture ago, and how far away it is.
 - For what stands still in the world that follows from the two cameras (`upscale::between`). The title keeps a matrix for its own blur too, but a rounded one; it serves as a check, and where the cameras are not known.
 - For what moves by itself (the hunter) the title's own numbers are often far off, above all for cloth and while turning. So three motions are compared for each point: the title's, the camera's and none. For each, 13 points of the new picture are held against the old one; the camera's stays unless another fits clearly better.
-- For each point of our picture we look for the thing that passes there halfway: motions from nine places around are tried, and of those that lead there the nearest thing wins.
+- At an edge the motion is that of the nearest thing around the point, and never a mixture: nothing moves the way a mixture says.
+- For each point of our picture we look for the thing that passes there halfway: motions from eleven places around are tried, and from half the ground's own way to both sides (in a fast turn that is how far off a near thing is); of those that lead there the nearest thing wins.
 - Its colour is mixed from both pictures. Where something stood in front of it in the old one, only the new one counts. Where the new one has nothing that leads there, the old one goes on as it went. Where both differ much, only the new one is used, so that there are no double lines.
 - The layer goes over it, and the title's own last pass (brightness curves) runs once more for ours.
 - After a jump of the camera (three of five places move by more than a quarter of the picture), and while there is no scene, there is none in between.
@@ -54,7 +55,7 @@ RTX 3090, `height=1440 upscale=2160 filter=16 stretch=1 rays=3 frames=60`, in a 
 - The Vulkan checker had nothing to say, one run of the walk. The original look is unchanged.
 - Bars and menus: sharp, the same as in the title's own picture.
 - Walking: the room is clean; the hunter's edges can be flecked when one of ours is held still and enlarged.
-- Fast turns: much better since the movement comes from the cameras, the hunter and the room are whole. Still wrong: ragged edges around the hunter and things close to the camera, such as a bottle cut off. This is why it is not in the settings meant for playing.
+- Fast turns: much better since the movement comes from the cameras, the hunter and the room are whole. A bottle close to the camera that was torn in two is whole since 25 December. Still wrong: ragged edges around the hunter, above all the hem of the cape, and streaks at the lower edge of the picture. This is why it is not in the settings meant for playing.
 - In the menu some pictures get none in between, because a draw there needs the scene itself.
 
 ## Known limits

@@ -11,8 +11,10 @@ const FULL: i32 = 0x8026_0007u32 as i32;
 /// Pieces of sound go to Windows in blocks of so many samples (10 ms), so many of them on the way at once.
 const BLOCK: usize = 480;
 const BLOCKS: usize = 4;
-/// So much lies ready before a port begins to play, and is kept ready after that: 21 ms.
-const READY: usize = 1024;
+/// So much lies ready before a port begins to play, and is kept ready after that: 30 ms, or two and a half pieces if those are large.
+/// Windows may give two blocks back at once: with 21 ms a busy scene left holes of 32 samples in the title's own sound, about one in two seconds.
+/// The sound of a film comes in pieces of 1024: with only one of them ready it ran dry each second and slipped behind the picture.
+const READY: usize = 3 * BLOCK;
 /// More than this is never kept; the oldest goes.
 const MOST: usize = 4800;
 
@@ -26,6 +28,7 @@ fn two(c: &[f32], loud: &[f32; 8]) -> [f32; 2] {
     match c.len() { 1 => [v(0); 2], 2 => [v(0), v(1)], _ => { const L: f32 = std::f32::consts::FRAC_1_SQRT_2; [v(0) + L * (v(2) + v(4) + v(6)), v(1) + L * (v(2) + v(5) + v(7))] } }
 }
 impl Port {
+    fn ready(&self) -> usize { READY.max(self.samples as usize * 5 / 2) }
     fn take(&mut self, from: *const u8) {
         let (n, broken) = form(self.format);
         for k in 0..self.samples as usize {
@@ -36,10 +39,10 @@ impl Port {
         while self.waiting.len() > MOST { self.waiting.pop_front(); }
     }
     /// The card's clock and ours are never quite the same. A piece lasts up to 0.4 % longer or shorter, so that about as much as wished lies ready.
-    fn lasts(&self) -> Duration { self.piece.mul_f64(1.0 + 0.004 * ((self.waiting.len() as f64 - READY as f64) / READY as f64).clamp(-1.0, 1.0)) }
+    fn lasts(&self) -> Duration { self.piece.mul_f64(1.0 + 0.004 * (self.waiting.len() as f64 / self.ready() as f64 - 1.0).clamp(-1.0, 1.0)) }
     /// Adds the next block to what the others gave. One that ran dry begins again when enough lies ready.
     fn give(&mut self, to: &mut [[f32; 2]]) {
-        if !self.playing && self.waiting.len() < READY.max(to.len()) { return; }
+        if !self.playing && self.waiting.len() < self.ready().max(to.len()) { return; }
         self.playing = true;
         for t in to { let Some(x) = self.waiting.pop_front() else { self.playing = false; crate::gpu::count("sound ran dry"); return }; t[0] += x[0]; t[1] += x[1]; }
     }
@@ -100,13 +103,19 @@ fn mix() -> Vec<[i16; 2]> {
 fn player() {
     let mut keep = std::env::var_os("BB_HEAR").and_then(|f| std::fs::File::create(f).ok());
     let (mut out, mut asked, mut clock) = (None::<Out>, None::<Instant>, Instant::now());
+    let mut wrote = Instant::now();
     loop {
         if out.is_none() && aloud() && asked.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             out = Out::new(); asked = Some(Instant::now());
             if out.is_none() { note("Windows has no place for sound at the moment"); }
         }
-        match &out { Some(o) => if !o.room() { std::thread::sleep(Duration::from_millis(1)); continue; }, None => { clock += Duration::from_millis(10); std::thread::sleep(clock.saturating_duration_since(Instant::now())); } }
+        match &out { Some(o) => if !o.room() {
+                // all blocks last 40 ms: when none comes back for so long the place for sound is gone without a word, and is asked for anew
+                if wrote.elapsed().as_millis() > 500 { println!("NOTE  the place for sound does not answer any more"); out = None; clock = Instant::now(); }
+                std::thread::sleep(Duration::from_millis(1)); continue;
+            }, None => { clock += Duration::from_millis(10); std::thread::sleep(clock.saturating_duration_since(Instant::now())); } }
         let x = mix();
+        wrote = Instant::now();
         PLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut keep { let b: Vec<u8> = x.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(); if f.write_all(&b).is_err() { keep = None; } }
         if out.as_mut().is_some_and(|o| !o.write(&x)) { out = None; clock = Instant::now(); }
@@ -177,17 +186,32 @@ mod tests {
     }
     #[test]
     fn a_port_plays_when_enough_lies_ready() {
-        let (mut p, x) = (port(4, 512), [0.25f32; 1024]);
+        let (mut p, x) = (port(4, 256), [0.25f32; 512]);
+        let two = |p: &mut Port| for _ in 0..2 { p.take(x.as_ptr() as *const u8); };
         let mut to = [[0f32; 2]; BLOCK];
-        p.take(x.as_ptr() as *const u8);
+        two(&mut p);
         p.give(&mut to);
         assert!(to[0] == [0.0; 2] && p.waiting.len() == 512 && p.lasts() < p.piece, "too little: it waits, and is asked for more a little faster");
-        p.take(x.as_ptr() as *const u8); p.give(&mut to);
-        assert!(to[BLOCK - 1] == [0.25; 2] && p.waiting.len() == 1024 - BLOCK);
-        p.give(&mut to); p.give(&mut to);
+        two(&mut p); two(&mut p); p.give(&mut to);
+        assert!(to[BLOCK - 1] == [0.25; 2] && p.waiting.len() == 1536 - BLOCK);
+        p.give(&mut to); p.give(&mut to); p.give(&mut to);
         assert!(!p.playing && p.waiting.is_empty());
-        for _ in 0..20 { p.take(x.as_ptr() as *const u8); }
+        for _ in 0..20 { two(&mut p); }
         assert!(p.waiting.len() == MOST && p.lasts() > p.piece);
+    }
+    #[test]
+    fn large_pieces_never_run_dry() {
+        // a piece of 1024 every 1024 samples, now and then up to 10 ms late, blocks of 480 taken out: as a film does it
+        let (mut p, x) = (port(4, 1024), [0.25f32; 2048]);
+        let (mut next, mut began) = (0, false);
+        for t in (0..48000 * 5).step_by(BLOCK) {
+            while next + (next / 1024 % 3) * 240 <= t { p.take(x.as_ptr() as *const u8); next += 1024; }
+            let mut to = [[0f32; 2]; BLOCK];
+            p.give(&mut to);
+            began |= p.playing;
+            assert!(!began || to[BLOCK - 1] == [0.25; 2], "dry at {t}");
+        }
+        assert!(began);
     }
     #[test]
     fn a_port_keeps_time() {

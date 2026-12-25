@@ -335,6 +335,7 @@ fn play(w: u64) {
     let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
     if it.playing { return; }
     if !Path::new(it.folder.trim()).join("eboot.bin").is_file() { it.at = FOLDER; it.says = ("First choose the folder of your own copy, with eboot.bin in it.".into(), true); return; }
+    crate::early::stop();
     match start() {
         Err(e) => it.says = (e, true),
         Ok(mut c) => {
@@ -425,6 +426,7 @@ pub fn go_on(picture: Option<&str>) -> Result<(), String> {
         let w = CreateWindowExW(0, name.as_ptr(), wide("Gaslamp").as_ptr(), STYLE, (GetSystemMetrics(0) - cx) / 2, (GetSystemMetrics(1) - cy) / 2, cx, cy, 0, 0, instance, 0);
         if w == 0 { return Err("Windows gives no window".into()); }
         ShowWindow(w, 5); SetForegroundWindow(w);
+        crate::early::launcher(&IT.lock().unwrap().as_ref().unwrap().folder);
         let mut m = [0u64; 6];
         while GetMessageW(&mut m, 0, 0, 0) > 0 { DispatchMessageW(&m); }
     }

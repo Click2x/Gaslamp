@@ -13,7 +13,7 @@ pub fn ok(r: i32, what: &str) -> Res<()> { if r >= 0 { Ok(()) } else { Err(forma
 pub fn at<T: ?Sized>(x: &T) -> u64 { x as *const T as *const u8 as u64 }
 
 pub const IMAGES: u32 = 16384;
-/// No more than this for pictures, in bytes.
+/// No more than this for pictures, in bytes, and no more than half of what the card has.
 const PICTURES: u64 = 10 << 30;
 pub const SAMPLERS: u32 = 1024;
 pub const STORES: u32 = 4096;
@@ -41,7 +41,7 @@ pub struct Gfx {
     pub title: Piece, pub table: Piece,
     next: [u32; 3],
     /// places in the set that were given back; what all pictures take on the card, in bytes
-    free: [Vec<u32>; 3], pub held: u64,
+    free: [Vec<u32>; 3], pub held: u64,/** the most for pictures on this card */ pub many: u64,
     /// for BB_CARD: the card's own clock, and what began at each of its marks
     clock: (u64, f32), marks: Vec<String>, last: u64,
 }
@@ -130,12 +130,13 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0 };
+        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0, many: PICTURES };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
         // a mirror of the title's memory on the card, if that has plenty
         let large = (0..g.kinds.memory_heap_count as usize).any(|k| g.kinds.memory_heaps[k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 && g.kinds.memory_heaps[k].size >= 11 << 30);
         if large && std::env::var("BB_STILL").map_or(true, |v| v != "0") { match g.buffer_of(title.1, MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { Ok(p) => g.still = p, Err(e) => println!("NOTE  no mirror of the title's memory on the card: {e}") } }
+        g.many = (0..g.kinds.memory_heap_count as usize).filter(|k| g.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| g.kinds.memory_heaps[k].size / 2).max().unwrap_or(PICTURES).min(PICTURES);
         g.title = g.import(title.0, title.1)?;
         g.table = g.import(table.0, table.1)?;
         Ok(g)
@@ -264,7 +265,7 @@ impl Gfx {
         let mut r = MemoryRequirements::default();
         (self.c.get_image_memory_requirements)(self.device, image, &mut r);
         // the PC's other programs need the card too
-        if self.held + r.size > PICTURES { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
+        if self.held + r.size > self.many { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
         let a = MemoryAllocateInfo { allocation_size: r.size, memory_type_index: self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?, ..Default::default() };
         ok((self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory), "memory for a picture")?;
         ok((self.c.bind_image_memory)(self.device, image, memory, 0), "memory in a picture")?;

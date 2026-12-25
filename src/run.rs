@@ -110,6 +110,7 @@ pub fn go(l: Linked, slot: u32, folder: &std::path::Path, seconds: Option<u64>, 
     // `play`, or BB_WINDOW=1 for a run with a limit
     if window || std::env::var_os("BB_WINDOW").is_some() { crate::screen::open(std::env::var_os("BB_KEYS").is_some())?; }
     std::thread::spawn(crate::draw::ready);
+    crate::early::game(folder);
     // The limit is firm: the report below may have to wait for drawing that is under way, this does not.
     if let Some(seconds) = seconds { std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(seconds));

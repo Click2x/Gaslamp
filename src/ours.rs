@@ -140,8 +140,8 @@ extern "sysv64" fn lock_destroy(at: *mut *mut Lock) -> i32 {
     }
     0
 }
-extern "sysv64" fn leave(code: i32) -> ! { println!("END   the title ends itself with {code}"); std::process::exit(5) }
-extern "sysv64" fn raised(code: u32, with: u64) -> ! { println!("CRASH the title gives up by itself: code {code:#x}, {with:#x}"); crate::run::show_here(); std::process::exit(3) }
+extern "sysv64" fn leave(code: i32) -> ! { println!("END   the title ends itself with {code}"); crate::saves::quiet(Duration::from_secs(4)); std::process::exit(5) }
+extern "sysv64" fn raised(code: u32, with: u64) -> ! { println!("CRASH the title gives up by itself: code {code:#x}, {with:#x}"); crate::run::show_here(); crate::saves::quiet(Duration::from_secs(4)); std::process::exit(3) }
 extern "sysv64" fn nanosleep(t: *const t::Time, left: *mut t::Time) -> i32 {
     unsafe { std::thread::sleep(Duration::new((*t).seconds.max(0) as u64, (*t).rest.clamp(0, 999_999_999) as u32) / pace()); if !left.is_null() { *left = t::Time { seconds: 0, rest: 0 } } }
     0

@@ -208,8 +208,11 @@ const AHEAD: (usize, usize) = (8, 24);
 /// left out only when it is later than the next one should be; otherwise some are lost whenever the title asks just at the border.
 const EARLY: Duration = Duration::from_millis(16);
 const LATE: Duration = Duration::from_millis(40);
-/// Sound goes through the title's own mixing first; it comes three pieces earlier, or that runs dry now and then.
-const SOUND_EARLY: Duration = Duration::from_millis(64);
+/// Sound first waits in our own output until enough lies ready, about as long as this. The first picture stands for that time, so that
+/// both are in step after it.
+const LEAD: Duration = Duration::from_millis(64);
+/// And so sound is handed over that much before its time, and three pieces more, or the output runs dry now and then.
+const SOUND_EARLY: Duration = Duration::from_millis(128);
 impl Show {
     pub fn open(file: PathBuf) -> Res<Arc<Show>> {
         let r = Reader::open(&file)?;
@@ -270,7 +273,7 @@ impl Show {
     pub fn picture(&self) -> Option<(Duration, Vec<u8>)> {
         let mut r = self.pictures.ready.lock().unwrap();
         r.pieces.front()?;
-        let now = { let mut c = self.clock.lock().unwrap(); if c.since.is_none() && !c.stands { c.since = Some(Instant::now()); println!("      film: its clock begins, {:.3} s of sound were played before", crate::audio::played()); } c.now() };
+        let now = { let mut c = self.clock.lock().unwrap(); if c.since.is_none() && !c.stands { c.since = Some(Instant::now() + LEAD); println!("      film: its clock begins, {:.3} s of sound were played before", crate::audio::played()); } c.now() };
         while r.pieces.len() > 1 && r.pieces[0].0 + LATE <= now { r.pieces.pop_front(); crate::gpu::count("pictures of a film left out"); }
         let out = r.pieces.pop_front_if(|p| p.0 <= now + EARLY);
         self.pictures.taken.notify_all();
@@ -459,7 +462,8 @@ mod tests {
         assert!(s.picture().is_none() && s.sound().is_none() && s.on());
         { let mut r = s.pictures.ready.lock().unwrap(); for ms in [0, 40, 10_000] { r.pieces.push_back((Duration::from_millis(ms), vec![ms as u8])); } r.over = true; }
         assert_eq!(s.picture().unwrap().0, Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(45));
+        assert!(s.picture().is_none(), "the first one stands until the sound is there");
+        std::thread::sleep(LEAD + Duration::from_millis(45));
         assert_eq!(s.picture().unwrap().0, Duration::from_millis(40));
         assert!(s.picture().is_none() && s.on());
         { let mut r = s.pictures.ready.lock().unwrap(); r.pieces.clear(); let t = s.now(); for k in [100, 60, 20] { r.pieces.push_back((t.saturating_sub(Duration::from_millis(k)), vec![k as u8])); } }

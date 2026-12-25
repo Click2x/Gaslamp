@@ -118,16 +118,22 @@ fn xbox() -> Option<crate::sony::Hands> {
 pub fn still() { shake_all([0, 0]); }
 fn shake_all(v: [u16; 2]) { if let Ok(s) = SLOT.lock() { if let Some((Some(n), _)) = *s { unsafe { XInputSetState(n, &v) }; } } }
 
+/// What the title last asked for, and whether that rests: while another window is in front or our menu is open nothing shakes.
+static ASKED: Mutex<([u16; 2], bool)> = Mutex::new(([0; 2], false));
+fn rest(now: bool) { let mut a = ASKED.lock().unwrap(); if a.1 != now { a.1 = now; shake_all(if now { [0; 2] } else { a.0 }); } }
+fn front() -> bool { let w = WINDOW.load(Ordering::Relaxed); w == 0 || unsafe { GetForegroundWindow() } == w }
 fn read() -> (u32, [u8; 4], [u8; 2]) {
     let r = hands();
     // both sticks pressed: our own menu, which then keeps everything for itself
-    if crate::launch::buttons(r.0) { (0, [128; 4], [0; 2]) } else { r }
+    let menu = crate::launch::buttons(r.0);
+    rest(menu || !front());
+    if menu { (0, [128; 4], [0; 2]) } else { r }
 }
 fn hands() -> (u32, [u8; 4], [u8; 2]) {
     let (mut b, mut s) = planned(crate::ours::world().began.elapsed().as_secs_f32(), crate::video::shown());
     let mut p = [0u8; 2];
     let w = WINDOW.load(Ordering::Relaxed);
-    let front = w == 0 || unsafe { GetForegroundWindow() } == w;
+    let front = front();
     // real controllers stay out of runs that follow a plan, and of our title while another window is in front
     if plan().is_empty() && front { for h in [xbox(), crate::sony::read().map(|(b, s, p)| (b, rested(s), p))].into_iter().flatten() { add(&mut b, &mut s, &mut p, h); } }
     let key = |k: i32| unsafe { GetAsyncKeyState(k) } < 0;
@@ -150,7 +156,7 @@ extern "sysv64" fn state(_h: i32, out: *mut State) -> i32 {
     0
 }
 extern "sysv64" fn info(_h: i32, out: *mut Info) -> i32 { unsafe { out.write(Info { density: 44.86, touch: [1920, 942], dead: [2, 2], kind: 0, times: 1, there: 1, class: 0, room: [0; 8] }) }; 0 }
-extern "sysv64" fn shake(_h: i32, v: *const [u8; 2]) -> i32 { let [a, b] = unsafe { *v }; shake_all([a as u16 * 257, b as u16 * 257]); 0 }
+extern "sysv64" fn shake(_h: i32, v: *const [u8; 2]) -> i32 { let v = unsafe { *v }.map(|x| x as u16 * 257); let mut a = ASKED.lock().unwrap(); a.0 = v; if !a.1 { shake_all(v); } 0 }
 
 pub fn list(out: &mut HashMap<&'static str, u64>) {
     macro_rules! add { ($($n:ident $f:expr,)*) => { $(out.insert(stringify!($n), $f as *const () as u64);)* } }

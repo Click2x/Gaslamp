@@ -58,8 +58,11 @@ pub fn halfway() -> Vec<u32> {
     // which point of the new picture passes here halfway? Motions from around are tried; of those that lead here the nearest thing wins
     let step = size.at(1) / 2160.0;
     let mut best: Option<(V, V)> = None; // how bad, and the motion found
-    for (x, y) in [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (28.0, 28.0), (-28.0, 28.0), (28.0, -28.0), (-28.0, -28.0)] {
-        let m = motion(p, flow, place + p.two(x, y) * step / size, size, none, last);
+    // in a fast turn what stands before the ground is as far off as the ground moves: so also half of its way there and back
+    let ground = way(p, motion(p, flow, place, size, none, last)) * 0.5;
+    let near = [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (28.0, 28.0), (-28.0, 28.0), (28.0, -28.0), (-28.0, -28.0), (64.0, 0.0), (-64.0, 0.0)];
+    for from in near.map(|(x, y)| place + p.two(x, y) * step / size).into_iter().chain([place + ground, place - ground]) {
+        let m = motion(p, flow, from, size, none, last);
         let m = motion(p, flow, place - way(p, m) * 0.5, size, none, last);
         let from = place - way(p, m) * 0.5;
         let m = motion(p, flow, from, size, none, last);

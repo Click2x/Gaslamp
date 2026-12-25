@@ -301,7 +301,7 @@ impl Make<'_> {
         let v4 = self.b.vec(self.f, 4);
         let n = self.b.global(StorageClassInput, self.i, &[&[DecorationBuiltIn, BuiltInVertexIndex]]);
         let n = self.b.load(self.i, n); let n = self.iu(n);
-        let position = self.b.global(StorageClassOutput, v4, &[&[DecorationBuiltIn, BuiltInPosition]]);
+        let position = self.b.global(StorageClassOutput, v4, &[&[DecorationBuiltIn, BuiltInPosition], &[DecorationInvariant]]);
         let used: Vec<(usize, Id)> = (0..64).filter_map(|k| self.out[k].map(|o| (k, o))).collect();
         let to: Vec<Id> = used.iter().map(|(k, _)| match k { 12 => position, 13..=15 => 0, _ => self.b.global(StorageClassOutput, v4, &[&[DecorationLocation, *k as u32 - 32]]) }).collect();
         for k in 0..32usize {
@@ -857,7 +857,15 @@ impl Make<'_> {
             }
             43 => { let a = self.num(n, 0); let b = self.whole(n, 1); let b = self.ui(b); let x = self.e(GLdexp, &[a, b]); self.out_f(n, x); return Ok(()); }
             45..=47 => {
-                let (a, b) = (self.num(n, 0), self.num(n, 1));
+                let (mut a, mut b) = (self.num(n, 0), self.num(n, 1));
+                // small numbers are rounded towards nothing there: the brightest that fits stays that, and only what is without end is so afterwards.
+                // Rounded to the nearest, a very bright point would have no end, and black or white squares around it
+                if op == 47 { for x in [&mut a, &mut b] {
+                    let (high, low, most) = (self.cf(65504.0), self.cf(-65504.0), self.cf(f32::MAX));
+                    let c = self.e(GNClamp, &[*x, low, high]); let far = self.e(GFAbs, &[*x]);
+                    let fits = self.b.op(FOrdLessThanEqual, self.bo, &[far, most]);
+                    *x = self.b.op(Select, self.f, &[fits, c, *x]);
+                } }
                 let v2 = self.b.vec(self.f, 2); let p = self.b.op(CompositeConstruct, v2, &[a, b]);
                 self.b.ext(self.u, [GPackSnorm2x16, GPackUnorm2x16, GPackHalf2x16][op as usize - 45], &[p])
             }

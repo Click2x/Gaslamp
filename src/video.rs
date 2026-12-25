@@ -39,6 +39,9 @@ fn clock() {
     let mut late: Option<crate::screen::Shown> = None;
     let mut at = Instant::now();
     let mut n = 0u32;
+    // the title gives every second tick a picture by itself. When one is late the next comes a single tick after it, and that can go on for
+    // a second: 50, 17, 50, 17 ms, which is seen although the count is right. Then one picture waits for a tick, and the beat is even again
+    let (mut shown, mut pair, mut held) = (0u32, false, 0);
     loop {
         n += 1;
         let k = crate::ours::speed();
@@ -47,8 +50,13 @@ fn clock() {
         // before the title hears of the next one: it may then draw into this one again
         let taken = late.take().map(|p| crate::screen::show(&p)).is_some();
         let mut s = STATE.lock().unwrap();
-        let next = if n % s.every == 0 { s.next.pop_front() } else { None };
+        let hold = s.every == 1 && pair && held < 3 && n - shown == 1 && s.next.len() == 1;
+        if hold { held += 1; crate::gpu::count("held a tick for an even beat"); }
+        let next = if n % s.every == 0 && !hold { s.next.pop_front() } else { None };
         let Some((i, arg, asked, handed)) = next else { continue };
+        // three in a row that had to be held: the title wants every tick, as while it loads
+        if n - shown >= 2 { if held < 3 { pair = true; } if n - shown > 2 || !pair { held = 0; } } else { (pair, held) = (false, 0); }
+        shown = n;
         s.status = Status { count: s.status.count + 1, time: now(), tsc: tsc(), arg, asked, waiting: s.next.len() as i32, now: i, ..s.status };
         let data = (arg << 16) | ((s.status.count as i64 & 15) << 12) | (now() as i64 & 0xfff);
         let (count, tell, picture) = (s.status.count, s.tell.clone(), usize::try_from(i).ok().and_then(|i| s.pictures[i]));

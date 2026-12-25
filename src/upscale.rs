@@ -86,6 +86,8 @@ pub fn program(flow: bool) -> Vec<u32> {
     let (mut across, mut down) = (None::<V>, None::<V>);
     let (mut sum, mut weight, mut mean, mut square, mut low, mut high, mut near) = (None::<V>, None::<V>, None::<V>, None::<V>, None::<V>, None::<V>, None::<V>);
 
+    let mut near_at: Option<V> = None; // where the nearest of them is
+
     fn put<'a>(s: &mut Option<V<'a>>, v: V<'a>, f: impl Fn(V<'a>, V<'a>) -> V<'a>) { *s = Some(match *s { Some(s) => f(s, v), None => v }); }
 
     for y in -1..=1 { for x in -1..=1 {
@@ -98,7 +100,9 @@ pub fn program(flow: bool) -> Vec<u32> {
         put(&mut mean, c, |a, b| a + b); put(&mut square, c * c, |a, b| a + b);
         put(&mut low, c, |a, b| a.min(b)); put(&mut high, c, |a, b| a.max(b));
         put(&mut across, c.at(0) * x as f32, |a, b| a + b); put(&mut down, c.at(0) * y as f32, |a, b| a + b);
-        put(&mut near, p.fetch(depth, at).at(0), |a, b| a.min(b));
+        let d = p.fetch(depth, at).at(0);
+        near_at = Some(match (near, near_at) { (Some(n), Some(a)) => d.less(n).choose(at.to_num(), a), _ => at.to_num() });
+        put(&mut near, d, |a, b| a.min(b));
     } }
     let (sum, weight, mean, square, low, high, near) = (sum.unwrap(), weight.unwrap(), mean.unwrap() / 9.0, square.unwrap() / 9.0, low.unwrap(), high.unwrap(), near.unwrap());
     let now = sum / weight.max(p.num(1e-5));
@@ -216,7 +220,12 @@ pub fn program(flow: bool) -> Vec<u32> {
     p.write(keep, me, p.all(&[new, total.min(p.num(16.0)) / 16.0]));
     p.write(out, me, p.all(&[sharp, one]));
     p.write(p.given(16 + MANY as u32), me, p.all(&[away, away, away, one]));
-    if flow { p.write(p.given(14 + MANY as u32), me, p.all(&[way, away, alone])); }
+    // for the pictures in between nothing is mixed: at the edge of what moves by itself a mixture would be a movement that nobody has. The
+    // distance is that of the nearest point around, so whether it moves by itself is asked there too
+    if flow {
+        let alone = p.num(0.5).less(p.sample(moved, linear, (near_at.unwrap() + 0.5) / from).at(3));
+        p.write(p.given(14 + MANY as u32), me, p.all(&[alone.choose(own, camera) * turn, away, alone.choose(one, p.num(0.0))]));
+    }
     }
     pen.done()
 }
