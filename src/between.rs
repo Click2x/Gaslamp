@@ -78,12 +78,15 @@ pub fn halfway() -> Vec<u32> {
     let old = cubic(p, before, linear, at_old, size);
     // in the old picture something nearer may have stood in front of it, or it was outside
     let there = motion(p, flow_before, at_old, size, none, last).at(2);
-    let seen = (m.at(2) * 0.9 - 0.1).less(there).and(zero.less(at_old.at(0))).and(at_old.at(0).less(one)).and(zero.less(at_old.at(1))).and(at_old.at(1).less(one));
+    fn inside<'a>(p: &'a Pen, a: V<'a>) -> V<'a> { let (zero, one) = (p.num(0.0), p.num(1.0)); zero.less(a.at(0)).and(a.at(0).less(one)).and(zero.less(a.at(1))).and(a.at(1).less(one)) }
+    let seen = (m.at(2) * 0.9 - 0.1).less(there).and(inside(p, at_old));
     let off = (new - old).abs();
     let off = off.at(0).max(off.at(1)).max(off.at(2));
     // where both differ much the motion is not to be trusted: one picture alone gives no double lines
     let trust = (one - (off - 0.08) * 6.0).clamp(zero, one);
     let mixed = new.mix(old, seen.choose(trust * 0.5, zero));
+    // what leaves the picture is beyond the edge of the new one already: there is nothing but its last row, pulled out into streaks
+    let mixed = inside(p, at_now).choose(mixed, inside(p, at_old).choose(old, new));
     // nothing of the new picture leads here: it was only to be seen in the old one, and goes on as it went
     let w = motion(p, flow_before, place, size, none, last);
     let w = motion(p, flow_before, place + way(p, w) * 0.5, size, none, last);

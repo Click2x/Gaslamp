@@ -77,7 +77,7 @@ struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ 
 struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64 }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
-struct Code { /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
+struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften, /** pulls the colours apart at the sides */ Fringe }
 struct Bound { module: u64, code: usize, own: u64, pictures: Vec<usize>, known: Known, /** its lamps send rays */ lamps: bool, /** the places that go from corners to points */ passes: u32 }
@@ -149,7 +149,7 @@ pub struct State {
     /// our window, when there is one
     screen: bool,
     g: Gfx, table: &'static [AtomicU32], from: u64,
-    /** of a draw with two programs before the points: where the first one lies */ first: u64, /** and where the last of three */ third: u64, pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, crate::ahead::Pipe>, patience: crate::ahead::Patience, /** programs for points by what else belongs to their draws, and the last one that was translated */ families: HashMap<Vec<u32>, crate::ahead::Family>, newest: Option<(u64, Ask)>, frame: u64,
+    /** what was translated in earlier sessions */ kept: crate::kept::Kept, /** of a draw with two programs before the points: where the first one lies */ first: u64, /** and where the last of three */ third: u64, pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, crate::ahead::Pipe>, patience: crate::ahead::Patience, /** programs for points by what else belongs to their draws, and the last one that was translated */ families: HashMap<Vec<u32>, crate::ahead::Family>, newest: Option<(u64, Ask)>, frame: u64,
     /// pictures that were replaced by another size, and in which picture of the title
     gone: Vec<(usize, u64)>,
     inside: Option<Vec<u32>>, said: HashSet<String>, asked: Option<(Stage, u64)>,
@@ -298,7 +298,7 @@ pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap
 /// The title gives a finished picture away. Made ready here, the window can show it later without asking the drawing for anything.
 pub fn hand(p: &Picture) -> Option<crate::screen::Handed> { let mut out = None; if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.screen { match s.hand(p) { Ok(h) => out = Some(h), Err(e) => s.say(&e) } } } out }
 /// The bookkeeping for a picture that was just shown.
-pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
+pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
 /// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
 fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
@@ -357,7 +357,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -577,7 +577,7 @@ impl State {
         let lit = if stage == Stage::Pixel { gcn::lamps_given(&ins, &which, &fixed) } else { vec![] };
         let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR => Known::Smear, crate::looks::SOFTEN => Known::Soften, crate::looks::FRINGE => Known::Fringe, _ => Known::Other };
         let passes = shade::passes(&ins, stage);
-        self.codes.insert(key, Code { passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins, which, facts: Arc::new(Facts { needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
+        self.codes.insert(key, Code { sum: crate::kept::code(&words), passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins, which, facts: Arc::new(Facts { needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
         Ok(key)
     }
 
@@ -699,14 +699,16 @@ impl State {
             }
         }
         let module = if let Some(m) = c.made.get(&ask) { *m } else {
+            let id = crate::kept::id(c.sum, &ask);
+            let m = if let Some(m) = self.kept.find(id) { count("programs kept from before"); Some(m) } else {
             count("programs made");
             let _t = took("making programs");
             let r = shade::make(&c.ins, &c.which, &ask);
             let m = match r {
                 Ok(s) => { if let Ok(f) = std::env::var("BB_LOOK") { let _ = std::fs::write(format!("{f}/{:?}_{a:x}_{}.spv", ask.stage, c.made.len()), s.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()); }
-                    for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } Some(self.g.program(&s.words)?) }
+                    for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } let m = self.g.program(&s.words)?; self.kept.made(id, m, &s.words); Some(m) }
                 Err(e) => { c.made.insert(ask, None); c.hopeless = true; return Err(e); }
-            };
+            }; m };
             if ask.stage == Stage::Pixel { self.newest = Some((a, ask.clone())); }
             c.made.insert(ask, m); m
         };
@@ -1223,6 +1225,7 @@ impl State {
         let particles = { let c = &self.codes[&key].ins; c.len() > 1000 && c.iter().any(|n| matches!(n.what, gcn::Do::Share(61 | 62))) };
         let k = vec![0, b.module as u32, (b.module >> 32) as u32];
         if !self.pipes.contains_key(&k) {
+            self.kept.computed(b.module);
             let (c, device, cache, layout, module) = (self.g.c, self.g.device, self.g.cache, self.g.layout, b.module);
             self.pipes.insert(k.clone(), (if particles { crate::ahead::Pipe::slowly } else { crate::ahead::Pipe::from })(move || {
                 let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout, base_pipeline_index: -1, ..Default::default() };
@@ -1494,13 +1497,13 @@ impl State {
             }
         }
         // soft discs: 4 for the kind of division it knows, one point each (`shade::disc`)
-        // and points that a third program makes strips of (`shade::strip`): from points, into strips, up to 8 corners
+        // and points that a third program makes strips of (`shade::strip`): from points, into strips, up to 64 corners
         let kind = if c[0x2d5] & 0x7f == 0x45 && r.user[0x242] == 9 && c[0x2d6] >> 8 & 63 == 1 && c[0x2db] & 0x1f == 2 { 1 }
-            else if c[0x2d5] & 0x7f == 0x30 && r.user[0x242] == 1 && c[0x29b] & 63 == 2 && matches!(c[0x2ce], 4 | 8) { c[0x2ce] } else { 0 };
+            else if c[0x2d5] & 0x7f == 0x30 && r.user[0x242] == 1 && c[0x29b] & 63 == 2 && (3..=64).contains(&c[0x2ce]) { c[0x2ce] } else { 0 };
         let discs = kind > 0;
         let place = |k: usize| ((r.sh[k] as u64) << 8 | (r.sh[k + 1] as u64 & 0xff) << 40) & 0xff_ffff_ffff;
         (self.first, self.third) = match kind { 0 => (0, 0), 1 => (place(0x148), 0), _ => (place(0xc8), place(0x48)) };
-        if c[0x2d5] & 0x7f != 0 && !discs { return Err(format!("draws with more kinds of programs than two: {:x}, kind {}", c[0x2d5], r.user[0x242])); }
+        if c[0x2d5] & 0x7f != 0 && !discs { count("draws left out: a program for corners of an unknown kind"); return Err(format!("draws with more kinds of programs than two: {:x}, kind {}, makes shapes of kind {:x} with up to {} corners", c[0x2d5], r.user[0x242], c[0x29b], c[0x2ce])); }
         let mode = c[0x202] >> 4 & 7;
         if mode > 1 { return Ok(()); } // only tidies what the console keeps beside its pictures
         self.next()?;
@@ -1620,7 +1623,7 @@ impl State {
                 if let Some(m) = self.part(start, 2 * crate::ahead::AROUND) { f.met(a, &ask, m, start, &job); }
                 self.families.insert(one, f);
             }
-            count("pipelines made"); self.pipes.insert(key.clone(), crate::ahead::Pipe::new(job));
+            count("pipelines made"); self.kept.drawn(&key, &job); self.pipes.insert(key.clone(), crate::ahead::Pipe::new(job));
         }
         // an object of the scene may come a little later; what fills the whole picture, or is kept for later ones, may not
         let late = big == MORE && indexed && depth.is_some();

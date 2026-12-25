@@ -20,7 +20,14 @@ pub struct Job {
 }
 impl Clone for Job { fn clone(&self) -> Job { Job { blends: self.blends.clone(), forms: self.forms.clone(), ..*self } } }
 impl Job {
-    fn make(&self) -> Res<u64> {
+    /// The same for a program that only calculates.
+    pub fn compute(&self, module: u64) -> Res<u64> {
+        let i = ComputePipelineCreateInfo { stage: PipelineShaderStageCreateInfo { stage: SHADER_STAGE_COMPUTE_BIT, module, p_name: c"main".as_ptr() as u64, ..Default::default() }, layout: self.layout, base_pipeline_index: -1, ..Default::default() };
+        let mut p = 0;
+        ok(unsafe { (self.c.create_compute_pipelines)(self.device, self.cache, 1, &i, std::ptr::null(), &mut p) }, "a compute program")?;
+        Ok(p)
+    }
+    pub fn make(&self) -> Res<u64> {
         let main = c"main".as_ptr() as u64;
         let mut stages = vec![PipelineShaderStageCreateInfo { stage: SHADER_STAGE_VERTEX_BIT, module: self.vertex, p_name: main, ..Default::default() }];
         if let Some(p) = self.pixel { stages.push(PipelineShaderStageCreateInfo { stage: SHADER_STAGE_FRAGMENT_BIT, module: p, p_name: main, ..Default::default() }); }
@@ -154,6 +161,8 @@ impl Family {
         Some(Ask { forms, record: self.rays && m.lamps, ..ask.clone() })
     }
 }
+/// Work that nobody waits for.
+pub fn beside(work: impl FnOnce() + Send + 'static) { let _ = hands(1).lock().unwrap().send(Box::new(work)); }
 type Work = Box<dyn FnOnce() + Send>;
 /// Threads for work beside: 0 what a draw waits for, 1 what may be needed later, 2 what takes very long.
 fn hands(which: usize) -> &'static Mutex<Sender<Work>> {

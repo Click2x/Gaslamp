@@ -483,11 +483,17 @@ impl Make<'_> {
         match n.what {
             Do::Sopp(0 | 10 | 12..=15 | 19..=22 | 1 | 8) => Ok(()),
             Do::Sopp(16) => {
-                // one more corner of the strip is done
-                if let (Some((_, _, made)), 0x22) = (self.strip, n.imm & 0x3f) {
+                // one more corner is done, the strip ends here and another may begin, or both
+                if let (Some((_, last, made)), 2) = (self.strip, n.imm & 15) {
                     let e = self.active(); let (one, zero) = (self.c(1), self.c(0));
-                    let was = self.b.load(self.u, made); let more = self.pick(e, one, zero); let now = self.u2(IAdd, was, more);
-                    self.b.store(made, now);
+                    if n.imm & 0x20 != 0 { let was = self.b.load(self.u, made); let more = self.pick(e, one, zero); let now = self.u2(IAdd, was, more); self.b.store(made, now); }
+                    if n.imm & 0x10 != 0 {
+                        // our triangle has corners on both sides of the end: there is none, however many corners still come
+                        let was = self.b.load(self.u, made); let left = self.u2(ISub, last, was);
+                        let across = self.b2(ULessThanEqual, left, one); let across = self.pick(across, one, zero); let across = self.pick(e, across, zero); let across = self.any(across);
+                        let never = self.c(0x8000_0000); let now = self.pick(across, never, was);
+                        self.b.store(made, now);
+                    }
                 }
                 Ok(())
             }
@@ -499,13 +505,12 @@ impl Make<'_> {
                 let k = self.c(n.imm);
                 let v = if n.flags & OFFEN != 0 { self.get(n.src[0] + 256, 0) } else { self.c(0) };
                 let far = self.get(n.src[1], n.lit);
-                let by = |k: u32| k.trailing_zeros();
                 let i = match way {
                     // the console keeps 64 points side by side: from one number to the next it is 4 bytes when written, 256 when read
                     0 => { let two = self.c(2); self.u2(ShiftRightLogical, k, two) }
                     1 => { let i = self.u2(IAdd, far, k); let i = self.u2(IAdd, i, v); let e = self.c(8); self.u2(ShiftRightLogical, i, e) }
                     2 => { let i = self.u2(IAdd, v, k); let two = self.c(2); self.u2(ShiftRightLogical, i, two) }
-                    _ => { let i = self.u2(IAdd, far, k); let s = self.c(by(64 * many)); let i = self.u2(ShiftRightLogical, i, s); let m = self.c(many); let i = self.u2(IMul, i, m); self.u2(IAdd, i, corner) }
+                    _ => { let i = self.u2(IAdd, far, k); let s = self.c(64 * many); let i = self.u2(UDiv, i, s); let m = self.c(many); let i = self.u2(IMul, i, m); self.u2(IAdd, i, corner) }
                 };
                 let most = self.c(room - 1);
                 let i = self.b.ext(self.u, GUMin, &[i, most]);
@@ -516,7 +521,7 @@ impl Make<'_> {
                 } else {
                     let mut x = self.b.load(self.u, p);
                     // a triangle that was not made is nothing: all its corners are 0
-                    if way == 3 { let made = self.b.load(self.u, made); let there = self.b2(ULessThan, last, made); let zero = self.c(0); x = self.pick(there, x, zero); }
+                    if way == 3 { let made = self.b.load(self.u, made); let there = self.b2(SLessThan, last, made); let zero = self.c(0); x = self.pick(there, x, zero); }
                     self.set_v(n.dst as usize, x);
                 }
                 Ok(())
@@ -1437,7 +1442,7 @@ pub fn disc(first: Vec<Ins>, second: Vec<Ins>) -> Res<Vec<Ins>> {
     o.extend(second.into_iter().map(|mut n| { n.place += from + 32; n }));
     Ok(o)
 }
-/// The title's sparks and trails: a point goes through a program that makes a strip of up to so many corners of it, and a third one
+/// The title's sparks and trails: a point goes through a program that makes a strip, or several, of up to so many corners of it, and a third one
 /// hands those on. Here too all run one after the other, for each corner of each triangle.
 pub fn strip(first: Vec<Ins>, second: Vec<Ins>, third: Vec<Ins>) -> Res<Vec<Ins>> {
     let turn = |c: Vec<Ins>, from: u8, to: u8| -> Res<Vec<Ins>> {
