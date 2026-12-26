@@ -7,14 +7,14 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 
 **Early days.** This is a work in progress for curious people, not something to play through.
 
-## State (24 December 2026)
+## State (26 December 2026)
 
 | Works | Not yet |
 |---|---|
 | Title screen, menus, character creator, opening scene | Sound and films are new and were only tried for minutes |
-| Saving, and going on with a save | Most places: only the first room, a part of Central Yharnam and the Hunter's Dream were visited, and nobody has played for long |
-| Walking and looking around in those three places | Graphics cards other than the RTX 3090 are untested |
-| 29 to 30 pictures per second (the game's own limit is 30) | Typing a name, mouse, vibration on PlayStation controllers |
+| Saving, and going on with a save | Most of each place: twelve were visited for under a minute each, and nobody has played for long |
+| Walking and looking around in twelve places, among them Central Yharnam, the Hunter's Dream, the Cathedral Ward and Cainhurst | Graphics cards other than the RTX 3090 are untested |
+| 29 to 30 pictures per second (the game's own limit is 30); about 25 in Cainhurst with everything on | Typing a name, mouse, vibration on PlayStation controllers |
 
 Some system functions are still missing or simplified, so expect it to stop in places nobody has been to.
 

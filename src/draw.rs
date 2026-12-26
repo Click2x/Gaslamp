@@ -44,7 +44,15 @@ struct Pic {
     calm: u32, few: u64,
     /// a finer picture shown in its place (`finer`), and the sum of the bytes that is for
     fine: Option<(u64, usize)>,
+    /// it was laid aside once and needed again: it stays
+    stays: bool,
 }
+/// A drawn picture nobody looked at for a while, in the PC's memory. It comes back when the title names it again.
+struct Laid { at: u64, bytes: u64, width: u32, height: u32, format: u32, order: Option<Order>, pitch: u32, targeted: bool, filled: Option<[u32; 2]>, used: u64, piece: gfx::Piece, size: u64 }
+/// After how many pictures without use, from what size on, and how much of them at most.
+const IDLE: u64 = 45;
+const LAID_FROM: u64 = 1 << 20;
+const LAID_MOST: u64 = 512 << 20;
 /// For our own upscaling (`upscale`).
 #[derive(Default)]
 struct Up {
@@ -166,6 +174,8 @@ pub struct State {
     /// threads that look at still blocks ahead of us, and the blocks asked for in this picture
     scout: crate::scout::Scout, asked_for: Vec<u32>,
     gone: Vec<(usize, u64)>,
+    /// drawn pictures in the PC's memory, those of the card that go there next, and their room once it is not needed
+    laid: Vec<Laid>, to_lay: Vec<usize>, laid_old: Vec<(gfx::Piece, u64)>,
     /// how many corners the shape has that is drawn now
     corners: u32,
     /// its list of numbers: where, whether they are whole words, and what is added to each; and how many corners those reach, once that is asked
@@ -337,7 +347,7 @@ pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap
 /// The title gives a finished picture away. Made ready here, the window can show it later without asking the drawing for anything.
 pub fn hand(p: &Picture) -> Option<crate::screen::Handed> { let mut out = None; if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.screen { match s.hand(p) { Ok(h) => out = Some(h), Err(e) => s.say(&e) } } } out }
 /// The bookkeeping for a picture that was just shown.
-pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
+pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.lay_aside() { s.say(&e); } if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
 /// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
 fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
@@ -377,6 +387,13 @@ fn left_to_show() -> bool {
     if l.1 > 0 { l.1 += 1; } else if many > 4 && crate::video::shown() > from { l.1 = 1; println!("LEFT  {many} draws in picture {}", crate::video::shown()); }
     (1..=12).contains(&l.1)
 }
+/// BB_ROOMS also tells of every picture of 2 MB and more when it is made and when it goes.
+fn told_rooms() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_ROOMS").is_some()) }
+/// After how many pictures without use a drawn one is laid aside, and whether one that was needed again stays. BB_LAY=0: none are, to compare;
+/// BB_LAY=3: after three already, and again and again; every other one comes back at once and is compared.
+fn lies_after() -> (u64, bool) { static N: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new(); *N.get_or_init(|| std::env::var("BB_LAY").ok().and_then(|v| v.parse().ok()).map_or((IDLE, true), |n| (n, false))) }
+/// All of a plain picture, to or from a buffer with its rows one after the other.
+fn plain_copy(width: u32, height: u32) -> BufferImageCopy { BufferImageCopy { image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() }, image_extent: Extent3D { width, height, depth: 1 }, ..Default::default() } }
 /// BB_SURE=1: answers about still memory are compared with all of it at that moment, and counted.
 fn test_sure() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_SURE").is_some()) }
 /// BB_PACE: whether a picture took long enough on its way to the card to be named.
@@ -411,7 +428,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -487,6 +504,11 @@ impl State {
         let plenty = self.g.held < most && self.g.places() < gfx::IMAGES / 2;
         let full = !plenty && self.g.held > self.g.many / 20 * 17;
         for (p, over) in idle { if over || full && self.pics[p].used + 3 * age < now { self.replaced(p); count(if over { "drawn pictures given back, their memory used anew" } else { "drawn pictures given back, the card nearly full" }); } }
+        // Many pictures are drawn once, on arrival, and never again. Nothing says so, and only the card has them: they are laid aside.
+        // Those whose memory was used anew are gone on the console as well
+        let gone: Vec<usize> = (0..self.laid.len()).rev().filter(|k| { let l = &self.laid[*k]; self.pics_over(l.at, l.bytes).into_iter().any(|q| { let y = &self.pics[q]; y.used > l.used + 2 && (y.drawn || y.targeted || y.looked != u64::MAX && y.looked > l.used) }) }).collect();
+        for k in gone { let l = self.laid.remove(k); self.laid_old.push((l.piece, self.frame)); count("pictures laid aside whose memory was used anew"); }
+        self.to_lay = if lies_after().0 > 0 { (0..self.pics.len()).filter(|k| self.may_lie(*k)).collect() } else { vec![] };
         // with plenty of room they stay longer, but not for ever: what a place left behind is of no use in the next. A few at a time
         let (age, some) = if plenty { (900, 64) } else { (age, usize::MAX) };
         let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.used.max(if x.looked == u64::MAX { 0 } else { x.looked }) + age < self.frame }).take(some).collect();
@@ -516,6 +538,7 @@ impl State {
             self.g.drop_image((std::mem::take(&mut x.image), x.memory.0, x.memory.1), views.into_iter().map(|(k, (v, n))| (v, (k.1 != 99).then_some((if k.1 >> 8 & 1 == 1 { 2 } else { 0 }, n)))));
             count("replaced pictures given back");
         }
+        while let Some(k) = self.laid_old.iter().position(|o| o.1 + 4 < frame) { let (p, _) = self.laid_old.swap_remove(k); self.g.drop_aside(p); }
     }
     /// Before a draw: our own numbers may only be written over when the card is done with them, and never within a draw.
     /// Before a draw or a program. Once the card was waited for, the title may use its memory for other things: copies of its tables count no more.
@@ -692,7 +715,71 @@ impl State {
     /// The first picture at this address that fits.
     fn find(&self, a: u64, fits: impl Fn(&Pic) -> bool) -> Option<usize> { self.by.get(&a)?.iter().copied().find(|k| fits(&self.pics[*k])) }
     /// A picture was replaced: it stays for what already uses it, but is found no more.
-    fn replaced(&mut self, p: usize) { let (a, n) = (self.pics[p].at, self.pics[p].bytes); if n > 0 { for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get_mut(&page) { l.retain(|k| *k != p); } } } let a = std::mem::replace(&mut self.pics[p].at, 1); if let Some(l) = self.by.get_mut(&a) { l.retain(|k| *k != p); } self.besides.retain(|k| *k != p); self.gone.push((p, self.frame)); }
+    fn replaced(&mut self, p: usize) {
+        if told_rooms() && self.pics[p].memory.1 >= 2 << 20 { let x = &self.pics[p]; println!("ROOMS - picture {}: {p} at {:x}, last used {}, {}", self.frame, x.at, x.used, if x.drawn || x.targeted { "drawn" } else { "texture" }); }
+        let (a, n) = (self.pics[p].at, self.pics[p].bytes); if n > 0 { for page in a >> 16..=(a + n - 1) >> 16 { if let Some(l) = self.over.get_mut(&page) { l.retain(|k| *k != p); } } } let a = std::mem::replace(&mut self.pics[p].at, 1); if let Some(l) = self.by.get_mut(&a) { l.retain(|k| *k != p); } self.besides.retain(|k| *k != p); self.gone.push((p, self.frame));
+    }
+    /// Whether a drawn picture may be laid aside: a plain one with colours that nothing else goes with.
+    fn may_lie(&self, p: usize) -> bool {
+        let x = &self.pics[p];
+        x.at > OURS && x.image != 0 && x.bytes > 0 && x.drawn && !x.stale && !(x.stays && lies_after().1) && x.big == 0 && x.beside == 0 && x.fine.is_none() && (x.depth, x.layers, x.levels, x.room) == (1, 1, 1, 1)
+            && gfx::aspect(x.format) == IMAGE_ASPECT_COLOR_BIT && !pressed(x.format) && x.memory.1 >= LAID_FROM && x.used + lies_after().0 < self.frame && !self.on_screen(p)
+    }
+    /// One picture goes from the card to the PC's memory: one at a time, as room there takes a millisecond or more to get.
+    fn lay_aside(&mut self) -> Res<()> {
+        let Some(p) = self.to_lay.pop() else { return Ok(()) };
+        if !self.may_lie(p) { return Ok(()); }
+        let x = &self.pics[p];
+        let (size, card) = (x.width as u64 * x.height as u64 * size_of_form(x.format) as u64, x.memory.1);
+        if self.laid.iter().map(|l| l.size).sum::<u64>() + size > LAID_MOST { return Ok(()); }
+        let _t = took("laying pictures aside");
+        self.close();
+        let piece = self.g.aside(size)?;
+        self.g.begin()?; self.g.barrier();
+        let x = &self.pics[p];
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, piece.buffer, 1, &plain_copy(x.width, x.height)) };
+        self.g.barrier();
+        self.laid.push(Laid { at: x.at, bytes: x.bytes, width: x.width, height: x.height, format: x.format, order: x.order, pitch: x.pitch, targeted: x.targeted, filled: x.filled, used: x.used, piece, size });
+        self.replaced(p);
+        count("drawn pictures laid aside"); crate::gpu::add("KB of drawn pictures laid aside", card >> 10);
+        crate::gpu::most("MB of pictures laid aside at most", self.laid.iter().map(|l| l.size).sum::<u64>() >> 20);
+        if !lies_after().1 && p % 2 == 0 { self.lay_test()?; }
+        Ok(())
+    }
+    /// For BB_LAY=3: the one just laid aside comes back at once, is read once more, and both must be the same to the byte.
+    fn lay_test(&mut self) -> Res<()> {
+        let Some(l) = self.laid.last() else { return Ok(()) };
+        let (a, size, form, w, h, piece) = (l.at, l.size, l.format, l.width, l.height, l.piece);
+        self.back(a, None)?;
+        let p = self.pics.iter().rposition(|x| x.at == a && x.format == form).ok_or("it did not come back")?;
+        let again = self.g.aside(size)?;
+        self.g.begin()?; self.g.barrier();
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, again.buffer, 1, &plain_copy(w, h)) };
+        self.g.barrier();
+        self.finish()?; // what was laid aside is only given back some pictures later
+        let of = |p: gfx::Piece| unsafe { std::slice::from_raw_parts(p.seen as *const u8, size as usize) };
+        let (one, two) = (of(piece), of(again));
+        count(if one != two { println!("WRONG a picture laid aside came back changed: {a:x} {w}x{h} form {form}"); "laid aside: came back CHANGED" } else if one.iter().all(|b| *b == one[0]) { "laid aside: came back the same, one value only" } else { "laid aside: came back the same" });
+        self.g.drop_aside(again);
+        Ok(())
+    }
+    /// Pictures laid aside that begin here, with points of this size, come back onto the card.
+    fn back(&mut self, a: u64, size: Option<u32>) -> Res<()> {
+        while let Some(k) = self.laid.iter().position(|l| l.at == a && size.is_none_or(|s| s == size_of_form(l.format))) {
+            // first the room on the card: without it the picture stays where it is
+            let l = &self.laid[k]; let (at_, w, h, form, order, pitch, bytes) = (l.at, l.width, l.height, l.format, l.order, l.pitch, l.bytes);
+            let p = self.new_pic(at_, w, h, 1, 1, 1, form, order, pitch, bytes, 0)?;
+            let l = self.laid.remove(k);
+            self.g.begin()?; self.g.barrier();
+            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, l.piece.buffer, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &plain_copy(l.width, l.height)) };
+            self.g.barrier();
+            let x = &mut self.pics[p];
+            (x.drawn, x.stale, x.targeted, x.filled, x.stays) = (true, false, l.targeted, l.filled, true);
+            self.laid_old.push((l.piece, self.frame));
+            count("drawn pictures brought back");
+        }
+        Ok(())
+    }
     /// Whether work that is not finished yet may write there.
     fn busy(&self, a: u64, n: u64) -> bool {
         self.pending.has(a, n)
@@ -706,6 +793,8 @@ impl State {
     /// Memory was written: pictures that stand for it are taken from there again.
     fn touched(&mut self, a: u64, n: u64) {
         for k in self.pics_over(a, n) { let p = &mut self.pics[k]; p.stale = true; p.drawn = false; p.filled = None; }
+        // what is laid aside is older than what was written now
+        while let Some(k) = self.laid.iter().position(|l| l.at < a + n && a < l.at + l.bytes) { let l = self.laid.remove(k); self.laid_old.push((l.piece, self.frame)); count("pictures laid aside that were written over"); }
         for k in &self.besides { let p = &mut self.pics[*k]; if p.beside != 0 && a <= p.beside && p.beside < a + n { p.wipe = true; } }
     }
     /// The pictures that lie over a stretch of memory, in the order they were made.
@@ -950,9 +1039,10 @@ impl State {
         self.close();
         let (image, memory, size) = self.g.image(&i)?;
         count("pictures made");
+        if told_rooms() && size >= 2 << 20 { println!("ROOMS + picture {}: {} at {a:x}, {width}x{height}x{depth}, {layers} layers, {room} levels, form {format}, size {big}, {:.1} MB", self.frame, self.pics.len(), size as f64 / 1048576.0); }
         self.by.entry(a).or_default().push(self.pics.len());
         if bytes > 0 { for page in a >> 16..=(a + bytes - 1) >> 16 { self.over.entry(page).or_default().push(self.pics.len()); } }
-        self.pics.push(Pic { at: a, bytes, width, height, depth, layers, levels, format, order, pitch, image, room, memory: (memory, size), views: HashMap::default(), drawn: false, stale: true, looked: u64::MAX, sum: 0, fresh: 0, beside: 0, wipe: false, filled: None, targeted: false, used: self.frame, big, calm: 0, few: 0, fine: None });
+        self.pics.push(Pic { at: a, bytes, width, height, depth, layers, levels, format, order, pitch, image, room, memory: (memory, size), views: HashMap::default(), drawn: false, stale: true, looked: u64::MAX, sum: 0, fresh: 0, beside: 0, wipe: false, filled: None, targeted: false, used: self.frame, big, calm: 0, few: 0, fine: None, stays: false });
         Ok(self.pics.len() - 1)
     }
     fn clear(&mut self, p: usize, color: [f32; 4]) {
@@ -981,6 +1071,7 @@ impl State {
     /// The picture a description means: one that is on the card already, or a new one.
     fn picture(&mut self, t: &Told, store: bool) -> Res<(usize, u32, u32)> {
         let (form, size, side) = format(t.data, t.number).ok_or_else(|| format!("a picture of form {} with numbers {}", t.data, t.number))?;
+        if !self.laid.is_empty() { self.back(t.at, Some(size))?; }
         // on the card already: drawn, or used before
         let near = |a: u32, b: u32| a.abs_diff(b) < 64;
         let hit = self.find(t.at, |p| if gfx::aspect(p.format) != IMAGE_ASPECT_COLOR_BIT { near(p.width, t.width) && !store && t.data != 1 } else { size_of_form(p.format) == size && family(p.format) == family(form) && p.depth == t.depth
@@ -1320,6 +1411,7 @@ impl State {
         let place = |d: &[u32]| (d[0] as u64 | (d[1] as u64 & 0xff) << 32, (d[1] >> 16 & 0x3fff) as u64 * d[2] as u64);
         let ((from, n), (to, m)) = (place(&user[4..8]), place(&user[8..12]));
         let n = n.min(m).min(groups[0] as u64 * 256);
+        if !self.laid.is_empty() { self.back(from, None)?; }
         let Some(p) = self.find(from, |p| p.drawn && !p.stale) else { return Ok(false) };
         let x = &self.pics[p];
         let (order, bytes, w, h, d, layers, levels, form, pitch, big) = (x.order, x.bytes, x.width, x.height, x.depth, x.layers, x.levels, x.format, x.pitch, x.big);
@@ -1636,6 +1728,7 @@ impl State {
         let high = (used[2].abs() * 2.0) as u32;
         let height = if high < rows && rows - high < 64 && high > 0 { high } else { rows };
         let fits = |h: u32| h <= rows && rows - h <= 128;
+        if !self.laid.is_empty() { self.back(a, Some(size))?; }
         let p = match self.find(a, |p| size_of_form(p.format) == size && p.pitch == width && p.width <= width && fits(p.height) && p.depth == 1) { Some(p) => p, None => {
             let order = tile::order(c[5] & 31);
             self.new_pic(a, width, height, 1, 1, 1, form, order, width, width as u64 * rows as u64 * size as u64, wants_more(width, height) as u8)?

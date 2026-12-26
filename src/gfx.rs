@@ -279,6 +279,9 @@ impl Gfx {
         unsafe { (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r); (self.c.destroy_buffer)(self.device, p.buffer, std::ptr::null()); }
         self.give(p.memory, r.size.max(size));
     }
+    /// Room for a picture in the PC's own memory, and giving it back. Not counted as the card's.
+    pub fn aside(&self, size: u64) -> Res<Piece> { self.buffer_of(size, MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT | MEMORY_PROPERTY_HOST_CACHED_BIT) }
+    pub fn drop_aside(&self, p: Piece) { unsafe { (self.c.destroy_buffer)(self.device, p.buffer, std::ptr::null()); (self.c.free_memory)(self.device, p.memory, std::ptr::null()); } }
     /// Gives the card memory that is already there.
     fn import(&self, from: u64, size: u64) -> Res<Piece> { unsafe {
         const HOST: u32 = EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
