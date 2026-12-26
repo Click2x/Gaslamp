@@ -79,7 +79,7 @@ struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ 
 struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64 }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
-struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Vec<gcn::Ins>, which: Vec<[usize; 2]>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
+struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Arc<Vec<gcn::Ins>>, which: Arc<Vec<[usize; 2]>>, /** translations that a thread beside works on */ coming: HashMap<Ask, std::sync::mpsc::Receiver<Res<shade::Shader>>>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften, /** pulls the colours apart at the sides */ Fringe }
 struct Bound { module: u64, code: usize, own: u64, pictures: Vec<usize>, known: Known, /** its lamps send rays */ lamps: bool, /** the places that go from corners to points */ passes: u32 }
@@ -139,7 +139,7 @@ fn waiting_writes_are_found() {
 struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil: [u32; 2], bias: [u32; 3] }
 /// A block of the title's memory of 64 KB, for the mirror on the card.
 #[derive(Clone, Copy, Default)]
-struct Block { sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool }
+struct Block { sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool, /** it changed before where the few places do not see it */ sly: bool }
 const BLOCK: u64 = 1 << 16;
 /// The layer for menus: limited to 0 to 1 as the title's own target is, but finer, as its colours are multiplied once more.
 const LAYER: u32 = FORMAT_R16G16B16A16_UNORM;
@@ -153,6 +153,14 @@ pub struct State {
     g: Gfx, table: &'static [AtomicU32], from: u64,
     /** what was translated in earlier sessions */ kept: crate::kept::Kept, /** of a draw with two programs before the points: where the first one lies */ first: u64, /** and where the last of three */ third: u64, pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, crate::ahead::Pipe>, patience: crate::ahead::Patience, /** programs for points by what else belongs to their draws, and the last one that was translated */ families: HashMap<Vec<u32>, Arc<Mutex<crate::ahead::Family>>>, newest: Option<(u64, Ask)>, frame: u64,
     /// pictures that were replaced by another size, and in which picture of the title
+    /// whether what is drawn now may come a picture later, and that this happened because its program is still being translated
+    can_wait: bool, not_yet: bool,
+    /// the card was waited for since the last draw began
+    waited: bool,
+    /// only for BB_ODD: the small picture on the card, the last ones, how many were odd
+    small: (Option<usize>, std::collections::VecDeque<(u64, Vec<u8>)>, u32),
+    /// only for BB_SURE: what the blocks of the mirror held when they were copied
+    shadow: HashMap<u64, Vec<u8>>,
     /// threads that look at still blocks ahead of us, and the blocks asked for in this picture
     scout: crate::scout::Scout, asked_for: Vec<u32>,
     gone: Vec<(usize, u64)>,
@@ -207,7 +215,8 @@ pub fn work(r: &Regs, w: Work, _name: Option<String>) { let _t = took(match w { 
         let f = s.frame;
         s.g.mark(|| match w { Work::Dispatch { groups, .. } => format!("{f} compute {:x} groups {groups:?}", r.sh[0x20c]), Work::Draw { count, .. } => format!("{f} pixel {:x} vertex {:x} target {:x} size {:x} depth {:x} corners {} times {}", r.sh[8], r.sh[0x48], r.context[0x318], r.context[0x319], r.context[0x12], count, r.index.instances) });
     }
-    match w { Work::Dispatch { groups, .. } => s.compute(r, groups, None), Work::Draw { count, first, indexed } => s.draw(r, count, first, indexed) }?;
+    let done = match w { Work::Dispatch { groups, .. } => s.compute(r, groups, None), Work::Draw { count, first, indexed } => s.draw(r, count, first, indexed) };
+    if std::mem::take(&mut s.not_yet) && done.is_err() { s.asked = None; left_out(); } else { done?; }
     if stepping() { s.stepped(r, &w)?; }
     if slow { let made = began.elapsed(); s.finish()?; println!("SLOW  {} made {:.2} ms, with the card {:.2} ms: {w:?} pixel {:x} vertex {:x} compute {:x} target {:x} size {:x}", s.frame, made.as_secs_f64() * 1e3, began.elapsed().as_secs_f64() * 1e3, r.sh[8], r.sh[0x48], r.sh[0x20c], r.context[0x318], r.context[0x319]); }
     Ok(())
@@ -236,6 +245,10 @@ static STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 /// The title has handed over a whole picture.
 pub fn flipped() {
     crate::looks::turn();
+    // Counted here, where the work for the next picture begins, and not when the screen shows this one: that is a little later, and at full
+    // speed the title had by then sent the first draws of the next. All that was looked at for this picture was still taken as good for them,
+    // though the title had just written there: matrices of another object, a wall across the whole screen, 4 to 14 times in 40 seconds.
+    if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; }
     // looked up once for each picture: the list of opened files is long
     SLOW_ON.store(slow_from().is_some_and(|p| since(p).is_some()), Ordering::Relaxed);
     CARD_ON.store(card_from().is_some_and(|p| since(p).is_some_and(|n| n < card_many() as _)), Ordering::Relaxed);
@@ -305,7 +318,7 @@ pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap
 /// The title gives a finished picture away. Made ready here, the window can show it later without asking the drawing for anything.
 pub fn hand(p: &Picture) -> Option<crate::screen::Handed> { let mut out = None; if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.screen { match s.hand(p) { Ok(h) => out = Some(h), Err(e) => s.say(&e) } } } out }
 /// The bookkeeping for a picture that was just shown.
-pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.frame += 1; for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
+pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
 /// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
 fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
@@ -334,6 +347,19 @@ fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
 /// The size on the card of a picture the title knows as so large.
 fn points(w: u32, h: u32, big: u8) -> (u32, u32) { if big > 0 { crate::looks::larger(w, h, big) } else { (w, h) } }
 fn wants_more(w: u32, h: u32) -> bool { crate::looks::more() && crate::looks::of_screen(w, h) }
+/// BB_LEFT=PICTURE: the twelve pictures from the first one on, after that number, in which more than four draws were left out are saved like those of BB_SHOTS.
+static LEFT: Mutex<(u32, u32)> = Mutex::new((0, 0));
+fn left_out() { count("draws left out: their program is still being made"); LEFT.lock().unwrap().0 += 1; }
+fn left_to_show() -> bool {
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(from) = *FROM.get_or_init(|| std::env::var("BB_LEFT").ok()?.parse().ok()) else { return false };
+    let mut l = LEFT.lock().unwrap();
+    let many = std::mem::take(&mut l.0);
+    if l.1 > 0 { l.1 += 1; } else if many > 4 && crate::video::shown() > from { l.1 = 1; println!("LEFT  {many} draws in picture {}", crate::video::shown()); }
+    (1..=12).contains(&l.1)
+}
+/// BB_SURE=1: answers about still memory are compared with all of it at that moment, and counted.
+fn test_sure() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_SURE").is_some()) }
 /// BB_PACE: whether a picture took long enough on its way to the card to be named.
 fn slow_picture(started: std::time::Instant) -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_PACE").is_some()) && started.elapsed().as_micros() > 2000 }
 fn pressed(f: u32) -> bool { (FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&f) }
@@ -366,7 +392,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; (spots(m), if all { quick(m) } else { 0 }) } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { can_wait: false, not_yet: false, waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -406,7 +432,7 @@ impl State {
         write(&run);
         self.g.barrier();
     }
-    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.since = 0; self.pending.clear(); self.signs.clear(); self.sweep(); Ok(()) }
+    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.waited = true; self.since = 0; self.pending.clear(); self.signs.clear(); self.sweep(); Ok(()) }
     /// The card is done with everything: replaced pictures go. A draw in the making may still name those of this picture, so they stay a little.
     /// Long sessions: when pictures take much of the card, those that only stand for memory and were not used for 20 seconds go.
     /// They are read again from there if they are needed. BB_KEEP=600: already from so many MB on, and after 2 seconds, for tests.
@@ -443,7 +469,16 @@ impl State {
         }
     }
     /// Before a draw: our own numbers may only be written over when the card is done with them, and never within a draw.
-    fn next(&mut self) -> Res<()> { if self.g.full() { self.finish()?; } if !self.g.open { self.g.used = 0; self.g.used_near = 0; self.copies.clear(); } Ok(()) }
+    /// Before a draw or a program. Once the card was waited for, the title may use its memory for other things: copies of its tables count no more.
+    /// Not only when nothing is open: a fill put off, or the window's picture, may have begun the new stretch already. Then the
+    /// tables of the last picture would be used for this one.
+    fn next(&mut self) -> Res<()> {
+        if self.g.full() { self.finish()?; }
+        if !self.g.open { self.g.used = 0; self.g.used_near = 0; self.copies.clear(); }
+        else if self.waited && !self.copies.is_empty() { count("tables of the last picture, not to be used again"); self.copies.clear(); }
+        self.waited = false;
+        Ok(())
+    }
     /// Fills that were put off, now that someone wants to read or change a part of that memory.
     fn settle(&mut self, a: u64, n: u64) -> Res<()> {
         while let Some(i) = self.owed.iter().position(|o| a < o.0 + o.1 && o.0 < a + n) {
@@ -506,8 +541,8 @@ impl State {
             if self.stamp.1 != self.frame {
                 self.stamp = (self.stamp.0 + 1, self.frame);
                 let (blocks, next) = (&self.blocks, self.frame + 1);
-                let list = std::mem::take(&mut self.asked_for).into_iter().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 32 == 0)).collect();
-                self.scout.go(next as u32, list);
+                let list = std::mem::take(&mut self.asked_for).into_iter().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 8 == 0)).collect();
+                self.scout.go(next, list);
             }
             let now = self.stamp.0;
             let known = |s: &Self, b: u64| s.good[sure as usize..].iter().filter_map(|g| g.get(b as usize)).filter(|g| g.0 == now).map(|g| g.1 as u64).max().filter(|e| *e > b);
@@ -525,6 +560,7 @@ impl State {
                 self.close(); self.g.begin().ok()?; self.g.barrier();
                 self.counted.retain(|(p, n), _| new.iter().all(|(from, to)| p + (n >> 1) as u64 * 4 <= from * BLOCK || *p >= to * BLOCK));
                 for (from, to) in new {
+                    if test_sure() { for b in from..to { let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) }; self.shadow.insert(b, m.to_vec()); } }
                     let c = BufferCopy { src_offset: from * BLOCK, dst_offset: from * BLOCK, size: (to - from) * BLOCK };
                     unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.still.buffer, 1, &c) };
                     crate::gpu::add("blocks copied to the mirror", to - from);
@@ -532,29 +568,46 @@ impl State {
                 self.g.barrier();
             }
         }
+        if all && test_sure() && (a >> 4).wrapping_add(self.frame) % 3 == 0 { self.compared(a, place, n, sure); }
         self.still.insert((a, n), (self.frame, changes, self.turn, place << 1 | all as u64));
         Some((place, all))
+    }
+    /// BB_SURE: whether what a draw is given of the mirror is what the title's memory holds at this moment.
+    fn compared(&self, a: u64, place: u64, n: u64, sure: bool) {
+        count("lists compared");
+        for b in place / BLOCK..=(place + n - 1) / BLOCK {
+            let (from, to) = (place.max(b * BLOCK), (place + n).min((b + 1) * BLOCK));
+            let Some(copy) = self.shadow.get(&b) else { count("blocks nobody copied"); continue };
+            let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + from) as *const u8, (to - from) as usize) };
+            let old = &copy[(from % BLOCK) as usize..(from % BLOCK + to - from) as usize];
+            if m != old {
+                count("LISTS THAT WERE TOO OLD");
+                let x = &self.blocks[b as usize];
+                println!("OLD   picture {} list {a:x}+{n:x} block {b:x}: {} of {} bytes differ, sure {sure}, calm {}, sly {}, looked {} whole {}", self.frame, m.iter().zip(old).filter(|(a, b)| a != b).count(), m.len(), x.calm, x.sly, x.looked, x.whole);
+                return;
+            }
+        }
     }
     /// Whether the mirror has this block: no, yes, or yes once it is copied now.
     /// `sure`: all of it is to be looked at, not only a few places.
     fn block(&mut self, b: u64, sure: bool) -> Option<bool> {
         let frame = self.frame + 1;
         let x = self.blocks.get_mut(b as usize)?;
-        if x.looked == frame && (!sure || !x.there || x.whole == frame) { return x.there.then_some(false); }
+        let seen = self.g.title.seen; let real = || { let m = unsafe { std::slice::from_raw_parts((seen + b * BLOCK) as *const u8, BLOCK as usize) }; (spots(m), quick(m)) };
+        if x.looked == frame && (!sure || !x.there || x.whole == frame) { let (there, few, sum) = (x.there, x.few, x.sum); if there && (frame + b) % 4 == 0 && test_sure() { let r = real(); count("blocks asked again"); if r.0 != few || r.1 != sum { count("changed since the first look"); } } return there.then_some(false); }
         let quiet = x.calm > 16;
         x.looked = frame;
         if x.rest > 0 { x.rest -= 1; return None; }
         self.asked_for.push(b as u32);
-        // still for long: likely another thread has looked already
-        if !sure && x.there && quiet { if let Some((few, sum)) = self.scout.found(b as u32, frame as u32) { if few == x.few { match sum {
-            None if (frame + b) % 32 != 0 => return Some(false),
-            Some(s) if s == x.sum => { x.calm = x.calm.saturating_add(1); return Some(false); }
-            _ => {}
-        } } } }
         let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) };
         let few = spots(m);
         // still for long: only a few places are looked at each time, all of it every 32nd time
-        if !sure && x.there && x.calm > 16 && x.few == few && (frame + b) % 32 != 0 { return Some(false); }
+        // (when a thread beside read all of it a moment ago, that is done)
+        let (theirs, when) = self.scout.sum(b);
+        if !sure && x.there && x.calm > if x.sly { 250 } else { 16 } && x.few == few && if when + 9 >= frame { theirs == x.sum } else { (frame + b) % 32 != 0 } {
+            if test_sure() { count("few places asked"); if quick(m) != x.sum { count("few places were not enough"); } }
+            return Some(false);
+        }
         let sum = quick(m);
         x.whole = frame;
         if sum == x.sum {
@@ -566,6 +619,8 @@ impl State {
         }
         if quiet && x.there && x.few == few { count(if sure { "changes in still memory found because a list was new" } else { "changes in still memory found late" }); }
         if x.sum != 0 { x.changed = (x.changed + 1).min(6); if x.changed > 2 { x.rest = 1 << x.changed; } }
+        // it changed where the few places do not see it: such a block is looked at whole until it was still for very long
+        x.sly = x.sum != 0 && x.few == few || x.sly && x.calm < 250;
         if x.there { self.stamp.0 += 1; }
         (x.sum, x.few, x.calm, x.there) = (sum, few, 0, false);
         None
@@ -622,7 +677,7 @@ impl State {
         let lit = if stage == Stage::Pixel { gcn::lamps_given(&ins, &which, &fixed) } else { vec![] };
         let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR => Known::Smear, crate::looks::SOFTEN => Known::Soften, crate::looks::FRINGE => Known::Fringe, _ => Known::Other };
         let passes = shade::passes(&ins, stage);
-        self.codes.insert(key, Code { sum: crate::kept::code(&words), passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins, which, facts: Arc::new(Facts { needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
+        self.codes.insert(key, Code { sum: crate::kept::code(&words), passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins: Arc::new(ins), which: Arc::new(which), coming: HashMap::default(), facts: Arc::new(Facts { needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
         Ok(key)
     }
 
@@ -746,9 +801,17 @@ impl State {
         let module = if let Some(m) = c.made.get(&ask) { *m } else {
             let id = crate::kept::id(c.sum, &ask);
             let m = if let Some(m) = self.kept.find(id) { count("programs kept from before"); Some(m) } else {
-            count("programs made");
             let _t = took("making programs");
-            let r = shade::make(&c.ins, &c.which, &ask);
+            // an object of the scene may come a little later: a new street brings 40 programs at once, 30 ms on this thread
+            let r = if self.can_wait {
+                let answer = c.coming.entry(ask.clone()).or_insert_with(|| { let (ins, which, ask) = (c.ins.clone(), c.which.clone(), ask.clone()); crate::ahead::asked(move || shade::make(&ins, &which, &ask)) });
+                match self.patience.wait(self.frame, answer) {
+                    Ok(r) => { c.coming.remove(&ask); r }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { self.not_yet = true; self.room = own; return Err("still being translated".into()); }
+                    Err(_) => { c.coming.remove(&ask); shade::make(&c.ins, &c.which, &ask) }
+                }
+            } else { shade::make(&c.ins, &c.which, &ask) };
+            count("programs made");
             let m = match r {
                 Ok(s) => { if let Ok(f) = std::env::var("BB_LOOK") { let _ = std::fs::write(format!("{f}/{:?}_{a:x}_{}.spv", ask.stage, c.made.len()), s.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()); }
                     for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } let m = self.g.program(&s.words)?; self.kept.made(id, m, &s.words); Some(m) }
@@ -1270,6 +1333,7 @@ impl State {
         if size_at.is_none() && (self.fill(a & 0xff_ffff_ffff, user, groups)? || self.copy(a & 0xff_ffff_ffff, user, groups)? || self.scatter(a & 0xff_ffff_ffff, user, groups)?) { return Ok(()); }
         let ask = Ask { stage: Stage::Compute, user: r2 >> 1 & 31, groups: r2 >> 7 & 7, locals: r2 >> 11 & 3, size: [r.sh[0x207] & 0xffff, r.sh[0x208] & 0xffff, r.sh[0x209] & 0xffff], discs: 0, rectangle: false, both_ways: false, record: false, inputs: 0, attributes: vec![], targets: [0; 8], depth: false, big: 0, forms: vec![] };
         self.close();
+        self.can_wait = false;
         let (b, key) = self.bind(a & 0xff_ffff_ffff, user, ask)?;
         if let Some(q) = self.open().filter(|q| b.pictures.contains(q)) { self.whole(q)?; return self.compute(r, groups, size_at); }
         // The title's particles stand in two lists: large programs add new ones to the next list, or take each from this list, move it and put it
@@ -1615,6 +1679,7 @@ impl State {
         if discs { let one = if kind == 1 { 0x14c } else { 0xcc }; given[..16].copy_from_slice(&r.sh[one..one + 16]); given[gcn::SECOND as usize..].copy_from_slice(&r.sh[main + 4..main + 20]); } else { given[..16].copy_from_slice(&r.sh[0x4c..0x5c]); }
         let given = &given[..if discs { given.len() } else { 16 }];
         // a solid object of the scene: rays are to find it too
+        self.can_wait = big == MORE && indexed && depth.is_some();
         let solid = self.g.rays && !discs && big == MORE && indexed && prim == 4 && r.index.instances <= 1 && dc & 6 == 6 && c[0x203] & 0x40 == 0 && colors.iter().flatten().count() >= 4;
         // lamps ask what stands between
         let world = self.rays.world(self.frame).filter(|_| big == MORE && !solid && crate::looks::looks().rays >= 2);
@@ -1688,7 +1753,7 @@ impl State {
         let pipe = { let one = self.pipes.get_mut(&key).unwrap(); if let crate::ahead::Pipe::Ready(p) = one { Some(*p) } else { let _t = took("making pipelines"); let t = std::time::Instant::now(); let got = one.get(late, self.frame, &mut self.patience)?;
             if growing() && t.elapsed().as_millis() > 9 { println!("WAITED  picture {}: {} ms, late {late}, big {big}, indexed {indexed}, {count_} corners, shapes {prim}, targets {:?}, depth {:?}, pixel {pa:x} {:?}", self.frame, t.elapsed().as_millis(), colors[..colors_n].iter().flatten().map(|x| (self.pics[x.0].width, self.pics[x.0].height, x.1)).collect::<Vec<_>>(), depth.map(|d| self.pics[d.0].width), p.as_ref().map(|p| p.known)); }
             got } };
-        let Some(pipe) = pipe else { self.key = key; count("draws left out: their program is still being made"); return Ok(()) };
+        let Some(pipe) = pipe else { self.key = key; left_out(); return Ok(()) };
         self.key = key;
 
         let still_index = if indexed && prim != 0x13 && !discs { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
@@ -2025,7 +2090,8 @@ impl State {
     /// Saves what is shown, for a look without a window: BB_SHOT=folder, BB_SHOTS="60 300" for which pictures, or any moment
     /// BB_KEYS knows, such as "NAME+30/60".
     fn shoot(&mut self, a: u64, n: u64) -> Res<()> {
-        let folder = match &self.shot { Some((f, times)) if times.iter().any(|t| due_at(t, n)) => f.clone(), _ => return Ok(()) };
+        self.odd(a, n)?;
+        let folder = match &self.shot { Some((f, times)) if times.iter().any(|t| due_at(t, n)) || left_to_show() => f.clone(), _ => return Ok(()) };
         let file = format!("{folder}/{n:05}.png");
         let p = self.find(a, |_| true).ok_or("the picture for the screen was never drawn")?;
         self.save(p, &file)?;
@@ -2038,6 +2104,44 @@ impl State {
         }
         // and as our own stretch put it into the window
         if let (Some((q, _)), true) = (self.stretches.2, self.stretches.1 > 26) { let folder = format!("{folder}/window"); let _ = std::fs::create_dir_all(&folder); self.save(q, &format!("{folder}/{n:05}.png"))?; }
+        Ok(())
+    }
+    /// BB_ODD=PICTURE: from that number on each picture is made small and compared with those around it. One that looks like neither the ones before nor those
+    /// after, though these are alike, is told (`ODD`) and saved small. So a fault of a single picture is found among thousands.
+    fn odd(&mut self, a: u64, n: u64) -> Res<()> {
+        static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        if n < *FROM.get_or_init(|| std::env::var("BB_ODD").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)) { return Ok(()); }
+        const W: u32 = 480; const H: u32 = 270;
+        let Some(p) = self.find(a, |_| true) else { return Ok(()) };
+        self.whole(p)?;
+        let small = match self.small.0 { Some(k) => k, None => { let k = self.new_pic(1, W, H, 1, 1, 1, FORMAT_R8G8B8A8_UNORM, None, W, 0, 0)?; self.small.0 = Some(k); k } };
+        self.close(); self.g.begin()?; self.g.barrier();
+        let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
+        let x = &self.pics[p]; let (w, h) = points(x.width, x.height, x.big);
+        let b = ImageBlit { src_subresource: part, src_offsets: [Offset3D::default(), Offset3D { x: w as i32, y: h as i32, z: 1 }], dst_subresource: part, dst_offsets: [Offset3D::default(), Offset3D { x: W as i32, y: H as i32, z: 1 }] };
+        unsafe { (self.g.c.cmd_blit_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, self.pics[small].image, IMAGE_LAYOUT_GENERAL, 1, &b, FILTER_LINEAR) };
+        self.g.barrier();
+        let place = self.g.room((W * H * 4) as u64).ok_or("no room")?;
+        let c = BufferImageCopy { buffer_offset: place, image_subresource: part, image_extent: Extent3D { width: W, height: H, depth: 1 }, ..Default::default() };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, self.pics[small].image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
+        let seen = self.g.own.seen + place;
+        self.finish()?;
+        let now = unsafe { std::slice::from_raw_parts(seen as *const u8, (W * H * 4) as usize) }.to_vec();
+        let l = &mut self.small.1;
+        l.push_back((n, now)); if l.len() > 9 { l.pop_front(); }
+        let far = |a: &[u8], b: &[u8]| a.iter().zip(b).step_by(13).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f64 / (a.len() / 13) as f64;
+        for gap in [1, 2, 4] {
+            if l.len() <= 2 * gap { break; }
+            let (a, m, b) = (&l[l.len() - 1 - 2 * gap], &l[l.len() - 1 - gap], &l[l.len() - 1]);
+            let (x, y, z) = (far(&a.1, &m.1), far(&m.1, &b.1), far(&a.1, &b.1));
+            if x.min(y) > 3.0 && x.min(y) > 2.5 * (z + 0.5) && self.small.2 < 40 {
+                self.small.2 += 1;
+                println!("ODD   picture {}: {x:.1} from {}, {y:.1} from {}, those {z:.1} from each other", m.0, a.0, b.0);
+                if let Some((folder, _)) = &self.shot { let _ = std::fs::create_dir_all(format!("{folder}/odd"));
+                    for (n, d) in [a, m, b] { let mut rows = vec![]; for r in d.chunks((W * 4) as usize) { rows.push(0); for q in r.chunks(4) { rows.extend(&q[..3]); } } let _ = std::fs::write(format!("{folder}/odd/{n:05}.png"), png(W, H, &rows)); } }
+                break;
+            }
+        }
         Ok(())
     }
     fn stepped(&mut self, r: &Regs, w: &Work) -> Res<()> {

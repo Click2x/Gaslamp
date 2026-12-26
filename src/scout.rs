@@ -1,65 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Looks ahead at the title's memory. Whether a block of it is still the same is asked thousands of times in each picture, and the
-//! drawing thread waited for the memory each time. At the start of a picture these threads look at the blocks of the picture before
-//! that have been still for long; what they have not reached yet, the drawing thread looks at itself as always.
-use std::sync::{atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*}, mpsc::{sync_channel, SyncSender}, Arc};
+//! Fetches the title's memory ahead of the drawing thread. Whether a block of it is still the same is asked thousands of times in each
+//! picture, and the drawing thread waited for the memory each time. At the start of a picture these threads read the places of the blocks
+//! asked for in the picture before; they are then in the processor's own memory when the drawing thread looks.
+//! They never say that a block is still the same: the title writes while a picture is drawn, so only a look at the moment of the draw
+//! counts. But the drawing thread looks at a few places only, and they read every eighth block whole: `sum` lets it doubt.
+//! (On 25 Dec 2026 their answers were used for an hour: 3 of 1.6 million were too old, and an object stood in front of the camera once.)
+use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering::*}, mpsc::{sync_channel, SyncSender}, Arc};
 
-/// What was found in a block, and for which picture. The lowest bit of `when`: all of the block was read.
-#[derive(Default)]
-struct Found { when: AtomicU32, few: AtomicU64, sum: AtomicU64 }
 /// The blocks of one picture; each thread takes the next few.
-struct Round { when: u32, list: Vec<(u32, bool)>, next: AtomicUsize }
-pub struct Scout { found: Arc<Vec<Found>>, threads: Vec<SyncSender<Arc<Round>>> }
+struct Round { when: u64, list: Vec<(u32, bool)>, next: AtomicUsize }
+pub struct Scout { sums: Arc<Vec<[AtomicU64; 2]>>, threads: Vec<SyncSender<Arc<Round>>> }
 
 const THREADS: usize = 3;
 const FEW: usize = 32;
 
 impl Scout {
-    /// `look`: what a block holds, by its number: a few places of it, and all of it only if asked.
-    pub fn new(blocks: usize, look: impl Fn(u32, bool) -> (u64, u64) + Send + Copy + 'static) -> Scout {
-        let found: Arc<Vec<Found>> = Arc::new((0..blocks).map(|_| Found::default()).collect());
+    /// `look`: reads a block, by its number: a few places of it, or all of it, and then gives its sum.
+    pub fn new(blocks: usize, look: impl Fn(u32, bool) -> Option<u64> + Send + Copy + 'static) -> Scout {
+        let sums: Arc<Vec<[AtomicU64; 2]>> = Arc::new((0..blocks).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect());
         let threads = if blocks == 0 { 0 } else { THREADS };
         Scout { threads: (0..threads).map(|_| {
             let (to, from) = sync_channel::<Arc<Round>>(1);
-            let found = found.clone();
+            let sums = sums.clone();
             std::thread::spawn(move || for r in from { loop {
                 let k = r.next.fetch_add(FEW, Relaxed);
                 if k >= r.list.len() { break; }
-                for &(b, all) in &r.list[k..r.list.len().min(k + FEW)] {
-                    let f = &found[b as usize];
-                    let (few, sum) = look(b, all);
-                    // should a slow thread of the last picture write here too, what it brings is one picture old: no more than that
-                    f.when.store(0, Relaxed); std::sync::atomic::fence(Release);
-                    f.few.store(few, Relaxed); f.sum.store(sum, Relaxed);
-                    f.when.store(r.when << 1 | all as u32, Release);
-                }
+                for &(b, all) in &r.list[k..r.list.len().min(k + FEW)] { if let Some(s) = look(b, all) { let o = &sums[b as usize]; o[0].store(s, Relaxed); o[1].store(r.when, Release); } }
             } });
             to
-        }).collect(), found }
+        }).collect(), sums }
     }
+    /// What all of this block came to when one of them last read it whole, and for which picture that was; zeros when none has.
+    pub fn sum(&self, b: u64) -> (u64, u64) { self.sums.get(b as usize).map_or((0, 0), |s| { let when = s[1].load(Acquire); (s[0].load(Relaxed), when) }) }
     /// A new picture: these blocks will likely be asked for. A thread that is still busy with the last one is left alone.
-    pub fn go(&self, when: u32, list: Vec<(u32, bool)>) {
+    pub fn go(&self, when: u64, list: Vec<(u32, bool)>) {
         if list.is_empty() || self.threads.is_empty() { return; }
         let r = Arc::new(Round { when, list, next: AtomicUsize::new(0) });
         for t in &self.threads { let _ = t.try_send(r.clone()); }
     }
-    /// What was found in this block for this picture: a few places, and all of it if that was asked for.
-    pub fn found(&self, b: u32, when: u32) -> Option<(u64, Option<u64>)> {
-        let f = self.found.get(b as usize)?;
-        let w = f.when.load(Acquire);
-        if w >> 1 != when & 0x7fff_ffff || w == 0 { return None; }
-        let (few, sum) = (f.few.load(Relaxed), f.sum.load(Relaxed));
-        std::sync::atomic::fence(Acquire);
-        (f.when.load(Relaxed) == w).then_some((few, (w & 1 == 1).then_some(sum)))
-    }
 }
 #[test]
-fn what_scouts_find_belongs_to_its_picture() {
-    let s = Scout::new(1000, |b, all| (b as u64 * 3, if all { b as u64 * 7 } else { 0 }));
-    for when in 1..200u32 {
-        s.go(when, (0..900).map(|b| (b, b % 32 == when % 32)).collect());
-        let t = std::time::Instant::now(); let mut seen = 0;
-        while seen < 900 && t.elapsed().as_secs() < 5 { seen = 0; for b in 0..900 { if let Some((few, sum)) = s.found(b, when) { assert!(few == b as u64 * 3 && sum == (b % 32 == when % 32).then_some(b as u64 * 7)); seen += 1; } } }
-        assert!(seen == 900 && s.found(950, when).is_none() && s.found(5, when + 1).is_none());
-    }
+fn scouts_look_at_each_block_once() {
+    static SEEN: [std::sync::atomic::AtomicU32; 900] = [const { std::sync::atomic::AtomicU32::new(0) }; 900];
+    let s = Scout::new(1000, |b, all| { SEEN[b as usize].fetch_add(1 + all as u32, Relaxed); all.then_some(b as u64 + 1) });
+    s.go(7, (0..900).map(|b| (b, b % 3 == 0)).collect());
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 5 && !SEEN.iter().enumerate().all(|(b, n)| n.load(Relaxed) == 1 + (b % 3 == 0) as u32) { std::thread::yield_now(); }
+    assert!([1, 950, 5000].iter().all(|b| s.sum(*b) == (0, 0)));
+    while t.elapsed().as_secs() < 5 && s.sum(897).1 == 0 { std::thread::yield_now(); }
+    assert!(s.sum(897) == (898, 7));
+    assert!(SEEN.iter().enumerate().all(|(b, n)| n.load(Relaxed) == 1 + (b % 3 == 0) as u32));
 }

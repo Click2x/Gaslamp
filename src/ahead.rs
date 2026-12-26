@@ -79,10 +79,13 @@ impl Pipe {
     /// The program, if it is there. `late`: the draw may be left out for now; then only what is left of the picture's moment is waited.
     pub fn get(&mut self, late: bool, picture: u64, had: &mut Patience) -> Res<Option<u64>> {
         let Pipe::Coming(answer) = self else { let Pipe::Ready(p) = self else { unreachable!() }; return Ok(Some(*p)) };
-        if had.picture != picture { *had = Patience { picture, used: Duration::ZERO }; }
-        let t = Instant::now();
-        let made = if late { answer.recv_timeout(MOMENT.saturating_sub(had.used)) } else { answer.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected) };
-        had.used += t.elapsed();
+        let made = if late { had.wait(picture, answer) } else {
+            if had.picture != picture { *had = Patience { picture, used: Duration::ZERO }; }
+            let t = Instant::now();
+            let made = answer.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected);
+            had.used += t.elapsed();
+            made
+        };
         match made {
             Ok(p) => { let p = p?; *self = Pipe::Ready(p); Ok(Some(p)) }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
@@ -159,6 +162,22 @@ impl Family {
         if m.needs.len() < 4 { return None; }
         let forms = m.needs.iter().map(|n| self.known.iter().find(|k| k.0 == n.kind && k.1 == n.from).map(|k| k.2)).collect::<Option<Vec<u32>>>()?;
         Some(Ask { forms, record: self.rays && m.lamps, ..ask.clone() })
+    }
+}
+/// Work that a draw waits for, though not always long: the answer comes to who asked.
+pub fn asked<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (to, answer) = channel();
+    let _ = hands(0).lock().unwrap().send(Box::new(move || { let _ = to.send(work()); }));
+    answer
+}
+impl Patience {
+    /// An answer, if it comes in what is left of the picture's moment.
+    pub fn wait<T>(&mut self, picture: u64, answer: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        if self.picture != picture { *self = Patience { picture, used: Duration::ZERO }; }
+        let t = Instant::now();
+        let got = answer.recv_timeout(MOMENT.saturating_sub(self.used));
+        self.used += t.elapsed();
+        got
     }
 }
 /// Work that nobody waits for.
