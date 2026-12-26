@@ -53,6 +53,20 @@ static TIMES: Mutex<BTreeMap<&str, (u64, u64)>> = Mutex::new(BTreeMap::new());
 impl Drop for Took { fn drop(&mut self) { let mut o = OPEN.lock().unwrap(); if let Some(i) = o.iter().rposition(|x| x.0 == self.0) { o.remove(i); } drop(o); let mut t = TIMES.lock().unwrap(); let e = t.entry(self.0).or_insert((0, 0)); e.0 += self.1.elapsed().as_micros() as u64; e.1 += 1; } }
 /// Counters and microseconds up to now, for BB_PACE.
 pub fn so_far() -> BTreeMap<String, u64> { let mut o = counted(); for (k, v) in TIMES.lock().unwrap().iter() { o.insert(format!("us {k}"), v.0); } o }
+/// BB_PACE: what a picture was made of that was ready later than 36 ms after the one before (`LATE`), by the longest parts.
+fn late() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BB_PACE").is_some()) { return; }
+    static LAST: Mutex<Option<(Instant, BTreeMap<String, u64>)>> = Mutex::new(None);
+    let (now, all, mut last) = (Instant::now(), so_far(), LAST.lock().unwrap());
+    if let Some((then, was)) = &*last { let ms = (now - *then).as_secs_f64() * 1e3; if ms > 36.0 {
+        let mut d: Vec<(&str, u64)> = all.iter().filter_map(|(k, v)| Some((k.as_str(), v - was.get(k).unwrap_or(&0))).filter(|d| d.1 > if d.0.starts_with("us ") { 700 } else { 0 })).collect();
+        d.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let few = ["pictures made", "pictures taken from memory", "blocks copied to the mirror", "programs made", "pipelines made", "drawn", "KB read from files"];
+        println!("LATE  picture {} after {ms:.1} ms: {} | {}", video::shown(), d.iter().filter(|x| x.0.starts_with("us ")).map(|x| format!("{} {:.1}", &x.0[3..], x.1 as f64 / 1e3)).collect::<Vec<_>>().join(", "), d.iter().filter(|x| few.contains(&x.0)).map(|x| format!("{} {}", x.0, x.1)).collect::<Vec<_>>().join(", "));
+    } }
+    *last = Some((now, all));
+}
 /// Where each queue stands: for the same report.
 static AT: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
 pub fn report() {
@@ -275,7 +289,8 @@ fn thread(number: u32, jobs: std::sync::mpsc::Receiver<Job>) {
     let mut q = Queue { number, regs: Regs::new(), constants: Constants::default(), trace, said: None };
     q.say("has nothing to do".into());
     if number == 0 { crate::watch::me(); }
-    for job in jobs {
+    loop {
+        let Ok(job) = ({ let _t = took("waiting for the title's commands"); jobs.recv() }) else { return };
         q.say("works".into());
         match job {
             Job::Run { draw, constant, flip } => {
@@ -286,7 +301,7 @@ fn thread(number: u32, jobs: std::sync::mpsc::Receiver<Job>) {
                 }
                 q.log(|| format!("== buffer {:#x}, {} words; constants {constant:x?}; flip {flip:?}", draw.0, draw.1));
                 q.run(draw.0, draw.1);
-                if let Some((h, i, arg)) = flip { crate::draw::finish_for("waits: a picture is done"); crate::draw::flipped(); count("pictures"); if video::flip(h, i, arg) != 0 { note("a picture could not be put in the line for the screen"); } }
+                if let Some((h, i, arg)) = flip { crate::draw::finish_for("waits: a picture is done"); crate::draw::flipped(); count("pictures"); late(); if video::flip(h, i, arg) != 0 { note("a picture could not be put in the line for the screen"); } }
                 let mut n = LEFT.0.lock().unwrap();
                 *n -= 1;
                 if *n == 0 { crate::draw::finish_for("waits: nothing more to do"); LEFT.1.notify_all(); }

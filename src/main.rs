@@ -25,6 +25,7 @@ mod ours;
 mod pad;
 mod run;
 mod saves;
+mod scout;
 mod screen;
 mod shade;
 mod sony;

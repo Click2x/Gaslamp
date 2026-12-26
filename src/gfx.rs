@@ -30,6 +30,46 @@ const MARKS: u32 = 16384;
 #[derive(Clone, Copy, Default)]
 pub struct Piece { pub buffer: u64, #[allow(dead_code)] pub memory: u64, pub seen: u64, pub card: u64 }
 
+/// A block of the card's memory for many pictures; the pieces of it that are free, in order, none of them touching.
+struct Shared { memory: u64, kind: u32, free: Vec<(u64, u64)> }
+const SHARED: u64 = 128 << 20;
+/// Where a picture lies on the card.
+#[derive(Clone, Copy, Default)]
+pub struct Place { memory: u64, at: u64, shared: bool }
+impl Shared {
+    fn empty(&self) -> bool { self.free == [(0, SHARED)] }
+    fn take(&mut self, size: u64, step: u64) -> Option<u64> {
+        let (k, at) = self.free.iter().enumerate().find_map(|(k, (a, n))| { let at = a.next_multiple_of(step); (at + size <= a + n).then_some((k, at)) })?;
+        let (a, n) = self.free[k];
+        let left = [(a, at - a), (at + size, a + n - at - size)];
+        self.free.splice(k..=k, left.into_iter().filter(|x| x.1 > 0));
+        Some(at)
+    }
+    fn give(&mut self, at: u64, size: u64) {
+        let k = self.free.partition_point(|x| x.0 < at);
+        self.free.insert(k, (at, size));
+        if self.free.get(k + 1).is_some_and(|x| x.0 == at + size) { self.free[k].1 += self.free.remove(k + 1).1; }
+        if k > 0 && self.free[k - 1].0 + self.free[k - 1].1 == at { self.free[k - 1].1 += self.free.remove(k).1; }
+    }
+}
+#[test]
+fn pieces_of_a_block_never_overlap_and_come_back() {
+    let mut b = Shared { memory: 1, kind: 0, free: vec![(0, SHARED)] };
+    let (mut held, mut r): (Vec<(u64, u64)>, u64) = (vec![], 7);
+    for _ in 0..20_000 {
+        r = r.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        let x = r >> 33;
+        if x % 5 < 3 {
+            let (size, step) = ((x >> 3) % (SHARED / 8) + 1, 1 << (10 + x % 7));
+            if let Some(at) = b.take(size, step) { assert!(at % step == 0 && at + size <= SHARED && held.iter().all(|h| at + size <= h.0 || h.0 + h.1 <= at)); held.push((at, size)); }
+        } else if !held.is_empty() { let (at, n) = held.swap_remove(x as usize % held.len()); b.give(at, n); }
+        assert_eq!(b.free.iter().chain(&held).map(|x| x.1).sum::<u64>(), SHARED);
+        assert!(b.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0));
+    }
+    for (at, n) in held { b.give(at, n); }
+    assert!(b.empty());
+}
+
 pub struct Gfx {
     pub c: Calls, pub device: u64, #[allow(dead_code)] pub instance: u64, #[allow(dead_code)] pub physical: u64, pub queue: u64, /** for showing; the same one if the card has no other */ pub window: u64, #[allow(dead_code)] pub family: u32, kinds: PhysicalDeviceMemoryProperties,
     /// the card can send rays, and is set up for it
@@ -41,7 +81,7 @@ pub struct Gfx {
     pub title: Piece, pub table: Piece,
     next: [u32; 3],
     /// places in the set that were given back; what all pictures take on the card, in bytes
-    free: [Vec<u32>; 3], pub held: u64,/** the most for pictures on this card */ pub many: u64,
+    free: [Vec<u32>; 3], /** large pieces of the card's memory that many pictures share */ blocks: Vec<Shared>, pub held: u64,/** the most for pictures on this card */ pub many: u64,
     /// for BB_CARD: the card's own clock, and what began at each of its marks
     clock: (u64, f32), marks: Vec<String>, last: u64,
 }
@@ -130,7 +170,7 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), held: 0, many: PICTURES };
+        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
         // a mirror of the title's memory on the card, if that has plenty
@@ -259,30 +299,59 @@ impl Gfx {
     pub fn room_near(&mut self, size: u64) -> Option<u64> { let a = self.used_near.next_multiple_of(64); if a + size > NEAR { return None; } self.used_near = a + size; Some(a) }
 
     // ---- pictures
-    pub fn image(&mut self, i: &ImageCreateInfo) -> Res<(u64, u64, u64)> { unsafe {
+    /// Room for a picture in one of the large blocks: which one, and where. Asking the driver for each picture by itself took long just
+    /// when a new street comes with a hundred of them.
+    fn shared(&mut self, kind: u32, size: u64, step: u64) -> Res<(u64, u64)> {
+        for b in self.blocks.iter_mut().filter(|b| b.kind == kind) { if let Some(at) = b.take(size, step) { return Ok((b.memory, at)); } }
+        let a = MemoryAllocateInfo { allocation_size: SHARED, memory_type_index: kind, ..Default::default() };
+        let mut memory = 0;
+        ok(unsafe { (self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory) }, "a block for pictures")?;
+        crate::gpu::count("blocks for pictures");
+        let mut b = Shared { memory, kind, free: vec![(0, SHARED)] };
+        let at = b.take(size, step).ok_or("a picture larger than a block")?;
+        self.blocks.push(b);
+        Ok((memory, at))
+    }
+    /// The picture, its memory (nothing when it lies in a block), where in the block, and how large.
+    pub fn image(&mut self, i: &ImageCreateInfo) -> Res<(u64, Place, u64)> { let _t = crate::gpu::took("making pictures"); unsafe {
         let (mut image, mut memory) = (0, 0);
         ok((self.c.create_image)(self.device, i, std::ptr::null(), &mut image), "a picture")?;
         let mut r = MemoryRequirements::default();
         (self.c.get_image_memory_requirements)(self.device, image, &mut r);
         // the PC's other programs need the card too
         if self.held + r.size > self.many { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
-        let a = MemoryAllocateInfo { allocation_size: r.size, memory_type_index: self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?, ..Default::default() };
-        ok((self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory), "memory for a picture")?;
-        ok((self.c.bind_image_memory)(self.device, image, memory, 0), "memory in a picture")?;
+        let kind = self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+        let share = r.size <= SHARED / 8 && aspect(i.format) == IMAGE_ASPECT_COLOR_BIT;
+        let at_ = if share { let (m, at) = self.shared(kind, r.size, r.alignment)?; memory = m; at } else {
+            let a = MemoryAllocateInfo { allocation_size: r.size, memory_type_index: kind, ..Default::default() };
+            ok((self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory), "memory for a picture")?; 0
+        };
+        ok((self.c.bind_image_memory)(self.device, image, memory, at_), "memory in a picture")?;
         // from now on it stays in the one general state
         let b = ImageMemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT, new_layout: IMAGE_LAYOUT_GENERAL, image, subresource_range: whole(aspect(i.format)), src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX, ..Default::default() };
         let d = DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: at(&b), ..Default::default() };
         self.begin()?;
         (self.c.cmd_pipeline_barrier2)(self.commands, &d);
+        // what lay in the block before must not show: some pictures are looked at before anything is put into them
+        if share && !(FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&i.format) {
+            (self.c.cmd_clear_color_image)(self.commands, image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [0.0; 4] }, 1, &whole(IMAGE_ASPECT_COLOR_BIT));
+            self.barrier();
+        }
         self.held += r.size;
         crate::gpu::most("MB of pictures at most", self.held >> 20);
-        Ok((image, memory, r.size))
+        Ok((image, Place { memory, at: at_, shared: share }, r.size))
     } }
     /// Gives a picture back. Only when the card is done with everything that uses it. Views come with their place in the set, if they have one.
-    pub fn drop_image(&mut self, (image, memory, size): (u64, u64, u64), views: impl Iterator<Item = (u64, Option<(usize, u32)>)>) { unsafe {
+    pub fn drop_image(&mut self, (image, place, size): (u64, Place, u64), views: impl Iterator<Item = (u64, Option<(usize, u32)>)>) { unsafe {
         for (v, place) in views { (self.c.destroy_image_view)(self.device, v, std::ptr::null()); if let Some((binding, k)) = place { self.free[binding].push(k); } }
         (self.c.destroy_image)(self.device, image, std::ptr::null());
-        (self.c.free_memory)(self.device, memory, std::ptr::null());
+        if place.shared {
+            if let Some(k) = self.blocks.iter().position(|b| b.memory == place.memory) {
+                self.blocks[k].give(place.at, size);
+                // one empty block stays for the next street, more go back
+                if self.blocks.iter().filter(|b| b.empty()).count() > 1 { if let Some(k) = self.blocks.iter().rposition(|b| b.empty()) { let b = self.blocks.swap_remove(k); (self.c.free_memory)(self.device, b.memory, std::ptr::null()); } }
+            }
+        } else { (self.c.free_memory)(self.device, place.memory, std::ptr::null()); }
         self.held -= size;
     } }
     /// How many places for pictures are taken.

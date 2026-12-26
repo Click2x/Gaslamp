@@ -48,23 +48,51 @@ pub fn rows(from: &[u8], order: Order, l: &Level, size: u32) -> Option<Vec<u8>> 
     match order {
         Order::Rows => for y in 0..l.height as usize { let a = y * l.pitch as usize * n; out[y * l.width as usize * n..][..l.width as usize * n].copy_from_slice(from.get(a..a + l.width as usize * n)?); },
         Order::Small { screen } => {
-            let place: Vec<usize> = (0..64).map(|k| inside(k & 7, k >> 3, size, screen) as usize * n).collect();
-            for y in 0..l.height as usize {
-                for x in 0..l.width as usize {
-                    let tile = ((y >> 3) * (l.pitch as usize >> 3) + (x >> 3)) * 64 * n;
-                    let a = tile + place[(y & 7) << 3 | x & 7];
-                    out[(y * l.width as usize + x) * n..][..n].copy_from_slice(from.get(a..a + n)?);
-                }
-            }
+            let place: [u8; 64] = std::array::from_fn(|k| inside(k as u32 & 7, k as u32 >> 3, size, screen) as u8);
+            match n { 1 => small::<1>(from, &mut out, l, &place), 2 => small::<2>(from, &mut out, l, &place), 4 => small::<4>(from, &mut out, l, &place), 8 => small::<8>(from, &mut out, l, &place), 16 => small::<16>(from, &mut out, l, &place), _ => None }?
         }
         Order::Large { .. } => return None,
     }
     Some(out)
 }
 
+/// Tile by tile. The size of a piece is known when this is compiled, so that each is copied in one go.
+fn small<const N: usize>(from: &[u8], out: &mut [u8], l: &Level, place: &[u8; 64]) -> Option<()> {
+    let (w, h, across) = (l.width as usize, l.height as usize, l.pitch as usize >> 3);
+    let (out, _) = out.as_chunks_mut::<N>();
+    let (from, _) = from.as_chunks::<N>();
+    for (ty, rows) in out.chunks_mut(8 * w).enumerate() { for tx in 0..w.div_ceil(8) {
+        let at = (ty * across + tx) * 64;
+        let wide = (w - 8 * tx).min(8);
+        // the last tile may be cut short in memory: then piece by piece
+        if let Some(t) = from.get(at..at + 64) {
+            let t: &[[u8; N]; 64] = t.try_into().unwrap();
+            for (y, row) in rows.chunks_mut(w).enumerate() { for (x, o) in row[8 * tx..8 * tx + wide].iter_mut().enumerate() { *o = t[(place[(y << 3 | x) & 63] & 63) as usize]; } }
+        } else {
+            for (y, row) in rows.chunks_mut(w).enumerate() { for (x, o) in row[8 * tx..8 * tx + wide].iter_mut().enumerate() { *o = *from.get(at + place[(y << 3 | x) & 63] as usize)?; } }
+        }
+    } }
+    debug_assert!(h.div_ceil(8) == out.len().div_ceil((8 * w).max(1)));
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_tiles_are_copied_as_single_pieces_would_be() {
+        for size in [1u32, 2, 4, 8, 16] { for (width, height) in [(24, 16), (13, 9), (1, 1), (7, 30)] { for screen in [false, true] {
+            let (pitch, n) = (32, size as usize);
+            let l = Level { at: 0, width, height, pitch, rows: height.next_multiple_of(8), slices: 1, slice: 0 };
+            let m: Vec<u8> = (0..pitch as usize * l.rows as usize * n).map(|k| (k * 7919 >> 5) as u8).collect();
+            let one = |x: u32, y: u32| ((y / 8 * pitch / 8 + x / 8) * 64 + inside(x & 7, y & 7, size, screen)) as usize * n;
+            let slow: Vec<u8> = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| m[one(x, y)..][..n].to_vec()).collect();
+            assert!(rows(&m, Order::Small { screen }, &l, size).unwrap() == slow, "{size} {width}x{height}");
+            // memory that ends right behind the last piece is enough, one byte less is not
+            let end = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| one(x, y) + n).max().unwrap();
+            assert!(rows(&m[..end], Order::Small { screen }, &l, size).unwrap() == slow && rows(&m[..end - 1], Order::Small { screen }, &l, size).is_none());
+        } } }
+    }
     #[test]
     fn a_tile_becomes_rows() {
         let l = Level { at: 0, width: 16, height: 8, pitch: 16, rows: 8, slices: 1, slice: 128 };

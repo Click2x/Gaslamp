@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! BB_WATCH=MOMENT: from then on, notes a thousand times a second where the drawing thread stands. The report lists our own
+//! BB_WATCH=MOMENT (or MOMENT<MOMENT, from the one to the other): from then on, notes a thousand times a second where the drawing thread stands. The report lists our own
 //! functions by how often they were found, at the top (itself) and anywhere on the stack (with all it calls).
 use std::{collections::{HashMap, HashSet}, sync::{Mutex, OnceLock}, time::Duration};
 #[link(name = "kernel32")]
@@ -28,7 +28,9 @@ static FOUND: Mutex<Vec<Vec<u64>>> = Mutex::new(vec![]);
 
 /// Called by the thread to be watched, once.
 pub fn me() {
-    let Some(p) = std::env::var("BB_WATCH").ok().and_then(|v| crate::pad::moment(&v)) else { return };
+    let Some(p) = std::env::var("BB_WATCH").ok() else { return };
+    let (from, to) = p.split_once('<').map_or((p.as_str(), None), |(a, b)| (a, Some(b)));
+    let (Some(p), end) = (crate::pad::moment(from), to.and_then(crate::pad::moment)) else { return };
     let h = unsafe { OpenThread(0x2 | 0x8 | 0x40, 0, GetCurrentThreadId()) };
     let here = 0u64; let top = &here as *const u64 as u64;
     std::thread::spawn(move || {
@@ -37,7 +39,7 @@ pub fn me() {
         let mut c = Box::new(Context([0; 154]));
         loop {
             std::thread::sleep(Duration::from_millis(1));
-            if crate::pad::since(&p).is_none() { continue; }
+            if crate::pad::since(&p).is_none() || end.as_ref().is_some_and(|e| crate::pad::since(e).is_some()) { continue; }
             let mut s: Vec<u64> = Vec::with_capacity(512);
             c.0[6] = 0x10_0001;
             unsafe { // nothing here may take memory or a lock while the thread stands still

@@ -21,7 +21,7 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// A picture on the card.
 struct Pic {
     at: u64, bytes: u64, width: u32, height: u32, depth: u32, layers: u32, levels: u32, format: u32, order: Option<Order>, pitch: u32,
-    image: u64, memory: (u64, u64), views: HashMap<(u32, u32, u32, u32, u32, u32), (u64, u32)>,
+    image: u64, memory: (gfx::Place, u64), views: HashMap<(u32, u32, u32, u32, u32, u32), (u64, u32)>,
     /// how many levels the image has; more than `levels` where a program will likely make the smaller ones next
     room: u32,
     /// the title draws into it or a program writes it: what is in memory is older
@@ -151,8 +151,10 @@ pub struct State {
     /// our window, when there is one
     screen: bool,
     g: Gfx, table: &'static [AtomicU32], from: u64,
-    /** what was translated in earlier sessions */ kept: crate::kept::Kept, /** of a draw with two programs before the points: where the first one lies */ first: u64, /** and where the last of three */ third: u64, pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, crate::ahead::Pipe>, patience: crate::ahead::Patience, /** programs for points by what else belongs to their draws, and the last one that was translated */ families: HashMap<Vec<u32>, crate::ahead::Family>, newest: Option<(u64, Ask)>, frame: u64,
+    /** what was translated in earlier sessions */ kept: crate::kept::Kept, /** of a draw with two programs before the points: where the first one lies */ first: u64, /** and where the last of three */ third: u64, pics: Vec<Pic>, /** which of them lie over a page of 64 KB */ over: HashMap<u64, Vec<usize>>, /** those with a small memory beside them */ besides: Vec<usize>, /** goes up when what was drawn before is finished for what follows */ stretch: u64, /** which of them lie at an address, in the order they were made */ by: HashMap<u64, Vec<usize>>, codes: HashMap<(u64, u64), Code>, samplers: HashMap<[u32; 4], u32>, pipes: HashMap<Vec<u32>, crate::ahead::Pipe>, patience: crate::ahead::Patience, /** programs for points by what else belongs to their draws, and the last one that was translated */ families: HashMap<Vec<u32>, Arc<Mutex<crate::ahead::Family>>>, newest: Option<(u64, Ask)>, frame: u64,
     /// pictures that were replaced by another size, and in which picture of the title
+    /// threads that look at still blocks ahead of us, and the blocks asked for in this picture
+    scout: crate::scout::Scout, asked_for: Vec<u32>,
     gone: Vec<(usize, u64)>,
     inside: Option<Vec<u32>>, said: HashSet<String>, asked: Option<(Stage, u64)>,
     shot: Option<(String, Vec<Press>)>,
@@ -166,6 +168,9 @@ pub struct State {
     room: Vec<u32>, /** and the one for `draw`'s key */ key: Vec<u32>,
     /// the mirror of the title's memory on the card, block by block; and what was found out for a buffer in this picture
     last: Option<(u64, Set)>, blocks: Vec<Block>, still: HashMap<(u64, u64), (u64, u32, u32, u64)>, turn: u32,
+    /// from a block on: up to where all were found good, and for which `stamp`; looked at in a few places, and in full. The title's
+    /// lists lie over each other: without this the same blocks were asked a hundred times in each picture
+    good: [Vec<(u32, u32)>; 2], /** a new one for each picture, and when a good block is good no more */ stamp: (u32, u64),
     /// work since the last time some was handed over
     since: u32,
     /// words the card will write as signs, in the order of its work
@@ -329,6 +334,8 @@ fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
 /// The size on the card of a picture the title knows as so large.
 fn points(w: u32, h: u32, big: u8) -> (u32, u32) { if big > 0 { crate::looks::larger(w, h, big) } else { (w, h) } }
 fn wants_more(w: u32, h: u32) -> bool { crate::looks::more() && crate::looks::of_screen(w, h) }
+/// BB_PACE: whether a picture took long enough on its way to the card to be named.
+fn slow_picture(started: std::time::Instant) -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_PACE").is_some()) && started.elapsed().as_micros() > 2000 }
 fn pressed(f: u32) -> bool { (FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&f) }
 fn kind_of(number: u32) -> u32 { match number { 4 => 1, 5 => 2, _ => 0 } }
 fn fl(v: u32) -> f32 { f32::from_bits(v) }
@@ -359,7 +366,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; (spots(m), if all { quick(m) } else { 0 }) } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -496,7 +503,24 @@ impl State {
         if all {
             let (first, last) = (place / BLOCK, (place + n - 1) / BLOCK);
             let mut new: Vec<(u64, u64)> = vec![];
-            for b in first..=last { match self.block(b, sure) { None => all = false, Some(false) => {} Some(true) => match new.last_mut() { Some(x) if x.1 == b => x.1 += 1, _ => new.push((b, b + 1)) } } }
+            if self.stamp.1 != self.frame {
+                self.stamp = (self.stamp.0 + 1, self.frame);
+                let (blocks, next) = (&self.blocks, self.frame + 1);
+                let list = std::mem::take(&mut self.asked_for).into_iter().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 32 == 0)).collect();
+                self.scout.go(next as u32, list);
+            }
+            let now = self.stamp.0;
+            let known = |s: &Self, b: u64| s.good[sure as usize..].iter().filter_map(|g| g.get(b as usize)).filter(|g| g.0 == now).map(|g| g.1 as u64).max().filter(|e| *e > b);
+            let mut b = first;
+            while b <= last {
+                if let Some(end) = known(self, b) { b = end; continue; }
+                match self.block(b, sure) { None => all = false, Some(false) => {} Some(true) => match new.last_mut() { Some(x) if x.1 == b => x.1 += 1, _ => new.push((b, b + 1)) } }
+                b += 1;
+            }
+            if all && self.stamp.0 == now {
+                let mut b = first;
+                while b <= last { if let Some(end) = known(self, b) { b = end; } else { self.good[sure as usize][b as usize] = (now, last as u32 + 1); b += 1; } }
+            }
             if !new.is_empty() {
                 self.close(); self.g.begin().ok()?; self.g.barrier();
                 self.counted.retain(|(p, n), _| new.iter().all(|(from, to)| p + (n >> 1) as u64 * 4 <= from * BLOCK || *p >= to * BLOCK));
@@ -520,8 +544,15 @@ impl State {
         let quiet = x.calm > 16;
         x.looked = frame;
         if x.rest > 0 { x.rest -= 1; return None; }
+        self.asked_for.push(b as u32);
+        // still for long: likely another thread has looked already
+        if !sure && x.there && quiet { if let Some((few, sum)) = self.scout.found(b as u32, frame as u32) { if few == x.few { match sum {
+            None if (frame + b) % 32 != 0 => return Some(false),
+            Some(s) if s == x.sum => { x.calm = x.calm.saturating_add(1); return Some(false); }
+            _ => {}
+        } } } }
         let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) };
-        let few = (0..8).fold(1u64, |h, k| { let at = k * 8192 + (k * 1160 & 0x1ff8); (h ^ u64::from_le_bytes(m[at..at + 8].try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23) });
+        let few = spots(m);
         // still for long: only a few places are looked at each time, all of it every 32nd time
         if !sure && x.there && x.calm > 16 && x.few == few && (frame + b) % 32 != 0 { return Some(false); }
         let sum = quick(m);
@@ -535,6 +566,7 @@ impl State {
         }
         if quiet && x.there && x.few == few { count(if sure { "changes in still memory found because a list was new" } else { "changes in still memory found late" }); }
         if x.sum != 0 { x.changed = (x.changed + 1).min(6); if x.changed > 2 { x.rest = 1 << x.changed; } }
+        if x.there { self.stamp.0 += 1; }
         (x.sum, x.few, x.calm, x.there) = (sum, few, 0, false);
         None
     }
@@ -550,7 +582,7 @@ impl State {
     fn writes(&mut self, a: u64, n: u64) {
         self.pending.add(a, n); self.wrote += 1;
         // what the card writes is not in the mirror
-        if n <= 64 << 20 && !self.blocks.is_empty() { if let Some(p) = self.there(a, n.max(1)) { for b in p / BLOCK..=(p + n.max(1) - 1) / BLOCK { if let Some(x) = self.blocks.get_mut(b as usize) { if x.there { self.turn += 1; } (x.there, x.calm, x.sum, x.rest) = (false, 0, 0, 1); } } } }
+        if n <= 64 << 20 && !self.blocks.is_empty() { if let Some(p) = self.there(a, n.max(1)) { for b in p / BLOCK..=(p + n.max(1) - 1) / BLOCK { if let Some(x) = self.blocks.get_mut(b as usize) { if x.there { self.turn += 1; self.stamp.0 += 1; } (x.there, x.calm, x.sum, x.rest) = (false, 0, 0, 1); } } } }
     }
     /// Memory was written: pictures that stand for it are taken from there again.
     fn touched(&mut self, a: u64, n: u64) {
@@ -1031,7 +1063,7 @@ impl State {
         x.looked = frame; x.stale = false; x.filled = None;
         if sum == x.sum && x.sum != 0 { return Ok(()); }
         x.sum = sum;
-        let _t = took("pictures to the card");
+        let _t = took("pictures to the card"); let started = std::time::Instant::now();
         self.close();
         self.g.begin()?;
         if gfx::aspect(self.pics[p].format) != IMAGE_ASPECT_COLOR_BIT { return Ok(()); }
@@ -1046,7 +1078,13 @@ impl State {
             }
             _ => None,
         };
-        if let Some(c) = color { self.clear(p, c); count("pictures cleared"); return Ok(()); }
+        if let Some(c) = color {
+            self.clear(p, c); count("pictures cleared");
+            // the title often wipes a surface and only reads it in the next picture: ours is as good as its memory, until that is written again.
+            // Without this the wipe had to be written there first, waited for, and read back: 20 ms
+            if self.pics[p].targeted { self.pics[p].drawn = true; count("wiped surfaces kept"); }
+            return Ok(());
+        }
         // the same value everywhere: any order of tiles gives the same
         let first = match &value { Some(v) => &v[..], None => &m[..16.min(m.len())] };
         let one = value.is_some() || m.len() >= 4096 && m.chunks(16).all(|c| c == &first[..c.len()]);
@@ -1059,7 +1097,7 @@ impl State {
         // into a picture with more points it goes over one with the title's
         let over = if big > 0 { let q = match self.find(1, |q| (q.width, q.height, q.format) == (width, height, f) && !q.targeted && q.bytes == 0) { Some(q) => q, None => self.new_pic(1, width, height, 1, 1, 1, f, None, width, 0, 0)? }; self.g.begin()?; self.g.barrier(); image = self.pics[q].image; Some(q) } else { None };
         for (n, l) in levels.iter().enumerate() { for k in 0..l.slices {
-            let data = if one { let len = (l.width * l.height * size) as usize; first.iter().cycle().take(len).copied().collect::<Vec<u8>>() } else {
+            let data = if one { let len = (l.width * l.height * size) as usize; let mut d = first.repeat(len.div_ceil(first.len())); d.truncate(len); d } else {
                 let a = (l.at + l.slice * k as u64) as usize;
                 tile::rows(&m[a.min(m.len())..], order, l, size).ok_or_else(|| format!("a picture at {at_:x}, {width}x{height}, whose order of tiles is not written yet ({order:?})"))? };
             // BB_TEXTURES_OUT: the largest level of each pressed picture, as it lies in the title's memory but in rows
@@ -1073,6 +1111,7 @@ impl State {
             unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, self.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
         } }
         self.g.barrier();
+        if slow_picture(started) { println!("TEX   {:.1} ms: {at_:x} {width}x{height}x{depth} form {f} levels {} layers {} KB {} one value {one} targeted {}", started.elapsed().as_secs_f64() * 1e3, levels.len(), levels[0].slices, m.len() >> 10, self.pics[p].targeted); }
         if let Some(q) = over { self.stretched(q, p, (width, height)); self.g.barrier(); count("pictures from memory given more points"); }
         count("pictures taken from memory");
         Ok(())
@@ -1635,9 +1674,12 @@ impl State {
             if let Some((a, ask)) = self.newest.take().filter(|n| big == MORE && !indexed && depth.is_some() && colors_n > 1 && p.is_some() && n.0 == pa & 0xff_ffff_ffff) {
                 let start = a.saturating_sub(crate::ahead::AROUND);
                 let one = [&key[..3], &key[5..]].concat();
-                let mut f = self.families.remove(&one).unwrap_or_default();
-                if let Some(m) = self.part(start, 2 * crate::ahead::AROUND) { f.met(a, &ask, m, start, &job); }
-                self.families.insert(one, f);
+                let f = self.families.entry(one).or_default().clone();
+                if let Some(m) = self.part(start, 2 * crate::ahead::AROUND) {
+                    // looking through all that lies around it takes some 60 ms: not here
+                    let job = job.clone();
+                    crate::ahead::beside(move || { let m = m.to_vec(); f.lock().unwrap().met(a, &ask, &m, start, &job); });
+                }
             }
             count("pipelines made"); self.kept.drawn(&key, &job); self.pipes.insert(key.clone(), crate::ahead::Pipe::new(job));
         }
@@ -2100,6 +2142,8 @@ fn look(m: &[u8]) -> u64 {
 }
 /// The same at 64 places only.
 /// All of a block, four words at a time.
+/// Eight places of a block.
+fn spots(m: &[u8]) -> u64 { (0..8).fold(1u64, |h, k| { let at = k * 8192 + (k * 1160 & 0x1ff8); (h ^ u64::from_le_bytes(m[at..at + 8].try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23) }) }
 fn quick(m: &[u8]) -> u64 {
     let mut h = [0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
     for c in m.chunks_exact(32) { for k in 0..4 { h[k] = (h[k] ^ u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap())).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(29); } }
