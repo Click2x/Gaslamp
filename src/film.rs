@@ -313,12 +313,25 @@ fn plain(v: &[u8], (w, h): (usize, usize), (width, height): (usize, usize)) -> O
 // ---- the player as the title knows it. It hears through a function: 2 the film is known, 3 it plays, 1 it is over. It waits for these.
 type Give = extern "sysv64" fn(u64, u32, u32) -> u64;
 type Take = extern "sysv64" fn(u64, u64);
-pub struct Film { with: u64, tell: Option<extern "sysv64" fn(u64, i32, i32, u64)>, rooms: [u64; 5], plays: Mutex<Option<Instant>>, show: Mutex<Option<Arc<Show>>>, again: AtomicBool, places: Mutex<Places> }
+pub struct Film { with: u64, tell: Option<extern "sysv64" fn(u64, i32, i32, u64)>, rooms: [u64; 5], plays: Mutex<Option<Instant>>, show: Mutex<Option<Arc<Show>>>, again: AtomicBool, places: Mutex<Places>, /** what heard its reports may be gone */ closed: AtomicBool, /** the threads that report right now */ telling: Mutex<Vec<std::thread::ThreadId>> }
 /// Memory of the title for pictures and sound: three and eight, used in turn.
 #[derive(Default)]
 struct Places { pictures: Vec<u64>, sound: Vec<u64>, picture: usize, piece: usize }
 impl Film {
-    fn say(&self, what: i32) { println!("      film: report {what}"); if let Some(f) = self.tell { f(self.with, what, 0, 0) } }
+    fn say(&self, what: i32) {
+        let me = std::thread::current().id();
+        // seen together with the list, so `quiet` either finds us there or we find the film closed
+        { let mut l = self.telling.lock().unwrap(); if self.closed.load(SeqCst) { println!("      film: report {what} not given, it was closed"); return; } l.push(me); }
+        println!("      film: report {what}");
+        if let Some(f) = self.tell { f(self.with, what, 0, 0) }
+        let mut l = self.telling.lock().unwrap(); if let Some(k) = l.iter().position(|t| *t == me) { l.swap_remove(k); }
+    }
+    /// No report begins after this, and those of other threads are over (or stuck for a second: they may wait for the caller).
+    fn quiet(&self) {
+        { let _l = self.telling.lock().unwrap(); self.closed.store(true, SeqCst); }
+        let (me, t) = (std::thread::current().id(), Instant::now());
+        while self.telling.lock().unwrap().iter().any(|x| *x != me) && t.elapsed() < Duration::from_secs(1) { std::thread::sleep(Duration::from_millis(1)); }
+    }
     fn show(&self) -> Option<Arc<Show>> { self.show.lock().unwrap().clone() }
     /// Asks the title for memory: `which` 1 for anything, 3 for what the card reads.
     fn room(&self, which: usize, size: u32) -> u64 { if self.rooms[which] == 0 { return 0; } let f: Give = unsafe { std::mem::transmute(self.rooms[which]) }; f(self.rooms[0], 256, size) }
@@ -333,7 +346,7 @@ fn later(p: &'static Film, what: i32) { let _ = crate::threads::start(crate::thr
 pub extern "sysv64" fn player(with: *const u64) -> u64 {
     let at = |k: usize| unsafe { *with.add(k) };
     let tell = if at(11) == 0 { None } else { Some(unsafe { std::mem::transmute::<u64, extern "sysv64" fn(u64, i32, i32, u64)>(at(11)) }) };
-    crate::memory::keep_low(Film { with: at(10), tell, rooms: std::array::from_fn(at), plays: Mutex::new(None), show: Mutex::new(None), again: false.into(), places: Default::default() }) as *const _ as u64
+    crate::memory::keep_low(Film { with: at(10), tell, rooms: std::array::from_fn(at), plays: Mutex::new(None), show: Mutex::new(None), again: false.into(), places: Default::default(), closed: false.into(), telling: Default::default() }) as *const _ as u64
 }
 pub extern "sysv64" fn open(p: &'static Film, name: *const u8) -> i32 {
     let name = text(name);
@@ -352,7 +365,7 @@ pub extern "sysv64" fn again(p: &'static Film, on: u32) -> i32 { p.again.store(o
 pub extern "sysv64" fn choose(p: &'static Film, n: u32) -> i32 { if let Some(s) = p.show() { s.choose(n); } 0 }
 pub extern "sysv64" fn start(p: &'static Film) -> i32 { if let Some(s) = p.show() { s.start(); } *p.plays.lock().unwrap() = Some(Instant::now()); later(p, 3); 0 }
 pub extern "sysv64" fn stop(p: &'static Film) -> i32 { if let Some(s) = p.show() { s.stop(); } let played = p.plays.lock().unwrap().take().is_some(); if played { later(p, 1); } 0 }
-pub extern "sysv64" fn close(p: &'static Film) -> i32 { if let Some(s) = p.show.lock().unwrap().take() { s.stop(); } p.leave(); 0 }
+pub extern "sysv64" fn close(p: &'static Film) -> i32 { println!("      film: closed"); p.quiet(); if let Some(s) = p.show.lock().unwrap().take() { s.stop(); } p.leave(); 0 }
 pub extern "sysv64" fn pause(p: &'static Film) -> i32 { if let Some(s) = p.show() { s.pause(true); } 0 }
 pub extern "sysv64" fn resume(p: &'static Film) -> i32 { if let Some(s) = p.show() { s.pause(false); } 0 }
 pub extern "sysv64" fn active(p: &'static Film) -> bool {
@@ -451,6 +464,14 @@ mod tests {
         assert_eq!((order(&file, &[vec![1, 2, 5], vec![1, 2, 3], vec![]]), order(&file, &[vec![]])), (None, None));
         let v = [&[0, 0, 0, 20][..], b"mdia", &[0, 0, 0, 12], b"hdlr", b"abcd", &[0, 0, 0, 99], b"bad!"].concat();
         assert_eq!((inside(&v, &[b"mdia", b"hdlr"]), boxes(&v).count(), inside(&v, &[b"minf"])), (Some(&b"abcd"[..]), 1, None));
+    }
+    #[test]
+    fn a_closed_film_reports_nothing() {
+        extern "sysv64" fn heard(with: u64, what: i32, _: i32, _: u64) { unsafe { &*(with as *const Mutex<Vec<i32>>) }.lock().unwrap().push(what); }
+        let list: Mutex<Vec<i32>> = Default::default();
+        let p = Film { with: &list as *const _ as u64, tell: Some(heard), rooms: [0; 5], plays: Mutex::new(None), show: Mutex::new(None), again: false.into(), places: Default::default(), closed: false.into(), telling: Default::default() };
+        p.say(2); p.quiet(); p.say(1);
+        assert_eq!((list.lock().unwrap().clone(), p.telling.lock().unwrap().len()), (vec![2], 0));
     }
     #[test]
     fn as_the_title_reads_it() {

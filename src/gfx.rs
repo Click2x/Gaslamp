@@ -2,7 +2,8 @@
 //! The graphics card through Vulkan: device, memory, one line of commands. The title's whole memory is given to the card as it
 //! is, so nothing needs to be copied for programs that read or write it.
 use crate::vk::{self, *};
-use std::ffi::CStr;
+use crate::mirror::{Mirror, PAGE, SLAB};
+use std::{ffi::CStr, sync::atomic::Ordering::Relaxed};
 
 #[link(name = "vulkan-1", kind = "raw-dylib")]
 extern "system" { fn vkGetInstanceProcAddr(instance: u64, name: *const u8) -> u64; fn vkCreateInstance(i: *const InstanceCreateInfo, a: *const AllocationCallbacks, out: *mut u64) -> i32; }
@@ -23,7 +24,8 @@ const OWN: u64 = 256 << 20;
 const LINES: usize = 160;
 /// Held while something is sent to the card: both queues may be the same one.
 pub static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const NEAR: u64 = 64 << 20;
+/// What one stretch of work hands to the card; the most seen is 2 MB.
+const NEAR: u64 = 16 << 20;
 /// So many marks of the card's clock between two waits.
 const MARKS: u32 = 16384;
 
@@ -32,14 +34,19 @@ pub struct Piece { pub buffer: u64, #[allow(dead_code)] pub memory: u64, pub see
 
 /// A block of the card's memory for many pictures; the pieces of it that are free, in order, none of them touching.
 struct Shared { memory: u64, kind: u32, free: Vec<(u64, u64)> }
-const SHARED: u64 = 128 << 20;
+const SHARED: u64 = 32 << 20;
+/// Larger pictures have memory of their own.
+const LARGEST: u64 = 8 << 20;
+/// All we took of the card's own memory, in bytes.
+static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Where a picture lies on the card.
 #[derive(Clone, Copy, Default)]
 pub struct Place { memory: u64, at: u64, shared: bool }
 impl Shared {
     fn empty(&self) -> bool { self.free == [(0, SHARED)] }
     fn take(&mut self, size: u64, step: u64) -> Option<u64> {
-        let (k, at) = self.free.iter().enumerate().find_map(|(k, (a, n))| { let at = a.next_multiple_of(step); (at + size <= a + n).then_some((k, at)) })?;
+        // the smallest gap that is large enough
+        let (_, k, at) = self.free.iter().enumerate().filter_map(|(k, (a, n))| { let at = a.next_multiple_of(step); (at + size <= a + n).then_some((*n, k, at)) }).min()?;
         let (a, n) = self.free[k];
         let left = [(a, at - a), (at + size, a + n - at - size)];
         self.free.splice(k..=k, left.into_iter().filter(|x| x.1 > 0));
@@ -76,12 +83,12 @@ pub struct Gfx {
     pub rays: bool,
     pub set: u64, pub layout: u64, pub cache: u64,
     pub commands: u64, /** the lines of commands that are taken in turn, and which one is written now */ lines: [u64; LINES], turn: usize, /** goes up with each line begun: nothing that was set before holds in it */ pub line: u64, fence: u64, pub open: bool, dead: bool,
-    pub own: Piece, pub used: u64, /** the same on the card itself, if it lets us write there: for the numbers of each draw */ pub near: Piece, pub used_near: u64, /** the card's own copy of the title's memory, as far as it stays the same: shapes, for example. The same places as in `title` */ pub still: Piece,
+    pub own: Piece, pub used: u64, /** the same on the card itself, if it lets us write there: for the numbers of each draw */ pub near: Piece, pub used_near: u64, /** the card's own copy of the title's memory, as far as it stays the same: shapes, for example. The same places as in `title` */ pub still: Piece, /** how that is given memory only where it is used */ pub mirror: Option<Mirror>, /** the sign that this was done, how often it was, and up to where the card was waited for since */ given: (u64, u64, u64),
     /// the title's memory: one buffer over the block; the table of its pages
     pub title: Piece, pub table: Piece,
     next: [u32; 3],
     /// places in the set that were given back; what all pictures take on the card, in bytes
-    free: [Vec<u32>; 3], /** large pieces of the card's memory that many pictures share */ blocks: Vec<Shared>, pub held: u64,/** the most for pictures on this card */ pub many: u64,
+    free: [Vec<u32>; 3], /** large pieces of the card's memory that many pictures share */ blocks: Vec<Shared>, pub held: u64,/** the most for pictures on this card */ pub many: u64, /** and that a new one did not fit into that */ pub short: bool,
     /// for BB_CARD: the card's own clock, and what began at each of its marks
     clock: (u64, f32), marks: Vec<String>, last: u64,
 }
@@ -122,11 +129,14 @@ impl Gfx {
         let query = PhysicalDeviceRayQueryFeaturesKHR { p_next: &mut f12 as *mut _ as u64, ray_query: 1, ..Default::default() };
         let world = PhysicalDeviceAccelerationStructureFeaturesKHR { p_next: at(&query), acceleration_structure: 1, ..Default::default() };
         let mut f11 = PhysicalDeviceVulkan11Features { p_next: if wanted { at(&world) } else { &mut f12 as *mut _ as u64 }, ..Default::default() };
-        let features = PhysicalDeviceFeatures { robust_buffer_access: 0, full_draw_index_uint32: 1, independent_blend: 1, dual_src_blend: 1, depth_clamp: 1, depth_bias_clamp: 1, fill_mode_non_solid: 1, sampler_anisotropy: 1, texture_compression_bc: 1, shader_int64: 1, shader_image_gather_extended: 1, shader_storage_image_read_without_format: 1, shader_storage_image_write_without_format: 1, vertex_pipeline_stores_and_atomics: 1, fragment_stores_and_atomics: 1, shader_sampled_image_array_dynamic_indexing: 1, shader_storage_image_array_dynamic_indexing: 1, image_cube_array: 1, ..Default::default() };
-        let exts = [c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_swapchain".as_ptr(), c"VK_EXT_custom_border_color".as_ptr(), c"VK_KHR_acceleration_structure".as_ptr(), c"VK_KHR_ray_query".as_ptr(), c"VK_KHR_deferred_host_operations".as_ptr()];
-        let mut i = DeviceCreateInfo { p_next: at(&f11), queue_create_info_count: 1, p_queue_create_infos: at(&q), enabled_extension_count: if wanted { 6 } else { 3 }, pp_enabled_extension_names: exts.as_ptr() as u64, p_enabled_features: at(&features), ..Default::default() };
+        let mut can = PhysicalDeviceFeatures::default();
+        (c.get_physical_device_features)(physical, &mut can);
+        let sparse = can.sparse_binding & can.sparse_residency_buffer & (fam[family as usize].queue_flags & QUEUE_SPARSE_BINDING_BIT != 0) as u32;
+        let features = PhysicalDeviceFeatures { sparse_binding: sparse, sparse_residency_buffer: sparse, robust_buffer_access: 0, full_draw_index_uint32: 1, independent_blend: 1, dual_src_blend: 1, depth_clamp: 1, depth_bias_clamp: 1, fill_mode_non_solid: 1, sampler_anisotropy: 1, texture_compression_bc: 1, shader_int64: 1, shader_image_gather_extended: 1, shader_storage_image_read_without_format: 1, shader_storage_image_write_without_format: 1, vertex_pipeline_stores_and_atomics: 1, fragment_stores_and_atomics: 1, shader_sampled_image_array_dynamic_indexing: 1, shader_storage_image_array_dynamic_indexing: 1, image_cube_array: 1, ..Default::default() };
+        let exts = [c"VK_EXT_external_memory_host".as_ptr(), c"VK_KHR_swapchain".as_ptr(), c"VK_EXT_custom_border_color".as_ptr(), c"VK_EXT_memory_budget".as_ptr(), c"VK_KHR_acceleration_structure".as_ptr(), c"VK_KHR_ray_query".as_ptr(), c"VK_KHR_deferred_host_operations".as_ptr()];
+        let mut i = DeviceCreateInfo { p_next: at(&f11), queue_create_info_count: 1, p_queue_create_infos: at(&q), enabled_extension_count: if wanted { 7 } else { 4 }, pp_enabled_extension_names: exts.as_ptr() as u64, p_enabled_features: at(&features), ..Default::default() };
         let mut device = 0;
-        if wanted && (c.create_device)(physical, &i, std::ptr::null(), &mut device) != SUCCESS { wanted = false; println!("NOTE  looks: this card or its driver has no rays; the picture is drawn without them"); f11.p_next = &mut f12 as *mut _ as u64; i.p_next = at(&f11); i.enabled_extension_count = 3; }
+        if wanted && (c.create_device)(physical, &i, std::ptr::null(), &mut device) != SUCCESS { wanted = false; println!("NOTE  looks: this card or its driver has no rays; the picture is drawn without them"); f11.p_next = &mut f12 as *mut _ as u64; i.p_next = at(&f11); i.enabled_extension_count = 4; }
         if !wanted { ok((c.create_device)(physical, &i, std::ptr::null(), &mut device), "opening the card")?; }
         if wanted { MORE_USES.store(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, std::sync::atomic::Ordering::Relaxed); }
         let (mut queue, mut window) = (0, 0);
@@ -134,6 +144,8 @@ impl Gfx {
         (c.get_device_queue)(device, family, many - 1, &mut window);
         let mut kinds = Default::default();
         (c.get_physical_device_memory_properties)(physical, &mut kinds);
+        // BB_ROOM=8192: as if the card had only so many MB, for tests
+        if let Some(mb) = std::env::var("BB_ROOM").ok().and_then(|v| v.parse::<u64>().ok()) { for h in &mut kinds.memory_heaps { if h.flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { h.size = h.size.min(mb << 20); } } }
 
         // one set of everything the programs can choose from
         let binds: Vec<DescriptorSetLayoutBinding> = [(DESCRIPTOR_TYPE_SAMPLED_IMAGE, IMAGES), (DESCRIPTOR_TYPE_SAMPLER, SAMPLERS), (DESCRIPTOR_TYPE_STORAGE_IMAGE, STORES)].iter().enumerate().map(|(k, (t, n))| DescriptorSetLayoutBinding { binding: k as u32, descriptor_type: *t, descriptor_count: *n, stage_flags: SHADER_STAGE_ALL, ..Default::default() }).collect();
@@ -170,13 +182,15 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES };
+        let mut g = Gfx { rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), mirror: None, given: (0, 0, 0), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES, short: false };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
-        // a mirror of the title's memory on the card, if that has plenty
-        let large = (0..g.kinds.memory_heap_count as usize).any(|k| g.kinds.memory_heaps[k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 && g.kinds.memory_heaps[k].size >= 11 << 30);
-        if large && std::env::var("BB_STILL").map_or(true, |v| v != "0") { match g.buffer_of(title.1, MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { Ok(p) => g.still = p, Err(e) => println!("NOTE  no mirror of the title's memory on the card: {e}") } }
-        g.many = (0..g.kinds.memory_heap_count as usize).filter(|k| g.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| g.kinds.memory_heaps[k].size / 2).max().unwrap_or(PICTURES).min(PICTURES);
+        let card = (0..g.kinds.memory_heap_count as usize).filter(|k| g.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| g.kinds.memory_heaps[k].size).max().unwrap_or(0);
+        // a mirror of the title's memory on the card. BB_STILL=0: none, BB_STILL=1: with memory for all of it, as before 26 Dec 2026
+        let how = std::env::var("BB_STILL").unwrap_or_default();
+        if how != "0" && sparse != 0 && how != "1" { match g.sparse(title.1) { Ok(p) => { g.still = p; g.mirror = Some(Mirror::new(title.1, card / 4)); } Err(e) => println!("NOTE  no mirror in parts: {e}") } }
+        if how != "0" && g.still.card == 0 && card >= 11 << 30 { match g.buffer_of(title.1, MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { Ok(p) => g.still = p, Err(e) => println!("NOTE  no mirror of the title's memory on the card: {e}") } }
+        g.many = if card == 0 { PICTURES } else { (card / 16 * 9).min(PICTURES) };
         g.title = g.import(title.0, title.1)?;
         g.table = g.import(table.0, table.1)?;
         Ok(g)
@@ -193,13 +207,78 @@ impl Gfx {
         let mut r = MemoryRequirements::default();
         (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r);
         let kind = self.kind(r.memory_type_bits, want)?;
-        let i = MemoryAllocateInfo { p_next: at(&ALL), allocation_size: r.size, memory_type_index: kind, ..Default::default() };
-        ok((self.c.allocate_memory)(self.device, &i, std::ptr::null(), &mut p.memory), "memory")?;
+        p.memory = self.memory(r.size, kind, at(&ALL), "memory")?;
         ok((self.c.bind_buffer_memory)(self.device, p.buffer, p.memory, 0), "memory for a buffer")?;
         if seen { ok((self.c.map_memory)(self.device, p.memory, 0, size, 0, &mut p.seen as *mut u64 as *mut _), "a view of memory")?; }
         p.card = self.address(p.buffer);
         Ok(p)
     } }
+    /// All memory of the card comes from here, so that we know how much it is.
+    fn memory(&self, size: u64, kind: u32, more: u64, what: &str) -> Res<u64> {
+        let i = MemoryAllocateInfo { p_next: more, allocation_size: size, memory_type_index: kind, ..Default::default() };
+        let mut m = 0;
+        ok(unsafe { (self.c.allocate_memory)(self.device, &i, std::ptr::null(), &mut m) }, what)?;
+        if self.kinds.memory_types[kind as usize].property_flags & MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 { let n = TAKEN.fetch_add(size, Relaxed) + size; crate::gpu::most("MB of the card taken at most", n >> 20); }
+        Ok(m)
+    }
+    fn give(&self, memory: u64, size: u64) { TAKEN.fetch_sub(size, Relaxed); unsafe { (self.c.free_memory)(self.device, memory, std::ptr::null()) }; }
+    /// A buffer that has no memory yet: `Mirror` says where some is needed.
+    fn sparse(&mut self, size: u64) -> Res<Piece> { unsafe {
+        let i = BufferCreateInfo { flags: BUFFER_CREATE_SPARSE_BINDING_BIT | BUFFER_CREATE_SPARSE_RESIDENCY_BIT, size: size.next_multiple_of(PAGE), usage: uses(), ..Default::default() };
+        let mut p = Piece::default();
+        ok((self.c.create_buffer)(self.device, &i, std::ptr::null(), &mut p.buffer), "a buffer in parts")?;
+        let mut r = MemoryRequirements::default();
+        (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r);
+        if r.alignment > PAGE { return Err(format!("the card wants parts of {} bytes", r.alignment)); }
+        p.memory = self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)? as u64; // no memory of its own: which kind it takes
+        let t = SemaphoreTypeCreateInfo { semaphore_type: SEMAPHORE_TYPE_TIMELINE, ..Default::default() };
+        ok((self.c.create_semaphore)(self.device, &SemaphoreCreateInfo { p_next: at(&t), ..Default::default() }, std::ptr::null(), &mut self.given.0), "a sign for the parts")?;
+        p.card = self.address(p.buffer);
+        Ok(p)
+    } }
+    /// Whether the mirror may be written at this place; it gets memory there if it has none.
+    pub fn want(&mut self, at_: u64, now: u64) -> bool {
+        let Some(mut m) = self.mirror.take() else { return true };
+        let yes = m.want(at_, now, || self.memory(SLAB, self.still.memory as u32, at(&ALL), "memory for the mirror").map_err(|e| println!("NOTE  {e}")).ok());
+        crate::gpu::most("MB of the mirror at most", m.held() >> 20);
+        self.mirror = Some(m); yes
+    }
+    /// Takes memory of the mirror back that was not used for so many pictures: which pages have none any more.
+    pub fn rest(&mut self, now: u64, age: u64) -> Vec<u64> {
+        let Some(m) = &mut self.mirror else { return vec![] };
+        let (gone, back) = m.rest(now, age, !self.open);
+        for b in back { self.give(b, SLAB); }
+        gone
+    }
+    /// Tells the card where the mirror's parts lie now. The work sent next waits for that.
+    fn settle(&mut self) -> Res<()> { unsafe {
+        let Some(m) = &mut self.mirror else { return Ok(()) };
+        if m.changes.is_empty() { return Ok(()); }
+        let _t = crate::gpu::took("telling the card where the mirror lies");
+        let mut binds: Vec<SparseMemoryBind> = vec![];
+        // the card may do them in any order: only the last word on each page counts
+        let last: std::collections::BTreeMap<u32, Option<(u64, u64)>> = m.changes.drain(..).map(|c| (c.page, c.to)).collect();
+        for (page, to) in last {
+            let (memory, at) = to.unwrap_or((0, 0));
+            let from = page as u64 * PAGE;
+            match binds.last_mut() {
+                Some(b) if b.memory == memory && b.resource_offset + b.size == from && (memory == 0 || b.memory_offset + b.size == at) => b.size += PAGE,
+                _ => binds.push(SparseMemoryBind { resource_offset: from, size: PAGE, memory, memory_offset: at, flags: 0 }),
+            }
+        }
+        self.given.1 += 1;
+        let t = TimelineSemaphoreSubmitInfo { signal_semaphore_value_count: 1, p_signal_semaphore_values: at(&self.given.1), ..Default::default() };
+        let b = SparseBufferMemoryBindInfo { buffer: self.still.buffer, bind_count: binds.len() as u32, p_binds: at(&binds[..]) };
+        let i = BindSparseInfo { p_next: at(&t), buffer_bind_count: 1, p_buffer_binds: at(&b), signal_semaphore_count: 1, p_signal_semaphores: at(&self.given.0), ..Default::default() };
+        let _q = QUEUE.lock().unwrap();
+        ok((self.c.queue_bind_sparse)(self.queue, 1, &i, 0), "the places of the mirror")
+    } }
+    /// Gives a buffer of `buffer` back; the card must be done with it.
+    pub fn drop_buffer(&self, p: Piece, size: u64) {
+        let mut r = MemoryRequirements::default();
+        unsafe { (self.c.get_buffer_memory_requirements)(self.device, p.buffer, &mut r); (self.c.destroy_buffer)(self.device, p.buffer, std::ptr::null()); }
+        self.give(p.memory, r.size.max(size));
+    }
     /// Gives the card memory that is already there.
     fn import(&self, from: u64, size: u64) -> Res<Piece> { unsafe {
         const HOST: u32 = EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -260,7 +339,9 @@ impl Gfx {
         ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
         self.open = false;
         let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
-        let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
+        self.settle()?;
+        let w = SemaphoreSubmitInfo { semaphore: self.given.0, value: self.given.1, stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..Default::default() };
+        let s = SubmitInfo2 { wait_semaphore_info_count: (self.given.1 > self.given.2) as u32, p_wait_semaphore_infos: at(&w), command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
         { let _q = QUEUE.lock().unwrap(); ok((self.c.queue_submit2)(self.queue, 1, &s, 0), "sending the commands")?; }
         self.turn += 1; self.commands = self.lines[self.turn];
         self.begin()?;
@@ -275,13 +356,15 @@ impl Gfx {
         ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
         self.open = false;
         let b = CommandBufferSubmitInfo { command_buffer: self.commands, ..Default::default() };
-        let s = SubmitInfo2 { command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
+        self.settle()?;
+        let w = SemaphoreSubmitInfo { semaphore: self.given.0, value: self.given.1, stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..Default::default() };
+        let s = SubmitInfo2 { wait_semaphore_info_count: (self.given.1 > self.given.2) as u32, p_wait_semaphore_infos: at(&w), command_buffer_info_count: 1, p_command_buffer_infos: at(&b), ..Default::default() };
         { let _q = QUEUE.lock().unwrap(); ok((self.c.queue_submit2)(self.queue, 1, &s, self.fence), "sending the commands")?; }
         // "not yet" is no error to Vulkan. Nothing may be used again before the card is done, so after 20 seconds we stop for good.
         let r = (self.c.wait_for_fences)(self.device, 1, &self.fence, 1, 20_000_000_000);
         if r != 0 { self.dead = true; return Err(format!("Vulkan: the card is not done after 20 seconds, or lost (answer {r})")); }
         ok((self.c.reset_fences)(self.device, 1, &self.fence), "the sign")?;
-        self.turn = 0; self.commands = self.lines[0];
+        self.turn = 0; self.commands = self.lines[0]; self.given.2 = self.given.1;
         self.tell();
         Ok(())
     } }
@@ -302,10 +385,10 @@ impl Gfx {
     /// Room for a picture in one of the large blocks: which one, and where. Asking the driver for each picture by itself took long just
     /// when a new street comes with a hundred of them.
     fn shared(&mut self, kind: u32, size: u64, step: u64) -> Res<(u64, u64)> {
+        // the fullest first, so that the others become empty and can go
+        self.blocks.sort_by_cached_key(|b| b.free.iter().map(|x| x.1).sum::<u64>());
         for b in self.blocks.iter_mut().filter(|b| b.kind == kind) { if let Some(at) = b.take(size, step) { return Ok((b.memory, at)); } }
-        let a = MemoryAllocateInfo { allocation_size: SHARED, memory_type_index: kind, ..Default::default() };
-        let mut memory = 0;
-        ok(unsafe { (self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory) }, "a block for pictures")?;
+        let memory = self.memory(SHARED, kind, 0, "a block for pictures")?;
         crate::gpu::count("blocks for pictures");
         let mut b = Shared { memory, kind, free: vec![(0, SHARED)] };
         let at = b.take(size, step).ok_or("a picture larger than a block")?;
@@ -314,17 +397,17 @@ impl Gfx {
     }
     /// The picture, its memory (nothing when it lies in a block), where in the block, and how large.
     pub fn image(&mut self, i: &ImageCreateInfo) -> Res<(u64, Place, u64)> { let _t = crate::gpu::took("making pictures"); unsafe {
-        let (mut image, mut memory) = (0, 0);
+        let mut image = 0;
         ok((self.c.create_image)(self.device, i, std::ptr::null(), &mut image), "a picture")?;
         let mut r = MemoryRequirements::default();
         (self.c.get_image_memory_requirements)(self.device, image, &mut r);
-        // the PC's other programs need the card too
-        if self.held + r.size > self.many { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
+        // the PC's other programs need the card too. A little more is allowed until what is not used has gone (`State::spare`)
+        if self.held + r.size > self.many { self.short = true; }
+        if self.held + r.size > self.many / 4 * 5 { (self.c.destroy_image)(self.device, image, std::ptr::null()); return Err("the pictures take as much of the card as we allow them".into()); }
         let kind = self.kind(r.memory_type_bits, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
-        let share = r.size <= SHARED / 8 && aspect(i.format) == IMAGE_ASPECT_COLOR_BIT;
-        let at_ = if share { let (m, at) = self.shared(kind, r.size, r.alignment)?; memory = m; at } else {
-            let a = MemoryAllocateInfo { allocation_size: r.size, memory_type_index: kind, ..Default::default() };
-            ok((self.c.allocate_memory)(self.device, &a, std::ptr::null(), &mut memory), "memory for a picture")?; 0
+        let share = r.size <= LARGEST && aspect(i.format) == IMAGE_ASPECT_COLOR_BIT;
+        let (memory, at_) = if share { self.shared(kind, r.size, r.alignment)? } else {
+            (self.memory(r.size, kind, 0, "memory for a picture")?, 0)
         };
         ok((self.c.bind_image_memory)(self.device, image, memory, at_), "memory in a picture")?;
         // from now on it stays in the one general state
@@ -349,11 +432,26 @@ impl Gfx {
             if let Some(k) = self.blocks.iter().position(|b| b.memory == place.memory) {
                 self.blocks[k].give(place.at, size);
                 // one empty block stays for the next street, more go back
-                if self.blocks.iter().filter(|b| b.empty()).count() > 1 { if let Some(k) = self.blocks.iter().rposition(|b| b.empty()) { let b = self.blocks.swap_remove(k); (self.c.free_memory)(self.device, b.memory, std::ptr::null()); } }
+                if self.blocks.iter().filter(|b| b.empty()).count() > 1 { if let Some(k) = self.blocks.iter().rposition(|b| b.empty()) { let b = self.blocks.swap_remove(k); self.give(b.memory, SHARED); } }
             }
-        } else { (self.c.free_memory)(self.device, place.memory, std::ptr::null()); }
+        } else { self.give(place.memory, size); }
         self.held -= size;
     } }
+    /// What the driver says of the card's own memory, in bytes: what this program takes of it, all included, and how much it may take now.
+    pub fn budget(&self) -> (u64, u64) {
+        let b = PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = PhysicalDeviceMemoryProperties2 { p_next: at(&b), ..Default::default() };
+        unsafe { (self.c.get_physical_device_memory_properties2)(self.physical, &mut p) };
+        let b = unsafe { std::ptr::read_volatile(&b) };
+        // BB_ROOM counts here too
+        (0..self.kinds.memory_heap_count as usize).filter(|k| self.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| (b.heap_usage[k], b.heap_budget[k].min(self.kinds.memory_heaps[k].size))).max_by_key(|x| x.1).unwrap_or_default()
+    }
+    pub fn taken() -> u64 { TAKEN.load(Relaxed) }
+    /// For BB_ROOMS: all we took, and how much of the blocks lies empty.
+    pub fn rooms(&self) -> String {
+        let free: u64 = self.blocks.iter().flat_map(|b| b.free.iter().map(|f| f.1)).sum();
+        format!("{} blocks for them with {} MB free, the mirror {} MB ({} given out), all {} MB", self.blocks.len(), free >> 20, self.mirror.as_ref().map_or(self.still.card.min(1) * 6144, |m| m.held() >> 20), self.mirror.as_ref().map_or(0, |m| m.pages() >> 20), TAKEN.load(Relaxed) >> 20)
+    }
     /// How many places for pictures are taken.
     pub fn places(&self) -> u32 { self.next[0] - self.free[0].len() as u32 }
     pub fn view(&self, i: &ImageViewCreateInfo) -> Res<u64> { let mut v = 0; ok(unsafe { (self.c.create_image_view)(self.device, i, std::ptr::null(), &mut v) }, "a view of a picture")?; Ok(v) }

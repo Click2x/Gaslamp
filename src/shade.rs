@@ -501,22 +501,28 @@ impl Make<'_> {
                 let (corner, last, made) = self.strip.ok_or("numbers for a strip outside of one")?;
                 let many = self.ask.discs;
                 let array = |m: &mut Self, corners: bool, n: u32| { let old = if corners { m.lap2 } else { m.lap }; old.unwrap_or_else(|| { let t = m.b.array(m.u, Some(n), None); let a = m.b.local(t, None); if corners { m.lap2 = Some(a) } else { m.lap = Some(a) }; a }) };
-                let (all, room) = if way < 2 { (array(self, false, 64), 64) } else { (array(self, true, 32 * many + 1), 32 * many + 1) };
+                let (all, room) = if way < 2 { (array(self, false, 64), 64) } else { (array(self, true, 33), 33) };
                 let k = self.c(n.imm);
                 let v = if n.flags & OFFEN != 0 { self.get(n.src[0] + 256, 0) } else { self.c(0) };
                 let far = self.get(n.src[1], n.lit);
+                let mut ours = None;
                 let i = match way {
                     // the console keeps 64 points side by side: from one number to the next it is 4 bytes when written, 256 when read
                     0 => { let two = self.c(2); self.u2(ShiftRightLogical, k, two) }
                     1 => { let i = self.u2(IAdd, far, k); let i = self.u2(IAdd, i, v); let e = self.c(8); self.u2(ShiftRightLogical, i, e) }
-                    2 => { let i = self.u2(IAdd, v, k); let two = self.c(2); self.u2(ShiftRightLogical, i, two) }
-                    _ => { let i = self.u2(IAdd, far, k); let s = self.c(64 * many); let i = self.u2(UDiv, i, s); let m = self.c(many); let i = self.u2(IMul, i, m); self.u2(IAdd, i, corner) }
+                    // the title's program makes all corners each time, but this run is for one: only that is kept. With room for all 40 of them
+                    // (5 KB for each lane) the driver put 780 MB of the card aside, for as many lanes as can run at once
+                    2 => {
+                        let i = self.u2(IAdd, v, k); let two = self.c(2); let i = self.u2(ShiftRightLogical, i, two);
+                        let m = self.c(many); let which = self.u2(UMod, i, m); ours = Some(self.b2(IEqual, which, corner)); self.u2(UDiv, i, m)
+                    }
+                    _ => { let i = self.u2(IAdd, far, k); let s = self.c(64 * many); self.u2(UDiv, i, s) }
                 };
                 let most = self.c(room - 1);
                 let i = self.b.ext(self.u, GUMin, &[i, most]);
                 let p = self.b.ptr(StorageClassFunction, self.u); let p = self.b.op(AccessChain, p, &[all, i]);
                 if way & 1 == 0 {
-                    let new = self.get(n.dst + 256, 0); let e = self.active();
+                    let new = self.get(n.dst + 256, 0); let e = self.active(); let e = match ours { Some(o) => self.b2(LogicalAnd, e, o), None => e };
                     let old = self.b.load(self.u, p); let x = self.pick(e, new, old); self.b.store(p, x);
                 } else {
                     let mut x = self.b.load(self.u, p);

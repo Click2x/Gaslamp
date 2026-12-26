@@ -34,7 +34,7 @@ Set in the launcher, in the menu over the running game (F1, or both sticks press
 
 - Your **own copy of the game**, version 1.00, as an unencrypted folder with `eboot.bin` in it. We do not provide it, link to it, or help to get or decrypt one. Encrypted files are refused
 - Windows 11 (10 is untested) and a recent Rust toolchain
-- A graphics card with Vulkan 1.3; for ray tracing one that can do ray queries. Tested on one PC: i7-12700K, RTX 3090
+- A graphics card with Vulkan 1.3; for ray tracing one that can do ray queries. The game takes about 2 GB of its memory in the original look and about 4 GB with everything on. Tested on one PC: i7-12700K, RTX 3090
 
 ## Try it
 

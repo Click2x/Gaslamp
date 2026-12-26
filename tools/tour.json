@@ -44,6 +44,51 @@
   {"name": "again", "what": "One session, several loads: from Yharnam back to the clinic and there again and again (does memory grow? see card.csv; the clock is fast, speeds mean nothing)", "tried": true, "save": "logs/save-later", "seconds": 55,
    "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-193.4, -28.646, 68.5]},
    "fast": "8:99999", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm24.fsb#1+120:options sprj_xm24.fsb#1+150:cross sprj_xm24.fsb#1+180:cross sprj_xm24.fsb#1+210:cross sprj_xm24.fsb#1+250:cross sprj_xm24.fsb#2+120:options sprj_xm24.fsb#2+150:cross sprj_xm24.fsb#2+180:cross sprj_xm24.fsb#2+210:cross sprj_xm24.fsb#2+250:cross sprj_xm24.fsb#3+120:options sprj_xm24.fsb#3+150:cross sprj_xm24.fsb#3+180:cross sprj_xm24.fsb#3+210:cross sprj_xm24.fsb#3+250:cross sprj_xm24.fsb#4+120:options sprj_xm24.fsb#4+150:cross sprj_xm24.fsb#4+180:cross sprj_xm24.fsb#4+210:cross sprj_xm24.fsb#4+250:cross",
-   "pictures": "sprj_xm24.fsb#1+110 sprj_xm24.fsb#1+170 sprj_xm24.fsb#1+240 sprj_xm24.fsb#2+110 sprj_xm24.fsb#2+170 sprj_xm24.fsb#2+240 sprj_xm24.fsb#3+110 sprj_xm24.fsb#3+170 sprj_xm24.fsb#3+240 sprj_xm24.fsb#4+110 sprj_xm24.fsb#4+170 sprj_xm24.fsb#4+240", "measure": "sprj_xm24.fsb+90"}
+   "pictures": "sprj_xm24.fsb#1+110 sprj_xm24.fsb#1+170 sprj_xm24.fsb#1+240 sprj_xm24.fsb#2+110 sprj_xm24.fsb#2+170 sprj_xm24.fsb#2+240 sprj_xm24.fsb#3+110 sprj_xm24.fsb#3+170 sprj_xm24.fsb#3+240 sprj_xm24.fsb#4+110 sprj_xm24.fsb#4+170 sprj_xm24.fsb#4+240", "measure": "sprj_xm24.fsb+90"},
+
+  {"name": "cathedral", "what": "The Cathedral Ward: around the first place there: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [17.58, -9.5, 102.65], "map": [24, 0]},
+   "fast": "8:sprj_xm24.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm24.fsb+100:lookright*160 sprj_xm24.fsb+270:forward*240 sprj_xm24.fsb+520:lookright*120 sprj_xm24.fsb+650:forward*200",
+   "pictures": "sprj_xm24.fsb+90/60<sprj_xm24.fsb+880", "measure": "sprj_xm24.fsb+90"},
+
+  {"name": "upper", "what": "The upper Cathedral Ward: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-24.643, 40.789, 250.257], "map": [24, 2]},
+   "fast": "8:sprj_xm24.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm24.fsb+100:lookright*160 sprj_xm24.fsb+270:forward*240 sprj_xm24.fsb+520:lookright*120 sprj_xm24.fsb+650:forward*200",
+   "pictures": "sprj_xm24.fsb+90/60<sprj_xm24.fsb+880", "measure": "sprj_xm24.fsb+90"},
+
+  {"name": "old", "what": "Old Yharnam: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [126.4, -65.25, 36.0], "map": [23, 0]},
+   "fast": "8:sprj_xm23.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm23.fsb+100:lookright*160 sprj_xm23.fsb+270:forward*240 sprj_xm23.fsb+520:lookright*120 sprj_xm23.fsb+650:forward*200",
+   "pictures": "sprj_xm23.fsb+90/60<sprj_xm23.fsb+880", "measure": "sprj_xm23.fsb+90"},
+
+  {"name": "woods", "what": "The Forbidden Woods: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-150.29, -34.543, 181.85], "map": [27, 0]},
+   "fast": "8:sprj_xm27.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm27.fsb+100:lookright*160 sprj_xm27.fsb+270:forward*240 sprj_xm27.fsb+520:lookright*120 sprj_xm27.fsb+650:forward*200",
+   "pictures": "sprj_xm27.fsb+90/60<sprj_xm27.fsb+880", "measure": "sprj_xm27.fsb+90"},
+
+  {"name": "castle", "what": "Cainhurst: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-4.55, 33.87, -187.96], "map": [25, 0]},
+   "fast": "8:sprj_xm25.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm25.fsb+100:lookright*160 sprj_xm25.fsb+270:forward*240 sprj_xm25.fsb+520:lookright*120 sprj_xm25.fsb+650:forward*200",
+   "pictures": "sprj_xm25.fsb+90/60<sprj_xm25.fsb+880", "measure": "sprj_xm25.fsb+90"},
+
+  {"name": "nightmare", "what": "The Nightmare of Mensis: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-185.3, 930.68, -32.3], "map": [26, 0]},
+   "fast": "8:sprj_xm26.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm26.fsb+100:lookright*160 sprj_xm26.fsb+270:forward*240 sprj_xm26.fsb+520:lookright*120 sprj_xm26.fsb+650:forward*200",
+   "pictures": "sprj_xm26.fsb+90/60<sprj_xm26.fsb+880", "measure": "sprj_xm26.fsb+90"},
+
+  {"name": "unseen", "what": "Yahar'gul, the Unseen Village: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [257.4, -51.41, 69.9], "map": [28, 0]},
+   "fast": "8:sprj_xm28.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm28.fsb+100:lookright*160 sprj_xm28.fsb+270:forward*240 sprj_xm28.fsb+520:lookright*120 sprj_xm28.fsb+650:forward*200",
+   "pictures": "sprj_xm28.fsb+90/60<sprj_xm28.fsb+880", "measure": "sprj_xm28.fsb+90"},
+
+  {"name": "lecture", "what": "The Lecture Building: turn around, then walk", "tried": true, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [129.8, -19.96, 140.89], "map": [21, 1]},
+   "fast": "8:sprj_xm21.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm21.fsb+100:lookright*160 sprj_xm21.fsb+270:forward*240 sprj_xm21.fsb+520:lookright*120 sprj_xm21.fsb+650:forward*200",
+   "pictures": "sprj_xm21.fsb+90/60<sprj_xm21.fsb+880", "measure": "sprj_xm21.fsb+90"},
+
+  {"name": "charnel", "what": "Hemwick Charnel Lane: turn around, then walk", "tried": false, "save": "logs/save-later", "seconds": 55, "moves": true,
+   "move": {"file": "SPRJ0005/userdata0000", "from": [-195.6, -40.53, 220.33], "to": [-281.55, -11.06, 606.64], "map": [22, 0]},
+   "fast": "8:sprj_xm22.fsb+2", "keys": "sprj_smain.itl+60/12<m2:cross sprj_xm22.fsb+100:lookright*160 sprj_xm22.fsb+270:forward*240 sprj_xm22.fsb+520:lookright*120 sprj_xm22.fsb+650:forward*200",
+   "pictures": "sprj_xm22.fsb+90/60<sprj_xm22.fsb+880", "measure": "sprj_xm22.fsb+90"}
  ]
 }

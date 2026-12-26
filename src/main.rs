@@ -18,7 +18,7 @@ mod image;
 mod launch;
 mod link;
 mod looks;
-mod memory;
+mod memory; mod mirror;
 mod names;
 mod ops;
 mod ours;

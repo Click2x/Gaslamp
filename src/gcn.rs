@@ -108,6 +108,22 @@ pub struct Need { pub kind: Use, pub from: Vec<From> }
 pub struct Fixed { pub base: Box<(From, From, u32)>, pub off: u32, pub words: u32, /** where they begin among all such words */ pub slot: u32 }
 fn known(f: &From) -> bool { match f { From::Unknown => false, From::Memory(b, _) => known(&b.0) && known(&b.1), _ => true } }
 
+/// Which buffers a vertex program only reads at the number of the corner, as that came in (vector register 0).
+pub fn by_corner(code: &[Ins], which: &[[usize; 2]], count: usize) -> Vec<bool> {
+    let mut o = vec![None; count];
+    let mut fresh = true;
+    for (n, w) in code.iter().zip(which) {
+        match n.what {
+            Do::Buffer(_) | Do::Typed(_) => { if let Some(x) = o.get_mut(w[0]) { let fits = fresh && matches!(n.what, Do::Buffer(0..=3) | Do::Typed(0..=3)) && n.flags & (IDXEN | OFFEN) == IDXEN && n.src[0] == 0 && n.src[1] == 128 && n.imm < 256; *x = Some(x.unwrap_or(true) && fits); } fresh &= n.dst != 0; }
+            Do::Smrd(_) | Do::Sop1(_) | Do::Sop2(_) | Do::Sopk(_) => {}
+            Do::Sopp(2 | 4..=9) => fresh = false,
+            Do::Sopp(_) => {}
+            // whatever else may write it, whichever way its numbers are kept
+            _ => fresh &= n.dst != 0,
+        }
+    }
+    o.into_iter().map(|x| x == Some(true)).collect()
+}
 /// Follows the scalar registers and finds each description of a buffer, picture or sampler that is used. `which[i]`: the
 /// places in the list for instruction i; for a load of fixed words their slot.
 pub fn needs(code: &[Ins]) -> (Vec<Need>, Vec<[usize; 2]>, Vec<Fixed>) { needs_of(code, false) }
@@ -235,6 +251,15 @@ mod lamp_tests {
         let (list, _, _) = needs(&read(|i| code.get(i).copied().unwrap_or(0xbf81_0000)).unwrap());
         let From::Memory(base, off) = &list[0].from[0] else { panic!("{list:?}") };
         assert!(base.0 == From::User(6) && base.1 == From::User(7) && *off == 0x30, "{list:?}");
+    }
+    #[test]
+    fn lists_read_at_the_number_of_the_corner() {
+        // list s4 at v0; list s8 at v1; then v0 is written; list s12 at v0
+        let code = [0xe000_2000u32, 0x8001_0400, 0xe000_2000, 0x8002_0501, 0x7e00_0280, 0xe000_2000, 0x8003_0600, 0xbf81_0000];
+        let code = read(|i| code.get(i).copied().unwrap_or(0xbf81_0000)).unwrap();
+        let (list, which, _) = needs(&code);
+        assert_eq!(list.iter().map(|n| n.from[0].clone()).collect::<Vec<_>>(), [From::User(4), From::User(8), From::User(12)]);
+        assert_eq!(by_corner(&code, &which, 3), [true, false, false]);
     }
     #[test]
     fn lamps_of_kept_programs() {

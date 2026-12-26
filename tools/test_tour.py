@@ -59,6 +59,8 @@ class Tour(unittest.TestCase):
 
     def test_the_hunter_is_moved(self):
         place = struct.pack('<4f', -195.6, -40.5304, 220.33, 1)
+        far = tour.moved(b'0123\0\0\1\x18' + place + b'xyz', [-195.6, -40.53, 220.33], [1, 2, 3], [28, 0])
+        self.assertEqual(far, b'0123\0\0\0\x1c' + struct.pack('<4f', 1, 2, 3, 1) + b'xyz')
         new = tour.moved(b'abc' + place + b'xyz', [-195.6, -40.53, 220.33], [1, 2, 3])
         self.assertEqual(new, b'abc' + struct.pack('<4f', 1, 2, 3, 1) + b'xyz')
         for bad in (b'abc', place * 2):
@@ -104,7 +106,7 @@ class Tour(unittest.TestCase):
         log = 'FILE  opened: /a/one.x after 1.0 s, picture 100\nFILE  opened: /a/two.x after 2.0 s, picture 150\nFILE  opened: /a/one.x after 3.0 s, picture 200\n'
         self.assertEqual([tour.picture_of(log, m) for m in ('one.x', 'one.x#2+30', 'one.x#3', 'no')], [100, 230, None, None])
         self.assertEqual(tour.speed('PACE  1.0 s: picture 130, 30 in a second\nPACE  2.0 s: picture 155, 25 in a second\n', 120), [25])
-        self.assertEqual(len(tour.stops()), 10)
+        self.assertEqual(len(tour.stops()), 20)
 
 
 if __name__ == '__main__':

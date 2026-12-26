@@ -55,6 +55,8 @@ pub struct Rays {
     /// how many times it was made: once for each picture, so this tells pictures apart where the count of pictures cannot
     pub scenes: u64,
     low: Option<Store>, top: Option<Store>, scratch: Option<(Piece, u64)>,
+    /// smaller ones from before, until the card is done with them: a buffer, its size, what lies in it, and since which picture
+    old: Vec<(Piece, u64, u64, u64)>,
     /// where the finished structure lies on the card
     pub ready: Option<u64>,
     pub shade: Option<(u64, u64, usize)>,
@@ -82,19 +84,19 @@ impl Rays {
     pub fn world(&self, frame: u64) -> Option<u64> { self.ready.filter(|_| self.built && frame <= self.made + 1) }
     pub fn objects(&self) -> usize { self.shapes.len() }
     pub fn triangles(&self) -> u32 { self.ranges.iter().map(|r| r.primitive_count).sum() }
-    fn store(g: &Gfx, had: &mut Option<Store>, kind: u32, size: u64) -> Res<(u64, u64)> {
+    fn store(g: &Gfx, had: &mut Option<Store>, old: &mut Vec<(Piece, u64, u64, u64)>, now: u64, kind: u32, size: u64) -> Res<(u64, u64)> {
         if had.as_ref().is_none_or(|s| s.size < size) {
-            let size = size + size / 2;
+            let size = size + size / 4;
             let piece = g.buffer(size, false)?;
             let i = AccelerationStructureCreateInfoKHR { buffer: piece.buffer, size, type_: kind, ..Default::default() };
             let mut handle = 0;
             ok(unsafe { (g.c.create_acceleration_structure_khr)(g.device, &i, std::ptr::null(), &mut handle) }, "room for what rays search")?;
             let i = AccelerationStructureDeviceAddressInfoKHR { acceleration_structure: handle, ..Default::default() };
             let card = unsafe { (g.c.get_acceleration_structure_device_address_khr)(g.device, &i) };
-            // an older, smaller one may still be in use; it grows a few times at most, so it stays
+            if let Some(s) = had.take() { old.push((s.piece, s.size, s.handle, now)); }
             *had = Some(Store { piece, size, handle, card });
         }
-        let s = had.as_ref().unwrap(); let _ = s.piece;
+        let s = had.as_ref().unwrap();
         Ok((s.handle, s.card))
     }
     /// Makes what rays search out of all objects so far. The line of commands is open, and nothing is being drawn.
@@ -103,12 +105,14 @@ impl Rays {
         if self.shapes.is_empty() || self.begun + 1 < frame { return Ok(None); }
         (self.built, self.made) = (true, frame);
         self.scenes += 1;
+        // each picture ends with a wait for the card, so after a few of them nothing uses these
+        self.old.retain(|o| { let stays = o.3 + 4 >= frame; if !stays { if o.2 != 0 { unsafe { (g.c.destroy_acceleration_structure_khr)(g.device, o.2, std::ptr::null()) }; } g.drop_buffer(o.0, o.1); } stays });
         let info = |kind: u32, shapes: &[AccelerationStructureGeometryKHR]| AccelerationStructureBuildGeometryInfoKHR { type_: kind, flags: BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, mode: BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, geometry_count: shapes.len() as u32, p_geometries: shapes.as_ptr() as u64, ..Default::default() };
         let need = |g: &Gfx, i: &AccelerationStructureBuildGeometryInfoKHR, counts: &[u32]| { let mut s = AccelerationStructureBuildSizesInfoKHR::default(); unsafe { (g.c.get_acceleration_structure_build_sizes_khr)(g.device, ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, i, counts.as_ptr(), &mut s) }; s };
         let mut low = info(ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &self.shapes);
         let counts: Vec<u32> = self.ranges.iter().map(|r| r.primitive_count).collect();
         let a = need(g, &low, &counts);
-        let (handle, card) = Self::store(g, &mut self.low, ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, a.acceleration_structure_size)?;
+        let (handle, card) = Self::store(g, &mut self.low, &mut self.old, frame, ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, a.acceleration_structure_size)?;
         // one thing of all: stretched so that lengths are true
         let mut one = [0u32; 16];
         (one[0], one[5], one[10]) = (camera.open[0].to_bits(), camera.open[1].to_bits(), 1f32.to_bits());
@@ -119,10 +123,14 @@ impl Rays {
         let shape = [AccelerationStructureGeometryKHR { geometry_type: GEOMETRY_TYPE_INSTANCES_KHR, geometry: AccelerationStructureGeometryDataKHR { instances: AccelerationStructureGeometryInstancesDataKHR { data: DeviceOrHostAddressConstKHR { device_address: g.near.card + place }, ..Default::default() } }, flags: GEOMETRY_OPAQUE_BIT_KHR, ..Default::default() }];
         let mut top = info(ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &shape);
         let b = need(g, &top, &[1]);
-        let (handle2, card2) = Self::store(g, &mut self.top, ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, b.acceleration_structure_size)?;
+        let (handle2, card2) = Self::store(g, &mut self.top, &mut self.old, frame, ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, b.acceleration_structure_size)?;
         let work = a.build_scratch_size.max(b.build_scratch_size) + 256;
-        if self.scratch.as_ref().is_none_or(|s| s.1 < work) { let n = work + work / 2; self.scratch = Some((g.buffer(n, false)?, n)); }
+        if self.scratch.as_ref().is_none_or(|s| s.1 < work) { let n = work + work / 4; if let Some(s) = self.scratch.take() { self.old.push((s.0, s.1, 0, frame)); } self.scratch = Some((g.buffer(n, false)?, n)); }
         let scratch = DeviceOrHostAddressKHR { device_address: self.scratch.as_ref().unwrap().0.card.next_multiple_of(256) };
+        crate::gpu::most("MB rays search at most", a.acceleration_structure_size >> 20);
+        crate::gpu::most("MB to work on while that is made at most", a.build_scratch_size >> 20);
+        crate::gpu::most("thousand triangles for rays at most", counts.iter().sum::<u32>() as u64 / 1000);
+        crate::gpu::most("KB of corners for rays at most", self.used >> 10);
         (low.dst_acceleration_structure, low.scratch_data) = (handle, scratch);
         (top.dst_acceleration_structure, top.scratch_data) = (handle2, scratch);
         let one = AccelerationStructureBuildRangeInfoKHR { primitive_count: 1, ..Default::default() };

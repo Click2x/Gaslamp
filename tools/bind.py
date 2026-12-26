@@ -4,20 +4,20 @@ python tools/bind.py C:/VulkanSDK/VERSION"""
 import json, re, sys, xml.etree.ElementTree as X
 SDK = sys.argv[1]
 GLOBAL = 'vkCreateInstance'.split()
-COMMANDS = '''vkDestroyInstance vkEnumeratePhysicalDevices vkGetPhysicalDeviceProperties vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceQueueFamilyProperties vkCreateDevice vkGetDeviceQueue
+COMMANDS = '''vkDestroyInstance vkEnumeratePhysicalDevices vkGetPhysicalDeviceProperties vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties2 vkGetPhysicalDeviceQueueFamilyProperties vkCreateDevice vkGetDeviceQueue
 vkAllocateMemory vkFreeMemory vkMapMemory vkCreateBuffer vkDestroyBuffer vkGetBufferMemoryRequirements vkBindBufferMemory vkGetBufferDeviceAddress
 vkCreateImage vkDestroyImage vkGetImageMemoryRequirements vkBindImageMemory vkCreateImageView vkDestroyImageView vkCreateSampler
 vkCreateDescriptorSetLayout vkCreateDescriptorPool vkAllocateDescriptorSets vkUpdateDescriptorSets vkCreatePipelineLayout vkCreateShaderModule vkDestroyShaderModule
 vkCreateGraphicsPipelines vkCreateComputePipelines vkCreatePipelineCache vkGetPipelineCacheData vkCreateCommandPool vkAllocateCommandBuffers vkBeginCommandBuffer vkEndCommandBuffer vkResetCommandBuffer
 vkCreateQueryPool vkResetQueryPool vkGetQueryPoolResults vkCmdWriteTimestamp2
-vkQueueSubmit2 vkQueueWaitIdle vkDeviceWaitIdle vkCreateFence vkWaitForFences vkResetFences vkCreateSemaphore
+vkQueueSubmit2 vkQueueBindSparse vkQueueWaitIdle vkDeviceWaitIdle vkCreateFence vkWaitForFences vkResetFences vkCreateSemaphore
 vkCmdBindPipeline vkCmdBindDescriptorSets vkCmdPushConstants vkCmdBindIndexBuffer vkCmdDraw vkCmdDrawIndexed vkCmdDispatch vkCmdDispatchIndirect vkCmdBeginRendering vkCmdEndRendering vkCmdPipelineBarrier2
 vkCmdCopyBuffer vkCmdFillBuffer vkCmdUpdateBuffer vkCmdCopyImage vkCmdCopyBufferToImage vkCmdCopyImageToBuffer vkCmdBlitImage vkCmdClearColorImage vkCmdClearDepthStencilImage vkCmdSetViewport vkCmdSetScissor vkCmdSetBlendConstants vkCmdSetStencilReference vkCmdSetStencilCompareMask vkCmdSetStencilWriteMask vkCmdSetDepthBias
 vkGetMemoryHostPointerPropertiesEXT vkCreateWin32SurfaceKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceFormatsKHR vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfacePresentModesKHR
 vkCreateSwapchainKHR vkDestroySwapchainKHR vkGetSwapchainImagesKHR vkAcquireNextImageKHR vkQueuePresentKHR
-vkCreateAccelerationStructureKHR vkGetAccelerationStructureBuildSizesKHR vkCmdBuildAccelerationStructuresKHR vkGetAccelerationStructureDeviceAddressKHR'''.split()
+vkCreateAccelerationStructureKHR vkDestroyAccelerationStructureKHR vkGetAccelerationStructureBuildSizesKHR vkCmdBuildAccelerationStructuresKHR vkGetAccelerationStructureDeviceAddressKHR'''.split()
 MORE = '''VkPhysicalDeviceAccelerationStructureFeaturesKHR VkPhysicalDeviceRayQueryFeaturesKHR VkAccelerationStructureGeometryKHR VkAccelerationStructureBuildRangeInfoKHR VkPhysicalDeviceFeatures2 VkPhysicalDeviceVulkan11Features VkPhysicalDeviceVulkan12Features VkPhysicalDeviceVulkan13Features VkImportMemoryHostPointerInfoEXT VkMemoryAllocateFlagsInfo VkExternalMemoryBufferCreateInfo
-VkPipelineRenderingCreateInfo VkBufferMemoryBarrier2 VkMemoryBarrier2 VkDescriptorSetLayoutBindingFlagsCreateInfo VkSamplerCustomBorderColorCreateInfoEXT VkPhysicalDeviceCustomBorderColorFeaturesEXT VkImageFormatListCreateInfo VkImageViewUsageCreateInfo'''.split()
+VkPipelineRenderingCreateInfo VkBufferMemoryBarrier2 VkMemoryBarrier2 VkDescriptorSetLayoutBindingFlagsCreateInfo VkSamplerCustomBorderColorCreateInfoEXT VkPhysicalDeviceCustomBorderColorFeaturesEXT VkPhysicalDeviceMemoryBudgetPropertiesEXT VkSemaphoreTypeCreateInfo VkTimelineSemaphoreSubmitInfo VkImageFormatListCreateInfo VkImageViewUsageCreateInfo'''.split()
 PLAIN = {'void': 'u8', 'char': 'u8', 'float': 'f32', 'double': 'f64', 'uint8_t': 'u8', 'uint16_t': 'u16', 'uint32_t': 'u32', 'uint64_t': 'u64', 'int32_t': 'i32', 'int64_t': 'i64', 'size_t': 'usize', 'int': 'i32', 'HWND': 'u64', 'HINSTANCE': 'u64'}
 WORDS = {'type', 'ref', 'match', 'mod', 'move', 'use', 'where', 'loop', 'in', 'fn'}
 r = X.parse(f'{SDK}/share/vulkan/registry/vk.xml').getroot()

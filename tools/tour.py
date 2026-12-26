@@ -72,15 +72,16 @@ def mark(folder):
     return h.hexdigest()
 
 
-def moved(data, was, to):
-    """A save in which the hunter stands somewhere else on the same map. The place is three numbers and a 1.0; it has to be there exactly once."""
+def moved(data, was, to, area=None):
+    """A save in which the hunter stands somewhere else, on another map too: [24, 1] is m24_01, kept backwards in the fifth to eighth byte. The place is three numbers and a 1.0; it has to be there exactly once."""
     one, at, found = struct.pack('<f', 1.0), -1, []
     while (at := data.find(one, at + 1)) >= 0:
         if at >= 12 and all(abs(a - b) < 0.01 for a, b in zip(struct.unpack_from('<3f', data, at - 12), was)):
             found.append(at - 12)
     if len(found) != 1:
         raise SystemExit(f'STOP  the place {was} is {len(found)} times in the save, not once')
-    return data[:found[0]] + struct.pack('<3f', *to) + data[found[0] + 12:]
+    data = data[:found[0]] + struct.pack('<3f', *to) + data[found[0] + 12:]
+    return data[:4] + bytes([0, 0, area[1], area[0]]) + data[8:] if area else data
 
 
 def picture_of(log, moment):
@@ -146,7 +147,7 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
         shutil.copytree(source, saves, dirs_exist_ok=True)
     if move := stop.get('move'):  # only ever in the copy
         f = saves / move['file']
-        f.write_bytes(moved(f.read_bytes(), move['from'], move['to']))
+        f.write_bytes(moved(f.read_bytes(), move['from'], move['to'], move.get('map')))
     # settings left over in the shell must not change a tour
     env = {k: v for k, v in os.environ.items() if not k.startswith(('BB_', 'VK_'))}
     env |= {'BB_SAVES': str(saves), 'BB_SHOT': str(shots), 'BB_SHOTS': stop['pictures'], 'BB_FAST': stop['fast'], 'BB_PACE': '1',
