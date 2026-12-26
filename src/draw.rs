@@ -155,6 +155,8 @@ pub struct State {
     /// pictures that were replaced by another size, and in which picture of the title
     /// whether what is drawn now may come a picture later, and that this happened because its program is still being translated
     can_wait: bool, not_yet: bool,
+    /// programs for points: the sum of our words
+    sums: HashMap<u64, crate::kept::Id>,
     /// the card was waited for since the last draw began
     waited: bool,
     /// only for BB_ODD: the small picture on the card, the last ones, how many were odd
@@ -392,7 +394,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { can_wait: false, not_yet: false, waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -814,7 +816,7 @@ impl State {
             count("programs made");
             let m = match r {
                 Ok(s) => { if let Ok(f) = std::env::var("BB_LOOK") { let _ = std::fs::write(format!("{f}/{:?}_{a:x}_{}.spv", ask.stage, c.made.len()), s.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()); }
-                    for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } let m = self.g.program(&s.words)?; self.kept.made(id, m, &s.words); Some(m) }
+                    for n in s.notes { if self.said.insert(n.clone()) { println!("NOTE  a graphics program: {n}"); } } let m = self.g.program(&s.words)?; if ask.stage == Stage::Pixel { self.sums.insert(m, crate::kept::sum(crate::kept::NEW, s.words.iter().copied())); } self.kept.made(id, m, &s.words); Some(m) }
                 Err(e) => { c.made.insert(ask, None); c.hopeless = true; return Err(e); }
             }; m };
             if ask.stage == Stage::Pixel { self.newest = Some((a, ask.clone())); }
@@ -1746,7 +1748,9 @@ impl State {
                     crate::ahead::beside(move || { let m = m.to_vec(); f.lock().unwrap().met(a, &ask, &m, start, &job); });
                 }
             }
-            count("pipelines made"); self.kept.drawn(&key, &job); self.pipes.insert(key.clone(), crate::ahead::Pipe::new(job));
+            count("pipelines made"); self.kept.drawn(&key, &job);
+            let there = job.pixel.and_then(|p| self.sums.get(&p)).and_then(|s| crate::ahead::stocked(&job, *s));
+            self.pipes.insert(key.clone(), match there { Some(p) => { count("pipelines made ahead and used"); crate::ahead::Pipe::Ready(p) } None => crate::ahead::Pipe::new(job) });
         }
         // an object of the scene may come a little later; what fills the whole picture, or is kept for later ones, may not
         let late = big == MORE && indexed && depth.is_some();

@@ -48,7 +48,7 @@ fn records(w: &[u32]) -> (Vec<(u32, &[u32])>, usize) {
 }
 
 /// The settings of a draw, as numbers. What belongs to this session (the device, the programs' handles) is not among them.
-fn settings(key: &[u32], j: &Job) -> Vec<u32> {
+pub fn settings(key: &[u32], j: &Job) -> Vec<u32> {
     let mut o = vec![key.len() as u32]; o.extend(key);
     o.extend([j.gives, j.depth, j.assembly.topology, j.assembly.primitive_restart_enable]);
     let r = &j.raster; o.extend([r.depth_clamp_enable, r.polygon_mode, r.cull_mode, r.front_face, r.depth_bias_enable]);

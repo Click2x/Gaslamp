@@ -4,7 +4,7 @@
 //! So threads beside make them. A picture waits a moment, which is enough for all that the driver knows; an object of the scene whose
 //! program takes longer comes some pictures later instead of holding everything up. All else waits until its program is there.
 use crate::{gcn::{self, From, Need, Use}, gfx::{at, ok}, shade::{self, Ask}, vk::*};
-use std::{collections::HashSet, sync::{atomic::{AtomicU64, Ordering}, mpsc::{channel, Receiver, Sender}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::{atomic::{AtomicU64, Ordering}, mpsc::{channel, Receiver, Sender}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 type Res<T> = Result<T, String>;
 /// Threads that make them.
@@ -97,11 +97,20 @@ impl Pipe {
 /// Programs that lie beside each other in memory are often one family: the title's light, say, has forty for its mixtures of lamps, takes each
 /// up when it first needs it, and none can be left out for a while. So the first ones tell what the things they use look like, and
 /// its neighbours that use nothing else are made as well, before anybody asks. When that changes (larger pictures, rays), all are made anew.
-/// What is made is thrown away: the driver remembers it, and making it again in the usual way then takes a moment. A wrong guess costs
-/// some work beside and changes nothing.
+/// What is made waits in `STOCK` until a draw asks for just that. (It was thrown away before, as the driver remembers it; but for the large ones
+/// with rays it still took 10 to 19 ms the second time.) A wrong guess costs some work beside and changes nothing.
 #[derive(Default)]
 pub struct Family { known: Vec<(Use, Vec<From>, u32)>, /** its lamps send rays */ rays: bool, last: Option<Ask>, members: Vec<Arc<Member>>, made: Arc<Mutex<HashSet<(u64, Ask)>>>, turn: Arc<AtomicU64> }
 struct Member { place: u64, code: Vec<gcn::Ins>, which: Vec<[usize; 2]>, needs: Vec<Need>, lamps: bool, /** the places it reads */ passes: u32 }
+/// Drawing programs made ahead, by all they are made of: the program for corners, the sum of our words for points, and the settings.
+static STOCK: Mutex<Option<HashMap<Vec<u32>, u64>>> = Mutex::new(None);
+fn name(job: &Job, points: crate::kept::Id) -> Vec<u32> {
+    let mut o = crate::kept::settings(&[], job);
+    for x in [job.vertex, points[0], points[1]] { o.extend([x as u32, (x >> 32) as u32]); }
+    o
+}
+/// One that was made ahead, if it is just that. It belongs to who asked from then on.
+pub fn stocked(job: &Job, points: crate::kept::Id) -> Option<u64> { STOCK.lock().unwrap().as_mut()?.remove(&name(job, points)) }
 /// Every program of the title for points begins with this word (all 332 in our own dump), at a place that divides by 256.
 const BEGINS: u32 = 0xbeeb_03ff;
 /// How far on both sides neighbours are looked for, in bytes.
@@ -128,7 +137,13 @@ impl Family {
         let Some(me) = self.members.iter().find(|m| m.place == a).cloned() else { return };
         let new = self.made.lock().unwrap().insert((a, ask.clone()));
         // BB_GROWN=1: whether the guess was right
-        if crate::draw::growing() { println!("GUESS {a:x}: {}", if new { "not made before" } else { "right" }); }
+        if crate::draw::growing() {
+            println!("GUESS {a:x}: {}", if new { "not made before" } else { "right" });
+            if new { match self.last.clone().and_then(|l| self.guess(&l, &me)) {
+                None => println!("GUESS   nothing could be guessed: {} things needed, not known {:?}", me.needs.len(), me.needs.iter().filter(|n| !self.known.iter().any(|k| k.0 == n.kind && k.1 == n.from)).map(|n| (&n.kind, &n.from)).collect::<Vec<_>>()),
+                Some(g) => println!("GUESS   the same {}; forms {:x?} for {:x?}, rays {} for {}, the rest the same {}", g == *ask, g.forms, ask.forms, g.record, ask.record, Ask { forms: vec![], record: false, ..g.clone() } == Ask { forms: vec![], record: false, ..ask.clone() }),
+            } }
+        }
         if !self.learn(&me, ask) { return; }
         // what is still to be made as it was before is not needed any more
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
@@ -143,7 +158,10 @@ impl Family {
                 let i = ShaderModuleCreateInfo { code_size: s.words.len() * 4, p_code: at(&s.words[..]), ..Default::default() };
                 let mut x = 0;
                 if unsafe { (job.c.create_shader_module)(job.device, &i, std::ptr::null(), &mut x) } != SUCCESS { return; }
-                if (Job { pixel: Some(x), ..job }).make().is_ok() { made.lock().unwrap().insert((m.place, ask)); crate::gpu::count("neighbours made ahead"); }
+                let job = Job { pixel: Some(x), ..job };
+                let Ok(p) = job.make() else { return };
+                STOCK.lock().unwrap().get_or_insert_default().insert(name(&job, crate::kept::sum(crate::kept::NEW, s.words.iter().copied())), p);
+                made.lock().unwrap().insert((m.place, ask)); crate::gpu::count("neighbours made ahead");
             })).ok();
         }
     }
@@ -157,10 +175,16 @@ impl Family {
         self.last = Some(all);
         new
     }
+    /// The form of something it needs; of one never met, that of the nearest one in the same table: a lamp's shadow looks like the next lamp's.
+    fn form(&self, n: &Need) -> Option<u32> {
+        if let Some(k) = self.known.iter().find(|k| k.0 == n.kind && k.1 == n.from) { return Some(k.2); }
+        let Some(From::Memory(table, at)) = n.from.first() else { return None };
+        self.known.iter().filter(|k| k.0 == n.kind).filter_map(|k| match k.1.first() { Some(From::Memory(t, a)) if t == table => Some((a.abs_diff(*at), k.2)), _ => None }).min_by_key(|x| x.0).map(|x| x.1)
+    }
     /// What a neighbour would be asked for, if all it needs is known.
     fn guess(&self, ask: &Ask, m: &Member) -> Option<Ask> {
         if m.needs.len() < 4 { return None; }
-        let forms = m.needs.iter().map(|n| self.known.iter().find(|k| k.0 == n.kind && k.1 == n.from).map(|k| k.2)).collect::<Option<Vec<u32>>>()?;
+        let forms = m.needs.iter().map(|n| self.form(n)).collect::<Option<Vec<u32>>>()?;
         Some(Ask { forms, record: self.rays && m.lamps, ..ask.clone() })
     }
 }
