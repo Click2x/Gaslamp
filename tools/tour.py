@@ -37,6 +37,9 @@ ENDS = {1: 'did not start', 2: 'a function is not written (GAP)', 3: 'crashed', 
 
 def stops(path=HOME / 'tools/tour.json'):
     all_ = json.loads(pathlib.Path(path).read_text(encoding='utf-8'))['stops']
+    mine = HOME / 'logs/stops.json'  # stops of one's own, with one's own saves: they stay on this PC
+    if mine.is_file():
+        all_ += json.loads(mine.read_text(encoding='utf-8'))['stops']
     for s in all_:
         if not 1 <= s['seconds'] <= 60:
             raise SystemExit(f"STOP  {s['name']}: a run may last 1 to 60 seconds")

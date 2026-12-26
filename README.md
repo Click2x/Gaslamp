@@ -14,7 +14,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 | Title screen, menus, character creator, opening scene | Sound and films are new and were only tried for minutes |
 | Saving, and going on with a save | Most of each place: twelve were visited for under a minute each, and nobody has played for long |
 | Walking and looking around in twelve places, among them Central Yharnam, the Hunter's Dream, the Cathedral Ward and Cainhurst | Graphics cards other than the RTX 3090 are untested |
-| 29 to 30 pictures per second (the game's own limit is 30); about 25 in Cainhurst with everything on | Typing a name, mouse, vibration on PlayStation controllers |
+| 29 to 30 pictures per second (the game's own limit is 30); 17 to 30 in Central Yharnam with ultra wide and the 60 mode both on | Typing a name, mouse, vibration on PlayStation controllers |
 
 Some system functions are still missing or simplified, so expect it to stop in places nobody has been to.
 

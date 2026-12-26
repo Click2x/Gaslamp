@@ -145,6 +145,17 @@ fn waiting_writes_are_found() {
 /// What was last set for draws.
 #[derive(Clone, Copy)]
 struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil: [u32; 2], bias: [u32; 3] }
+/// What tells a solid object from others and from itself one picture ago: its own small tables (where it stands now and stood before, or
+/// how its bones lie), and the lists its corners come from. All that it has in common with the others, such as the camera, is left out.
+#[derive(Default)]
+struct Stand { own: u64, tables: u32, /** place, step and number of each list, and the sum of what is in it */ lists: Vec<(u64, u32, u32, u64)>, moves: bool, /** where the table lies that all share */ all: u64 }
+impl Stand {
+    /// Nothing for one whose place is not known, or whose corners the card itself makes.
+    fn done(self) -> Option<u64> { (!self.moves && self.tables > 0 && !self.lists.is_empty()).then(|| self.lists.iter().fold(self.own, |h, l| [l.0, l.1 as u64, l.2 as u64, l.3].iter().fold(h, |h, x| woven(h, *x)))) }
+}
+fn woven(h: u64, x: u64) -> u64 { let v = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15); v ^ v >> 29 }
+/// The table of 54 rows that all objects of a picture share: the camera and the like.
+const EVERYONES: (u32, u32) = (16, 54);
 /// A block of the title's memory of 64 KB, for the mirror on the card.
 #[derive(Clone, Copy, Default)]
 struct Block { sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool, /** it changed before where the few places do not see it */ sly: bool }
@@ -175,7 +186,7 @@ pub struct State {
     scout: crate::scout::Scout, asked_for: Vec<u32>,
     gone: Vec<(usize, u64)>,
     /// drawn pictures in the PC's memory, those of the card that go there next, and their room once it is not needed
-    laid: Vec<Laid>, to_lay: Vec<usize>, laid_old: Vec<(gfx::Piece, u64)>,
+    /** for rays: what names the solid object just bound */ stand: Option<u64>, /** and the sum of what the title says of the camera it is drawn for, 0 if not known */ eye: u64, laid: Vec<Laid>, to_lay: Vec<usize>, laid_old: Vec<(gfx::Piece, u64)>,
     /// how many corners the shape has that is drawn now
     corners: u32,
     /// its list of numbers: where, whether they are whole words, and what is added to each; and how many corners those reach, once that is asked
@@ -428,7 +439,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -846,6 +857,8 @@ impl State {
         let lamps = ask.stage == Stage::Pixel && ask.record;
         let facts = self.codes[&key].facts.clone();
         let Facts { needs, runs, fixed, writes, corners, lamps: lit } = &*facts;
+        // for rays: where the object stands, from its own small tables, and which lists its corners come from
+        let mut stand = (vertex && ask.record).then(Stand::default);
         // the same list is used again and again: nothing is asked of Windows for each draw
         let (mut own, mut pictures) = (std::mem::take(&mut self.room), Vec::with_capacity(needs.len()));
         own.clear(); own.resize(16 + 2 * needs.len(), 0);
@@ -862,7 +875,7 @@ impl State {
             } else { for (w, f) in d.iter_mut().zip(&n.from) { match get(f) { Some(v) => *w = v, None => break } known += 1; } }
             if known < n.from.len() { if n.kind != Use::Buffer && known >= 4 { d[4..].fill(0); } else { return Err(format!("a {:?} whose description cannot be found before the program runs", n.kind)); } }
             match n.kind {
-                Use::Buffer => { if !self.owed.is_empty() { self.settle((d[1] as u64 & 0xff) << 32 | d[0] as u64, (d[2] as u64 * (d[1] >> 16 & 0x3fff).max(1) as u64).max(1))?; } ask.forms.push(d[3] & 0x7_ffff | (d[3] >> 19 & 15) << 19 | (d[1] >> 31) << 31);
+                Use::Buffer => { let mut mirrored = None; if !self.owed.is_empty() { self.settle((d[1] as u64 & 0xff) << 32 | d[0] as u64, (d[2] as u64 * (d[1] >> 16 & 0x3fff).max(1) as u64).max(1))?; } ask.forms.push(d[3] & 0x7_ffff | (d[3] >> 19 & 15) << 19 | (d[1] >> 31) << 31);
                     // tables that every point reads, such as lights: once over the slow way, not millions of times
                     let size = d[2] as u64 * match d[1] >> 16 & 0x3fff { 0 => 1, s => s as u64 };
                     if ask.stage == Stage::Pixel && (1..=128 << 10).contains(&size) && !writes.contains(&k) {
@@ -876,11 +889,13 @@ impl State {
                         let size = if corners[k] && size > 256 << 10 && step > 0 && d[1] >> 31 == 0 { self.reach().map_or(size, |n| size.min((n * step).next_multiple_of(4))) } else { size };
                         if let Some((p, mirror)) = self.still((d[1] as u64 & 0xff) << 32 | d[0] as u64, size) {
                             *ask.forms.last_mut().unwrap() |= 1 << 24;
+                            if mirror { mirrored = Some((p, size)); }
                             if growing() && !mirror && ask.stage == Stage::Pixel { println!("SLOWLY picture {}: program {a:x} reads a large one, {size} bytes", self.frame); }
                             let p = p + if mirror { self.g.still.card } else { self.g.title.card };
                             (own[16 + k], own[16 + needs.len() + k]) = (p as u32, (p >> 32) as u32);
                         }
                     }
+                    if let Some(s) = &mut stand { self.stands(s, &d, size, mirrored, writes.contains(&k)); }
                     if stepping() && ask.stage == Stage::Vertex {
                         let at = (d[1] as u64 & 0xff) << 32 | d[0] as u64;
                         let mut w = vec![0u32; (size.min(1 << 20) / 4) as usize]; self.words(at, &mut w);
@@ -940,6 +955,21 @@ impl State {
                 self.words(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
             }
         }
+        // what the program takes out of a table at a place known before belongs to the object too: such a table is not among its lists
+        if let Some(s) = &mut stand {
+            let get = |f: &From| gcn::value(f, user, &|a| self.word(a));
+            for f in fixed.iter().filter(|f| f.base.2 == 0xffff) {
+                let rows = match &f.base.1 { From::Memory(b, off) => get(&From::Memory(b.clone(), off + 4)), From::User(i) => user.get(*i as usize + 1).copied(), _ => None };
+                let (Some(hi), Some(rows)) = (get(&f.base.1), rows) else { s.moves = true; continue };
+                if (hi >> 16 & 0x3fff, rows) == EVERYONES { if let Some(lo) = get(&f.base.0) { s.all = (hi as u64 & 0xff) << 32 | lo as u64; } continue; }
+                for w in &own[from + f.slot as usize..from + (f.slot + f.words) as usize] { s.own = woven(s.own, *w as u64); }
+                s.own = woven(s.own, f.off as u64); s.tables += 1;
+            }
+        }
+        if vertex {
+            self.eye = stand.as_ref().filter(|s| s.all != 0).map_or(0, |s| { let mut w = [0u32; 216]; self.words(s.all & !3, &mut w); w.iter().fold(1, |h, x| woven(h, *x as u64)) });
+            self.stand = stand.and_then(|s| s.done());
+        }
         let c = self.codes.get_mut(&key).unwrap();
         // two of the title's programs that take sharpness away do nothing when they are given another number: how fast something must be to be
         // smeared, and how far from a point its edge is looked for
@@ -996,6 +1026,27 @@ impl State {
         self.room = own;
         self.asked = None;
         Ok((Bound { module, code: number, own: self.g.near.card + place, pictures, known, lamps, passes }, key))
+    }
+
+    /// One list or table of a solid object, for what tells it apart (`Stand`).
+    fn stands(&self, s: &mut Stand, d: &[u32; 8], size: u64, mirrored: Option<(u64, u64)>, written: bool) {
+        let (at, step) = ((d[1] as u64 & 0xff) << 32 | d[0] as u64, d[1] >> 16 & 0x3fff);
+        if (step, d[2]) == EVERYONES { s.all = at; }
+        if size == 0 || (step, d[2]) == EVERYONES { return; }
+        if written { s.moves = true; return; }
+        if size <= 4096 {
+            if self.busy(at, size) { s.moves = true; return; }
+            let mut w = [0u32; 1024]; let w = &mut w[..size.div_ceil(4) as usize];
+            self.words(at, w);
+            for x in w { s.own = woven(s.own, *x as u64); }
+            s.own = woven(s.own, step as u64);
+            s.tables += (step == 16) as u32;
+            return;
+        }
+        let Some((p, n)) = mirrored else { s.moves = true; return };
+        let sums = (p / BLOCK..=(p + n - 1) / BLOCK).fold(0, |h, b| woven(h, self.blocks.get(b as usize).map_or(0, |b| b.sum)));
+        // place, direction and so on of a corner lie side by side: they are one list, whose first place tells which
+        match s.lists.iter_mut().find(|l| (l.1, l.2) == (step, d[2]) && l.0.abs_diff(at) < step.max(1) as u64) { Some(l) => l.0 = l.0.min(at), None => s.lists.push((at, step, d[2], sums)) }
     }
 
     fn sampler(&mut self, d: [u32; 4]) -> Res<u32> {
@@ -1945,7 +1996,12 @@ impl State {
             let wide = r.index.kind & 3 == 1;
             let n = self.corners(r.index.at + first as u64 * if wide { 4 } else { 2 }, p, count_, wide);
             let card = p + self.g.still.card;
-            match self.rays.add(&self.g, card, wide, count_, n, self.frame) { Some(to) => corners = (to, n), None => count("objects rays do not find: no room") }
+            // the numbers of its corners belong to it as well
+            let key = self.stand.map(|k| { let (from, to) = (p / BLOCK, (p + count_ as u64 * if wide { 4 } else { 2 } - 1) / BLOCK);
+                let k = (from..=to).fold(k, |h, b| woven(h, self.blocks.get(b as usize).map_or(0, |b| b.sum)));
+                [r.index.at, first as u64, count_ as u64, wide as u64, r.user[0x102] as u64, c[0x102] as u64].iter().fold(k, |h, x| woven(h, *x)) });
+            if key.is_none() { count("objects for rays that cannot be known again"); }
+            match self.rays.add(&self.g, self.eye, key, card, wide, count_, n, self.frame) { crate::rays::Added::Write(to) => corners = (to, n), crate::rays::Added::There => {} crate::rays::Added::Full => count("objects rays do not find: no room") }
         }
         // where it is drawn. A picture that is read must not be one of the targets of the same stretch.
         let mut now: Vec<u32> = colors[..colors_n].iter().zip(&layers).map(|(x, l)| x.map_or(0, |x| x.0 as u32 + 1 | l << 20)).collect(); // picture, and above it the layer

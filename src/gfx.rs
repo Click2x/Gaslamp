@@ -33,8 +33,8 @@ const MARKS: u32 = 16384;
 pub struct Piece { pub buffer: u64, #[allow(dead_code)] pub memory: u64, pub seen: u64, pub card: u64 }
 
 /// A block of the card's memory for many pictures; the pieces of it that are free, in order, none of them touching.
-struct Shared { memory: u64, kind: u32, free: Vec<(u64, u64)> }
-const SHARED: u64 = 32 << 20;
+pub struct Shared { memory: u64, kind: u32, free: Vec<(u64, u64)> }
+pub const SHARED: u64 = 32 << 20;
 /// Larger pictures have memory of their own.
 const LARGEST: u64 = 8 << 20;
 /// All we took of the card's own memory, in bytes.
@@ -43,8 +43,10 @@ static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 #[derive(Clone, Copy, Default)]
 pub struct Place { memory: u64, at: u64, shared: bool }
 impl Shared {
-    fn empty(&self) -> bool { self.free == [(0, SHARED)] }
-    fn take(&mut self, size: u64, step: u64) -> Option<u64> {
+    /// A block that is all free, for others than pictures.
+    pub fn new() -> Shared { Shared { memory: 0, kind: 0, free: vec![(0, SHARED)] } }
+    pub fn empty(&self) -> bool { self.free == [(0, SHARED)] }
+    pub fn take(&mut self, size: u64, step: u64) -> Option<u64> {
         // the smallest gap that is large enough
         let (_, k, at) = self.free.iter().enumerate().filter_map(|(k, (a, n))| { let at = a.next_multiple_of(step); (at + size <= a + n).then_some((*n, k, at)) }).min()?;
         let (a, n) = self.free[k];
@@ -52,7 +54,7 @@ impl Shared {
         self.free.splice(k..=k, left.into_iter().filter(|x| x.1 > 0));
         Some(at)
     }
-    fn give(&mut self, at: u64, size: u64) {
+    pub fn give(&mut self, at: u64, size: u64) {
         let k = self.free.partition_point(|x| x.0 < at);
         self.free.insert(k, (at, size));
         if self.free.get(k + 1).is_some_and(|x| x.0 == at + size) { self.free[k].1 += self.free.remove(k + 1).1; }
