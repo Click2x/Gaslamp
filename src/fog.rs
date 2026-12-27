@@ -140,14 +140,32 @@ pub fn smooth() -> Vec<u32> {
     let at = p.all(&[(ox / (oz * p.given(34)) + 1.0) * 0.5, (one - oy / (oz * p.given(35))) * 0.5]);
     let held = at.clamp(p.two(0.0, 0.0), p.two(1.0, 1.0));
     let off = (held - at).abs();
-    let was = p.sample(p.given(13), p.given(18), held);
-    let was = p.all(&[0, 1, 2].map(|k| sound(p, was.at(k))));
-    let was = was.clamp((mean - spread).max(p.all(&[zero; 3])), mean + spread);
-    // something else stood there: the hunter, or what he swung. Its light would hang behind it in the fog as a second shape
+    // Something else stood there: the hunter, or what they swung. Its light would hang behind it in the fog as a second shape. To begin anew there
+    // is no better: the light in the air changes all the time, the pictures before follow it slowly, and what was uncovered would be ahead of all
+    // around it, a print of the weapon on the wall. So such a point goes on with what the air around it had, as far as it is as deep
     let (end, size) = (p.num(END), p.given_many(6, 2));
-    let there = p.fetch(p.given(13), (held * size).floor().to_whole().max(none).min(last)).at(3).min(end);
-    let same = (there - oz.min(end)).abs().less(oz.min(end) * 0.1 + 0.05);
-    let keep = (off.at(0) + off.at(1)).less(p.num(1e-6)).and(same).choose(p.given(21), zero);
+    let deep = oz.min(end);
+    let near = (held * size - 0.5).floor();
+    let mut same = (off.at(0) + off.at(1)).less(p.num(1e-6));
+    for k in 0..4 {
+        let there = p.fetch(p.given(13), (near + p.two((k % 2) as f32, (k / 2) as f32)).to_whole().max(none).min(last)).at(3).min(end);
+        same = same.and((there - deep).abs().less(deep * 0.1 + 0.05));
+    }
+    let was = p.either(same, || { let c = p.sample(p.given(13), p.given(18), held); p.all(&[c.at(0), c.at(1), c.at(2), one]) }, || {
+        let (mut sum, mut weight) = (p.all(&[zero; 3]), zero);
+        for (ring, r) in [3.0f32, 8.0, 18.0, 36.0, 64.0].into_iter().enumerate() { for k in 0..8 {
+            let a = (k as f32 + ring as f32 * 0.4) * std::f32::consts::FRAC_PI_4;
+            let c = p.fetch(p.given(13), (held * size + p.two(r * a.cos(), r * a.sin()) * (size.at(1) / 720.0)).floor().to_whole().max(none).min(last));
+            let k = ((c.at(3).min(end) - deep).abs() / (deep + 0.5) * -12.0).exp() / (r * r);
+            sum = sum + three(p, c) * k; weight = weight + k;
+        } }
+        let c = sum / weight.max(p.num(1e-6));
+        p.all(&[c.at(0), c.at(1), c.at(2), p.num(2e-5).less(weight).choose(one, zero)])
+    }, 4);
+    let keep = was.at(3) * p.given(21);
+    let was = p.all(&[0, 1, 2].map(|k| sound(p, was.at(k))));
+    // the mean of so many neighbours is good to about a sixth of their spread: what lies three times that away is old light, not chance
+    let was = was.clamp((mean - spread * 0.5).max(p.all(&[zero; 3])), mean + spread * 0.5);
     let c = mean + (was - mean) * keep;
     p.write(p.given(14), p.spot(), p.all(&[c.at(0), c.at(1), c.at(2), own]));
     }
@@ -177,6 +195,12 @@ pub fn lay() -> Vec<u32> {
     p.write(p.given(17), p.spot(), p.all(&[c.at(0) + f.at(0), c.at(1) + f.at(1), c.at(2) + f.at(2), c.at(3)]));
     }
     pen.done()
+}
+
+/// BB_HAZE=1, a test: the light in the air fades to less than half and comes back, again and again, 2.5 % each picture. What is late then shows.
+pub fn swell(picture: u64) -> f32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("BB_HAZE").is_some()) { 0.4 + ((picture % 48) as f32 - 24.0).abs() / 40.0 } else { 1.0 }
 }
 
 /// Our programs and pictures for it.

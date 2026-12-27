@@ -2480,7 +2480,7 @@ impl State {
         let s = self.seen(w2, h2, depth)?;
         let back = camera.to(&old);
         let given = crate::fog::Given { world: [world as u32, (world >> 32) as u32], open: s.open, far: s.far, size: s.size, shift: s.shift, depth: s.depth, mid: self.look(mid, true)?, mid_read: self.look(mid, false)?, before: self.look(before, false)?, out: self.look(out, true)?, out_read: self.look(out, false)?,
-            scene: self.look(color, false)?, scene_out: self.look(color, true)?, sampler: s.sampler, turn_by: s.turn_by, thick: crate::looks::looks().fog as f32 * 0.0003, carry: if made + 2 >= self.frame && made > 0 { 0.92 } else { 0.0 },
+            scene: self.look(color, false)?, scene_out: self.look(color, true)?, sampler: s.sampler, turn_by: s.turn_by, thick: crate::looks::looks().fog as f32 * 0.0003 * crate::fog::swell(self.frame), carry: if made + 2 >= self.frame && made > 0 { 0.92 } else { 0.0 },
             old_turn: back.0.map(|r| r.map(|v| v as f32)), old_place: back.1.map(|v| v as f32), old_open: old.open, lamps };
         for (pipe, size) in pipes.into_iter().zip([(w2, h2), (w2, h2), (w, h)]) { crate::rays::run(&mut self.g, pipe, &given, size)?; }
         let frame = self.frame;

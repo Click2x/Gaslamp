@@ -61,7 +61,8 @@ def in_the_way():
         load = 0
         for _ in range(3):
             time.sleep(0.5)
-            load = max(load, int(ask('nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits').split()[0]))
+            used, clock, full = (int(v) for v in ask('nvidia-smi', '--query-gpu=utilization.gpu,clocks.gr,clocks.max.gr', '--format=csv,noheader,nounits').splitlines()[0].split(','))
+            load = max(load, used * clock // full)  # an idle card runs slowly, and a page in a browser then seems to fill half of it
     except (OSError, subprocess.CalledProcessError, ValueError, IndexError) as e:
         return f'could not tell whether the card is free: {e}'
     return f'something else uses {load} % of the card' if load > BUSY else None
