@@ -435,13 +435,14 @@ impl Make<'_> {
     fn shadow(&mut self, dst: Reg, slot: [Id; 6]) {
         let fade = self.get(256 + (dst & 255), 0); let fade = self.uf(fade);
         // nor at the very edge of its reach, where so little light is left that a shadow could not be seen
-        let edge = self.cf(0.93);
+        let turn = { let p = self.b.ptr(StorageClassPushConstant, self.f); let k = self.c(5); let push = self.push; let p = self.b.op(AccessChain, p, &[push, k]); self.b.load(self.f, p) };
+        // whole numbers on top of the turn say that the card is late: then that edge begins sooner
+        let edge = { let (all, step) = (self.cf(0.93), self.cf(-0.13)); let n = self.e(GFloor, &[turn]); let n = self.f2(FMul, n, step); self.f2(FAdd, all, n) };
         let (near, on) = (self.b2(FOrdLessThan, fade, edge), self.active());
         let near = self.b2(LogicalAnd, near, on);
         let kept = self.b.local(self.f, None);
         self.b.store(kept, fade);
         let (world, size) = (self.pushed(4), { let p = self.b.ptr(StorageClassPushConstant, self.f); let k = self.c(6); let push = self.push; let p = self.b.op(AccessChain, p, &[push, k]); self.b.load(self.f, p) });
-        let turn = { let p = self.b.ptr(StorageClassPushConstant, self.f); let k = self.c(5); let push = self.push; let p = self.b.op(AccessChain, p, &[push, k]); self.b.load(self.f, p) };
         let spot = self.spot();
         let (f, u, bo) = (self.f, self.u, self.bo);
         self.b.when(near, |b| {

@@ -301,7 +301,7 @@ impl Rays {
 
 /// What the program for the shade in corners is given.
 #[repr(C)]
-pub struct Given { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub old: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub turn: [[f32; 3]; 3], pub sampler: u32, pub reach: f32, pub strength: f32 }
+pub struct Given { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub old: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub turn: [[f32; 3]; 3], pub sampler: u32, pub reach: f32, pub strength: f32, /** from this distance on half the rays do */ pub half: f32 }
 
 /// Of a depth: how far away.
 fn far<'a>(p: &'a Pen, d: V<'a>) -> V<'a> { p.num(1.0) / (d * p.given(4) + p.given(5)) }
@@ -339,9 +339,9 @@ pub fn shade(rays: u32) -> Vec<u32> {
     let from = here + n * (w * 0.0015 + 0.004);
     // nothing for the empty sky. And half as many rays where the shade is a few points wide: sixteen neighbours still make 48 of them
     let light = p.either(d.less(p.num(0.99999)), || {
-    let some = |from_: u32, to: u32| {
+    let some = |which: &[u32]| {
     let mut dark = p.num(0.0);
-    for k in from_..to {
+    for &k in which {
         // each half of them covers the whole half ball by itself
         let turn_ = if k < rays / 2 { 2 * k } else { 2 * (k - rays / 2) + 1 };
         let part = (p.num(turn_ as f32) + ring + 0.03) / rays as f32;
@@ -353,7 +353,9 @@ pub fn shade(rays: u32) -> Vec<u32> {
         dark = dark + hit.choose(near.clamp(p.num(0.0), p.num(1.0)), p.num(0.0));
     }
     dark };
-    let dark = p.either(p.num(15.0).less(w), || some(0, rays / 2) * 2.0, || some(0, rays), 1);
+    // and only two while the card is late: the second and the second last of the six rings, whose mean is that of all
+    let few = [rays / 2, rays / 2 - 1];
+    let dark = p.either(p.given(28).less(p.num(0.0)), || some(&few) * (rays as f32 / 2.0), || p.either(p.given(28).less(w), || some(&(0..rays / 2).collect::<Vec<_>>()) * 2.0, || some(&(0..rays).collect::<Vec<_>>()), 1), 1);
     (p.num(1.0) - dark * p.given(27) / rays as f32).clamp(p.num(0.0), p.num(1.0))
     }, || p.num(1.0), 1);
     p.write(p.given(13), me, p.all(&[light, w, p.num(0.0), p.num(1.0)]));
@@ -423,8 +425,11 @@ pub fn mirror() -> Vec<u32> {
     // most of a street is dull stone, and there is the sky: nothing to do there
     // where it is not a clear mirror, half of the points send a ray in one picture and the others in the next, two by two like a chess
     // board; those without say so with a share below 0. Neighbours and the pictures before fill it in
-    let field = (me.at(0).to_num() * 0.5).floor() + (me.at(1).to_num() * 0.5).floor() + p.given(47);
-    let other = p.num(0.5).less(field - (field * 0.5).floor() * 2.0).and(gloss.less(p.num(0.75)));
+    // (one of four while the card is late: `half` is 10 and more then)
+    let few = p.num(9.0).less(p.given(47));
+    let every = few.choose(p.num(4.0), p.num(2.0));
+    let field = (me.at(0).to_num() * 0.5).floor() + (me.at(1).to_num() * 0.5).floor() * few.choose(p.num(2.0), one) + p.given(47);
+    let other = p.num(0.5).less(field - (field / every).floor() * every).and(gloss.less(p.num(0.75)));
     let todo = zero.less(much).and(d.less(p.num(0.99999)));
     let all = p.either(todo.and(p.num(0.5).less(other.choose(zero, one))), || {
     // two numbers, others for each point and picture (R2 sequence over interleaved gradient noise)

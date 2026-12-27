@@ -144,7 +144,7 @@ fn waiting_writes_are_found() {
 }
 /// What was last set for draws.
 #[derive(Clone, Copy)]
-struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil: [u32; 2], bias: [u32; 3] }
+struct Set { pipe: u64, view: [u32; 6], cut: [u32; 4], blend: [u32; 4], stencil: [u32; 2], bias: [u32; 3], /** only points between these depths are drawn */ between: Option<[u32; 2]> }
 /// What tells a solid object from others and from itself one picture ago: its own small tables (where it stands now and stood before, or
 /// how its bones lie), and the lists its corners come from. All that it has in common with the others, such as the camera, is left out.
 #[derive(Default)]
@@ -179,6 +179,9 @@ pub struct State {
     sums: HashMap<u64, crate::kept::Id>,
     /// the card was waited for since the last draw began
     waited: bool,
+    /// how long the card kept us waiting, in ms, the mean of the last pictures; up to which picture it gets less to do; when the last one was handed over; and up to
+    /// which picture it gets still less
+    late: (f32, u64, Option<std::time::Instant>, u64),
     /// only for BB_ODD: the small picture on the card, the last ones, how many were odd
     small: (Option<usize>, std::collections::VecDeque<(u64, Vec<u8>)>, u32),
     /// only for BB_SURE: what the blocks of the mirror held when they were copied
@@ -496,7 +499,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -543,7 +546,19 @@ impl State {
         if racing() && std::env::var_os("BB_WAIT").is_some() && self.g.open { self.close(); self.look_soon(); self.finish()?; self.look_now(); return Ok(false); }
         if *OFF.get_or_init(|| ["BB_WAIT", "BB_AGAIN", "BB_CARD", "BB_SLOW", "BB_STEPS"].iter().any(|v| std::env::var_os(v).is_some())) || !self.g.open { return Ok(false); }
         self.close();
+        let before = std::time::Instant::now();
         { let _t = took("waiting for the picture before"); self.g.wait_sent()?; }
+        // the card does not keep up: for three seconds it gets less to do where that is seen least
+        // A wait alone says little, there is one in any picture that takes the card 25 ms; it counts when the whole picture came late
+        let late = self.late.2.replace(std::time::Instant::now()).is_some_and(|l| l.elapsed().as_secs_f32() > 0.035);
+        self.late.0 = self.late.0 * 0.8 + if late { before.elapsed().as_secs_f32() * 200.0 } else { 0.0 };
+        if self.late.0 > 3.0 {
+            // still late although it was spared something: more
+            if self.late.1 > self.frame { if self.late.1 < self.frame + 86 { self.late.3 = self.frame + 90; } }
+            // the first second all at once: what is late already must be caught up with
+            else if self.late.1 <= self.frame { self.late.3 = self.frame + 30; }
+            (self.late.0, self.late.1) = (0.0, self.frame + 90);
+        }
         self.look_now(); self.look_soon(); self.g.turn_over()?;
         std::mem::swap(&mut self.pending, &mut self.pending_old); self.pending.clear();
         self.signs_old = std::mem::take(&mut self.signs);
@@ -660,7 +675,7 @@ impl State {
     /// Not only when nothing is open: a fill put off, or the window's picture, may have begun the new stretch already. Then the
     /// tables of the last picture would be used for this one.
     fn next(&mut self) -> Res<()> {
-        if self.g.full() { self.finish()?; }
+        if self.g.full() { count("waits: our own numbers fill their room"); self.finish()?; }
         if !self.g.open { self.g.used = 0; self.g.used_near = 0; self.copies.clear(); }
         else if self.waited && !self.copies.is_empty() { count("tables of the last picture, not to be used again"); self.copies.clear(); }
         self.waited = false;
@@ -1505,7 +1520,12 @@ impl State {
         let filled = self.pics[p].filled;
         if filled.is_none() && !self.owed.is_empty() { self.settle(a, b - a)?; }
         if stepping() && filled.is_none() { if let Some((q, n)) = self.pending.each().find(|(p, n)| a < p + n && *p < b) { let x = &self.pics[p]; println!("WHY   {a:x}..{b:x} {}x{}x{} levels {} form {} drawn {} stale {} targeted {} written {q:x}+{n:x}", x.width, x.height, x.layers, x.levels, x.format, x.drawn, x.stale, x.targeted); } }
-        if filled.is_none() && b > a && self.busy(a, b - a) { self.finish()?; } // the card may still be writing it
+        if filled.is_none() && b > a && self.busy(a, b - a) {
+            count("waits: for a picture the card may still be writing");
+            if growing() { let x = &self.pics[p]; let now = self.pending.each().find(|(q, n)| a < q + n && *q < b); let old = self.pending_old.each().find(|(q, n)| a < q + n && *q < b);
+                println!("WAITS  picture {}: for {a:x}..{b:x}, {}x{}x{} levels {} form {} drawn {} stale {} targeted {}, looked at {}, written now {now:x?}, before {old:x?}", self.frame, x.width, x.height, x.layers, x.levels, x.format, x.drawn, x.stale, x.targeted, x.looked); }
+            self.finish()?;
+        }
         let x = &self.pics[p];
         let frame = self.frame;
         let value = filled.map(|v| [v[0], v[1], v[0], v[1]].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
@@ -1837,7 +1857,7 @@ impl State {
         // mixed between points, nothing beyond the edge
         let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
         let (mut out, mut flow) = (q, 0);
-        if crate::looks::looks().frames > 30 { let jumped = crate::between::jumped(&title); if jumped { count("between: the camera jumped"); } (out, flow) = self.layer(q, !fresh && !jumped)?; }
+        if crate::looks::looks().frames > 30 { let jumped = crate::between::jumped(&title); if jumped { count("between: the camera jumped"); } (out, flow) = self.layer(q, !fresh && !jumped && self.ease() & 8 == 0)?; }
         let given = crate::upscale::Given { color: look(self, p, false)?, depth: look(self, depth, false)?, moved: look(self, moved, false)?, before: look(self, old, false)?, keep: look(self, new, true)?, out: look(self, out, true)?, flow: if flow > 0 { look(self, flow, true)? } else { 0 }, far_before: look(self, far_old, false)?, far_now: look(self, far_new, true)?, sampler,
             fresh: fresh as u32 as f32, shift: if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] }, from: whole(crate::looks::screen(MORE)), to: whole([w, h]), title };
         self.close();
@@ -2305,22 +2325,28 @@ impl State {
             for v in [&mut y0, &mut y1] { *v = (*v as f32 * sy).round() as i32; }
         }
         (x0, y0) = (x0.max(0), y0.max(0));
+        let lamps_less = match self.ease() { e if e & 16 != 0 => 8.0, e if e & 4 != 0 => 1.0, _ => 0.0 };
+        // The title may name two depths between which alone it draws, as for each of its lamps: the card sorts the other points out before any
+        // program runs for them
+        let between = (g.bounds && depth.is_some() && dc >> 3 & 1 == 1).then(|| [c[8], c[9]].map(|v| fl(v).clamp(0.0, 1.0).to_bits()));
+        if between.is_some() { count("draws between two depths"); }
         let cut = Rect2D { offset: Offset2D { x: x0, y: y0 }, extent: Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
         unsafe {
             let b = g.commands;
             // only what changed since the last draw of this line of commands
             let v4 = [view.x, view.y, view.width, view.height, view.min_depth, view.max_depth].map(f32::to_bits);
             let c4 = [cut.offset.x as u32, cut.offset.y as u32, cut.extent.width, cut.extent.height];
-            let now = Set { pipe, view: v4, cut: c4, blend: [c[0x105], c[0x106], c[0x107], c[0x108]], stencil: [c[0x10c], c[0x10d]], bias: [c[0x2e1], c[0x2df], c[0x2e0]] };
+            let now = Set { pipe, view: v4, cut: c4, blend: [c[0x105], c[0x106], c[0x107], c[0x108]], stencil: [c[0x10c], c[0x10d]], bias: [c[0x2e1], c[0x2df], c[0x2e0]], between };
             let was = std::mem::replace(&mut self.last, Some((g.line, now))).filter(|w| w.0 == g.line).map(|w| w.1);
             if was.as_ref().map(|w| w.pipe) != Some(pipe) { (g.c.cmd_bind_pipeline)(b, PIPELINE_BIND_POINT_GRAPHICS, pipe); }
             let mut push = [push[0], push[1], push[2], push[3], corners.0, base as u32 as u64 | (corners.1 as u64) << 32];
             let lamps = p.as_ref().is_some_and(|p| p.lamps);
             // one picture after another looks at another place of each lamp; without upscaling nothing brings them together, so edges are hard
-            if let (true, Some(w)) = (lamps, world) { let soft = self.up.steady; push[4] = w; push[5] = if soft { ((self.up.n % 32) as f32 * 0.618_034).fract().to_bits() as u64 | (0.1f32.to_bits() as u64) << 32 } else { 0 }; }
+            if let (true, Some(w)) = (lamps, world) { let soft = self.up.steady; push[4] = w; push[5] = if soft { (((self.up.n % 32) as f32 * 0.618_034).fract() + lamps_less).to_bits() as u64 | (0.1f32.to_bits() as u64) << 32 } else { 0 }; }
             (g.c.cmd_push_constants)(b, g.layout, SHADER_STAGE_ALL, 0, if solid || lamps { 48 } else { 32 }, push.as_ptr() as *const _);
             if was.as_ref().map(|w| w.view) != Some(v4) { (g.c.cmd_set_viewport)(b, 0, 1, &view); }
             if was.as_ref().map(|w| w.cut) != Some(c4) { (g.c.cmd_set_scissor)(b, 0, 1, &cut); }
+            if was.as_ref().map(|w| w.between) != Some(between) { (g.c.cmd_set_depth_bounds_test_enable)(b, between.is_some() as u32); let [a, z] = between.unwrap_or([0, 1f32.to_bits()]).map(f32::from_bits); (g.c.cmd_set_depth_bounds)(b, a, z); }
             if was.as_ref().map(|w| w.blend) != Some(now.blend) { (g.c.cmd_set_blend_constants)(b, &[f(0x105), f(0x106), f(0x107), f(0x108)] as *const _ as *const f32); }
             if was.as_ref().map(|w| w.stencil) != Some(now.stencil) { for (side, k) in [(STENCIL_FACE_FRONT_BIT, 0x10c), (STENCIL_FACE_BACK_BIT, 0x10d)] { (g.c.cmd_set_stencil_reference)(b, side, c[k] & 255); (g.c.cmd_set_stencil_compare_mask)(b, side, c[k] >> 8 & 255); (g.c.cmd_set_stencil_write_mask)(b, side, c[k] >> 16 & 255); } }
             if was.as_ref().map(|w| w.bias) != Some(now.bias) { (g.c.cmd_set_depth_bias)(b, f(0x2e1), f(0x2df), f(0x2e0) / 16.0); }
@@ -2382,6 +2408,12 @@ impl State {
         self.counted.insert(key, n);
         n
     }
+    /// What the card is spared while it does not keep up. 1: rays for shade, 2: for reflections, 4: for what lamps hardly light, 8: pictures in between, 16, only
+    /// to measure: all rays of the lamps. BB_EASE=number asks for it in every picture.
+    fn ease(&self) -> u32 {
+        static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        ASKED.get_or_init(|| std::env::var("BB_EASE").ok().and_then(|v| v.parse().ok())).unwrap_or(if self.late.3 > self.frame { 15 } else if self.late.1 > self.frame { 7 } else { 0 })
+    }
     /// The shade in corners, worked out with rays, in place of the title's own that was just drawn into `to`.
     fn shade(&mut self, to: usize, depth: usize, face: usize) -> Res<()> {
         let Some(camera) = self.camera else { return Ok(()) };
@@ -2404,7 +2436,7 @@ impl State {
         let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
         let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
         let given = crate::rays::Given { world: [world as u32, (world >> 32) as u32], open: camera.open, far: camera.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
-            depth: look(self, depth, false)?, face: look(self, face, false)?, old: look(self, to, false)?, mid: look(self, mid, true)?, mid_read: look(self, mid, false)?, out: look(self, to, true)?, turn: camera.turn, sampler, reach: 1.5, strength: 0.65 };
+            depth: look(self, depth, false)?, face: look(self, face, false)?, old: look(self, to, false)?, mid: look(self, mid, true)?, mid_read: look(self, mid, false)?, out: look(self, to, true)?, turn: camera.turn, sampler, reach: 1.5, strength: 0.65, half: if self.ease() & 1 != 0 { count("pictures with fewer rays, the card is late"); if self.ease() & 8 != 0 { count("pictures without one in between, the card is late"); } -1.0 } else { 15.0 } };
         self.close();
         crate::rays::run(&mut self.g, trace, &given, (w, h))?;
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: shade in corners, their mean".into()); }
@@ -2424,7 +2456,7 @@ impl State {
         let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
         let turn_by = ((self.frame % 64) as f32 * 0.618_034).fract();
         Ok(crate::rays::Seen { world: [0; 2], open: c.open, far: c.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
-            depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0, half: (self.frame % 2) as f32 })
+            depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0, half: if self.ease() & 2 != 0 { 10.0 + (self.frame % 4) as f32 } else { (self.frame % 2) as f32 } })
     }
     /// Whether one of these pictures has another size than is needed. It is said once: what is left out must not go unseen.
     fn unlike(&mut self, what: &str, need: (u32, u32), all: &[usize]) -> bool {
