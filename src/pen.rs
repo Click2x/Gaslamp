@@ -9,7 +9,7 @@ pub struct Pen { b: RefCell<Build>, f: Id, u: Id, i: Id, bo: Id, main: Id, given
 enum Kind { F, U, I, B }
 /// One to four numbers.
 #[derive(Clone, Copy)]
-pub struct V<'a> { p: &'a Pen, id: Id, n: u32, k: Kind }
+pub struct V<'a> { pub p: &'a Pen, id: Id, n: u32, k: Kind }
 
 impl Pen {
     /// `rays`: it sends rays, which only some cards can do.
@@ -93,6 +93,18 @@ impl Pen {
         let (i, s) = (self.pick(self.reads, picture), self.pick(self.samplers, sampler));
         let x = { let mut b = self.b.borrow_mut(); let t = b.kind(TypeSampledImage, &[self.reads.0]); b.op(SampledImage, t, &[i, s]) };
         let zero = self.num(0.0); self.op(ImageSampleExplicitLod, Kind::F, 4, &[x, at.id, 2, zero.id])
+    }
+    /// One of two ways to numbers, and only that one is gone. What is made inside must not be used outside, except the result.
+    pub fn either<'a>(&'a self, cond: V<'a>, yes: impl FnOnce() -> V<'a>, no: impl FnOnce() -> V<'a>, n: u32) -> V<'a> {
+        let t = self.ty(Kind::F, n);
+        let (keep, a, e, m) = { let mut b = self.b.borrow_mut(); let k = b.local(t, None); (k, b.id(), b.id(), b.id()) };
+        { let mut b = self.b.borrow_mut(); b.act(SelectionMerge, &[m, 0]); b.act(BranchConditional, &[cond.id, a, e]); b.label(a); }
+        let x = yes(); assert!(x.n == n && x.k == Kind::F);
+        { let mut b = self.b.borrow_mut(); b.store(keep, x.id); b.act(Branch, &[m]); b.label(e); }
+        let x = no(); assert!(x.n == n && x.k == Kind::F);
+        { let mut b = self.b.borrow_mut(); b.store(keep, x.id); b.act(Branch, &[m]); b.label(m); }
+        let id = self.b.borrow_mut().load(t, keep);
+        self.v(Kind::F, n, id)
     }
     pub fn write(&self, picture: V, at: V, value: V) { let i = self.pick(self.writes, picture); self.b.borrow_mut().act(ImageWrite, &[i, at.id, value.id]); }
     pub fn done(self) -> Vec<u32> { let mut b = self.b.into_inner(); let void = b.void(); b.act(Return, &[]); b.close(self.main, void, &[]); b.finish(ExecutionModelGLCompute, self.main, &[&[ExecutionModeLocalSize, 8, 8, 1]]) }

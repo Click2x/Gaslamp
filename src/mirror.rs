@@ -50,6 +50,14 @@ impl Mirror {
     pub fn used(&mut self, at: u64, size: u64, now: u64) { for p in at / PAGE..=(at + size - 1) / PAGE { self.pages[p as usize].1 = now; } }
     /// Takes back what was not used for so many pictures, sooner when there is not enough. Which pages went, and which memory the card may have back.
     /// `done`: the card has no work left, so pages that were used just now may move too.
+    /// Whether there are slabs with few pages whose pages fit into the others.
+    pub fn thin(&self) -> bool {
+        if std::env::var_os("BB_STIR").is_some() { return true; }
+        let mut on = vec![0u32; self.slabs.len()];
+        for p in self.pages.iter().filter(|p| p.0 != 0) { on[((p.0 - 1) / EACH) as usize] += 1; }
+        let least = (0..on.len()).filter(|k| self.slabs[*k] != 0 && on[*k] > 0).map(|k| on[k]).min().unwrap_or(EACH);
+        least <= EACH / 2 && self.free.len() as u32 >= 3 * EACH
+    }
     pub fn rest(&mut self, now: u64, age: u64, done: bool) -> (Vec<u64>, Vec<u64>) {
         let age = if std::mem::take(&mut self.tight) { age / 8 } else { age };
         let mut gone = vec![];

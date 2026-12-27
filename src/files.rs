@@ -42,6 +42,11 @@ pub fn real(root: &Path, mount: &str, path: &str) -> Option<PathBuf> {
 }
 fn find(path: *const u8) -> Result<PathBuf, i32> {
     let p = text(path);
+    if let Some(l) = crate::dev::list(&p) {
+        let to = std::path::Path::new("cache").join("testlist.txt");
+        fs::create_dir_all("cache").and_then(|_| fs::write(&to, l)).map_err(why)?;
+        return Ok(to);
+    }
     let r = real(&world().folder, "/app0", &p).or_else(|| real(&SAVE.lock().unwrap().as_ref()?.0, "/savedata0", &p));
     if r.is_none() { println!("FILE  not there for us: {p}"); }
     r.ok_or(ENOENT)

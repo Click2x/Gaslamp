@@ -117,10 +117,13 @@ pub fn program(flow: bool) -> Vec<u32> {
     let row = |k: u32| p.given_many(14 + 8 + 4 * k, 4).dot(there);
     let w = row(3).max(p.num(1e-3));
     let camera = p.all(&[row(0) / w - x, row(1) / w - y]);
-    // things that move by themselves: the title keeps that only in 256 steps, so it is good for fast movement. It says where they go
+    // things that move by themselves: the title keeps that only in 256 steps, so it is good for fast movement. It says where they go.
+    // What it keeps is four times as long as the way was (measured on an axe that swings, 26 Dec 2026), and sideways it counts in parts of a
+    // picture of 16 to 9, however wide ours is
+    let wide = (crate::looks::shape() * 9.0 / 16.0).max(1.0);
     let m = p.sample(moved, linear, place);
-    let own = p.all(&[(p.num(1.0) - m.at(0) * 2.0) * title(24), (p.num(1.0) - m.at(1) * 2.0) * title(25)]);
-    let quick = p.num(0.012).less(own.dot(own).sqrt());
+    let own = p.all(&[(p.num(1.0) - m.at(0) * 2.0) * title(24) * (0.25 / wide), (p.num(1.0) - m.at(1) * 2.0) * title(25) * 0.25]);
+    let quick = p.num(0.004).less(own.dot(own).sqrt());
     let own = quick.choose(own, p.two(0.0, 0.0));
     let alone = m.at(3).clamp(p.num(0.0), p.num(1.0));
     // what it says is often far off here, for cloth nearly always: the camera's movement, that one and none at all are tried,
@@ -131,20 +134,38 @@ pub fn program(flow: bool) -> Vec<u32> {
     let (mut by_own, mut by_camera, mut by_none, mut lit_was, mut lit) = (None::<V>, None::<V>, None::<V>, None::<V>, None::<V>);
     // two rings of six around the point; smaller ones leave ragged edges
     let around = |far: f32, turned: f32| (0..6).map(move |k| { let a = (k as f32 + turned) * std::f32::consts::FRAC_PI_3; (far * a.cos(), far * a.sin()) });
+    // only what belongs to the thing has a voice: half the surroundings of a thin weapon are ground, which goes with the camera, and along
+    // its edges the camera's movement won. Those points stood still while the weapon went on: it had double edges and holes
+    let mut voices = p.num(0.0);
     for (k, (x, y)) in [(0.0, 0.0)].into_iter().chain(around(10.0, 0.2)).chain(around(24.0, 0.7)).enumerate() {
         let by = p.two(x, y) / 2160.0 * to.at(1) / to;
         let new = light(p, p.sample(color, linear, place + shift / from + by));
+        let voice = if k == 0 { p.num(1.0) } else { p.sample(moved, linear, place + by).at(3).clamp(p.num(0.0), p.num(1.0)).max(p.num(1.0) - alone) };
+        voices = voices + voice;
         for (n, (sum, way)) in [(&mut by_own, own), (&mut by_camera, camera), (&mut by_none, still)].into_iter().enumerate() {
             let old = light(p, p.sample(before, linear, place + by + way * turn));
-            put(sum, (old - new).abs(), |a, b| a + b);
+            put(sum, (old - new).abs() * voice, |a, b| a + b);
             if n == 1 && k < 7 { put(&mut lit_was, old, |a, b| a + b); put(&mut lit, new, |a, b| a + b); }
         }
     }
-    let (by_own, by_camera, by_none) = (by_own.unwrap(), by_camera.unwrap(), by_none.unwrap());
+    // and where it leads there must have been something as far away: a blade that flashes looks like the fog behind it, but is not
+    let [by_own, by_camera, by_none] = [(by_own, own), (by_camera, camera), (by_none, still)].map(|(v, way)| {
+        let at = ((place + way * turn) * to).to_whole().max(p.all(&[zero, zero])).min((to - 1.0).to_whole());
+        let f = p.fetch(p.given(15 + MANY as u32), at).at(0);
+        v.unwrap() * 13.0 / voices + (away * 0.25).less((f - away).abs()).choose(alone * 4.0, p.num(0.0))
+    });
     // where all fit alike, in the dark or on plain cloth, the camera's is taken: it has no steps
-    let (best, least) = { let other = by_none.less(by_own); (other.choose(still, own), other.choose(by_none, by_own)) };
-    let other = (least * 1.15 + 0.014).less(by_camera);
+    let (best, least) = { let other = quick.choose(by_none * 2.0 + 0.05, by_none).less(by_own); (other.choose(still, own), other.choose(by_none, by_own)) };
+    // but what the title says is fast goes as it says, unless the camera's fits twice as well: a weapon in fog looks alike everywhere
+    let other = quick.choose(p.num(1.0), p.num(0.0)) * (by_camera * 2.0 + 0.05 - least) + (p.num(1.0) - quick.choose(p.num(1.0), p.num(0.0))) * (by_camera - least * 1.15 - 0.014);
+    let other = p.num(0.0).less(other);
     let own = other.choose(best, camera);
+    // how sure that is, from 0 to 1: in fog and on plain wood all fit alike
+    // the top of a swing goes farther than the title can write down, or turns on the way: nothing fits then, and `halfway` is told by a 2
+    let full = p.num(0.49).less((m.at(0) - 0.5).abs().max((m.at(1) - 0.5).abs()));
+    let far_off = p.num(0.05).less(own.dot(own).sqrt()).choose(p.num(1.0), p.num(0.0)) * p.num(0.07 * 13.0).less(other.choose(least, by_camera)).choose(p.num(1.0), p.num(0.0));
+    let lost = p.num(0.5).less(full.choose(p.num(1.0), far_off));
+    let sure = ((by_camera - least).abs() / (by_camera + least + 0.02)).clamp(p.num(0.0), p.num(1.0));
     // how well that fits, against how lively the place is: about 0.2 where the hunter stands, 0.9 where he walks. Limbs and cloth in
     // movement are never found exactly, and mixing them all the same took the stripes and the buckle off him
     let lively = (square - mean * mean).at(0).max(p.num(0.0)).sqrt() + 0.01;
@@ -224,7 +245,7 @@ pub fn program(flow: bool) -> Vec<u32> {
     // distance is that of the nearest point around, so whether it moves by itself is asked there too
     if flow {
         let alone = p.num(0.5).less(p.sample(moved, linear, (near_at.unwrap() + 0.5) / from).at(3));
-        p.write(p.given(14 + MANY as u32), me, p.all(&[alone.choose(own, camera) * turn, away, alone.choose(one, p.num(0.0))]));
+        p.write(p.given(14 + MANY as u32), me, p.all(&[alone.choose(own, camera) * turn, away, alone.choose(lost.choose(p.num(2.0), sure * 0.4 + 0.6), p.num(0.0))]));
     }
     }
     pen.done()

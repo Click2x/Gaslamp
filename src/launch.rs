@@ -7,7 +7,7 @@ use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU32, Ordering
 type Set = &'static [(&'static str, Option<&'static str>)];
 struct Row { name: &'static str, help: &'static str, choices: &'static [(&'static str, Set)] }
 /// `None` is what the title itself does. width=wide stands for the width that suits the height.
-const ROWS: [Row; 8] = [
+const ROWS: [Row; 9] = [
     Row { name: "Sharpness", help: "How many rows of points the scene has. The console drew 1080.", choices: &[
         ("Original, 1080 rows", &[("height", None), ("upscale", None), ("filter", None), ("stretch", None)]),
         ("Sharp, 1440 rows", &[("height", Some("1440")), ("upscale", None), ("filter", Some("16")), ("stretch", Some("1"))]),
@@ -27,6 +27,8 @@ const ROWS: [Row; 8] = [
         ("30, as in the original", &[("frames", None)]), ("60, experiment", &[("frames", Some("60"))])] },
     Row { name: "Screen", help: "F11 or Alt+Enter changes it while you play.", choices: &[
         ("Window", &[("full", None)]), ("Whole screen", &[("full", Some("1"))])] },
+    Row { name: "Numbers on screen", help: "How fast the game runs, at the bottom of the picture. F2 changes it while you play.", choices: &[
+        ("Off", &[("numbers", None)]), ("Pictures per second", &[("numbers", Some("1"))]), ("Everything", &[("numbers", Some("2"))])] },
 ];
 
 // ---- looks.txt
@@ -134,9 +136,9 @@ type Box4 = [f32; 4];
 struct Class { size: u32, style: u32, f: extern "system" fn(u64, u32, u64, i64) -> i64, more: [i32; 2], instance: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: *const u16, small: u64 }
 #[repr(C)]
 #[derive(Default)]
-struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 #[repr(C)]
-struct Info { size: u32, w: i32, h: i32, planes: u16, bits: u16, rest: [u32; 7] }
+pub struct Info { pub size: u32, pub w: i32, pub h: i32, pub planes: u16, pub bits: u16, pub rest: [u32; 7] }
 #[repr(C)]
 struct Browse { owner: u64, root: u64, name: *mut u16, title: *const u16, flags: u32, call: u64, with: u64, image: i32 }
 #[link(name = "user32")]
@@ -150,14 +152,14 @@ extern "system" {
     fn ShowWindow(w: u64, how: i32) -> i32; fn SetForegroundWindow(w: u64) -> i32; fn InvalidateRect(w: u64, r: *const Rect, clear: i32) -> i32;
     fn BeginPaint(w: u64, p: *mut [u64; 10]) -> u64; fn EndPaint(w: u64, p: *const [u64; 10]) -> i32;
     fn LoadCursorW(i: u64, name: u64) -> u64; fn SetCursor(c: u64) -> u64; fn LoadImageW(i: u64, name: u64, kind: u32, w: i32, h: i32, how: u32) -> u64; fn GetSystemMetrics(n: i32) -> i32;
-    fn DrawTextW(dc: u64, t: *const u16, n: i32, r: *mut Rect, how: u32) -> i32;
+    pub fn DrawTextW(dc: u64, t: *const u16, n: i32, r: *mut Rect, how: u32) -> i32;
 }
 #[link(name = "gdi32")]
 extern "system" {
-    fn CreateCompatibleDC(dc: u64) -> u64; fn CreateDIBSection(dc: u64, i: *const Info, how: u32, dots: *mut *mut u32, from: u64, at: u32) -> u64;
-    fn SelectObject(dc: u64, o: u64) -> u64; fn BitBlt(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, how: u32) -> i32; fn GdiFlush() -> i32;
-    fn CreateFontW(h: i32, w: i32, a: i32, b: i32, weight: i32, i: u32, u: u32, s: u32, set: u32, p: u32, c: u32, q: u32, f: u32, name: *const u16) -> u64;
-    fn SetBkMode(dc: u64, m: i32) -> i32; fn SetTextColor(dc: u64, c: u32) -> u32;
+    pub fn CreateCompatibleDC(dc: u64) -> u64; pub fn CreateDIBSection(dc: u64, i: *const Info, how: u32, dots: *mut *mut u32, from: u64, at: u32) -> u64;
+    pub fn SelectObject(dc: u64, o: u64) -> u64; fn BitBlt(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, how: u32) -> i32; pub fn GdiFlush() -> i32;
+    pub fn CreateFontW(h: i32, w: i32, a: i32, b: i32, weight: i32, i: u32, u: u32, s: u32, set: u32, p: u32, c: u32, q: u32, f: u32, name: *const u16) -> u64;
+    pub fn SetBkMode(dc: u64, m: i32) -> i32; pub fn SetTextColor(dc: u64, c: u32) -> u32;
 }
 #[link(name = "kernel32")]
 extern "system" { fn GetModuleHandleW(n: *const u16) -> u64; fn FreeConsole() -> i32; fn GetLocalTime(t: *mut [u16; 8]); }
@@ -166,18 +168,27 @@ extern "system" { fn SHBrowseForFolderW(b: *const Browse) -> u64; fn SHGetPathFr
 #[link(name = "ole32")]
 extern "system" { fn OleInitialize(none: u64) -> i32; fn CoTaskMemFree(p: u64); }
 
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 const SIZE: (f32, f32) = (1000.0, 640.0);
 const ENDED: u32 = 0x8001;
 const AMBER: Rgb = [240.0, 170.0, 72.0];
 const PALE: Rgb = [236.0, 226.0, 206.0];
 const QUIET: Rgb = [158.0, 160.0, 170.0];
-/// The parts that can be clicked: a row (its left arrow, its right one), the folder, Play. In this order they are also gone through with the keys.
+/// The parts that can be clicked: a row (its left arrow, its right one), the folder, Play, Update. In this order they are also gone through with the keys.
 const FOLDER: usize = ROWS.len();
 const PLAY: usize = FOLDER + 1;
-fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], r => [620.0, 112.0 + 40.0 * r as f32, 340.0, 34.0] } }
+const UPDATE: usize = PLAY + 1;
+/// The button that opens the developer page (`studio`), and what can be seen of that page: so many lines, from there on.
+const STUDIO: usize = UPDATE + 1;
+const LINES: usize = 13;
+fn line(k: usize) -> Box4 { [400.0, 96.0 + 30.0 * k as f32, 560.0, 27.0] }
+const TOLD: u32 = 0x8002;
+/// How far an update is: nothing asked yet, it looks, something is there to install, it builds.
+#[derive(Clone, Copy, PartialEq)]
+enum Up { Idle, Looks, Ready, Builds }
+fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], UPDATE => [850.0, 34.0, 110.0, 30.0], STUDIO => [728.0, 34.0, 114.0, 30.0], r => [620.0, 110.0 + 36.0 * r as f32, 340.0, 31.0] } }
 
-struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, /** the menu in the running game */ inside: bool }
+struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, up: Up, /** the first lines of what is new */ news: String, /** the developer page: whether it is open, the line chosen, the first one seen */ dev: bool, row: usize, top: usize, /** the menu in the running game */ inside: bool }
 unsafe impl Send for Launch {}
 static IT: Mutex<Option<Launch>> = Mutex::new(None);
 
@@ -196,7 +207,7 @@ impl Launch {
         let back = std::slice::from_raw_parts(dots, w * h).to_vec();
         let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim_start_matches('\u{feff}').to_string();
         let folder = read("folder.txt").trim().to_string();
-        Launch { page, dc, back, fonts, looks: read("looks.txt"), at: if folder.is_empty() { FOLDER } else { PLAY }, folder, says: (String::new(), false), playing: false, inside: false }
+        Launch { page, dc, back, fonts, looks: read("looks.txt"), at: if folder.is_empty() { FOLDER } else { PLAY }, folder, says: (String::new(), false), playing: false, up: Up::Idle, news: String::new(), inside: false, dev: false, row: 1, top: 0 }
     } }
     fn text(&self, t: &str, font: usize, b: Box4, c: Rgb, how: u32) { unsafe {
         let v = b.map(|v| (v * self.page.s) as i32);
@@ -207,9 +218,10 @@ impl Launch {
     fn draw(&mut self) {
         const LINE: u32 = 0x8824; // one line, in the middle of its height, the end of what is too long as dots; & is a plain letter
         unsafe { GdiFlush(); std::ptr::copy_nonoverlapping(self.back.as_ptr(), self.page.dots, self.back.len()); }
-        for p in 0..=PLAY {
+        if self.dev { return self.draw_dev(); }
+        for p in 0..=STUDIO {
             let (b, here) = (place(p), p == self.at);
-            if self.inside && p == FOLDER { continue; }
+            if self.inside && (p == FOLDER || p >= UPDATE) { continue; }
             if here { self.page.round([b[0] - 1.5, b[1] - 1.5, b[2] + 3.0, b[3] + 3.0], 9.5, AMBER, if p == PLAY { 0.45 } else { 0.9 }); }
             if p == PLAY { self.page.round([b[0] + 1.5, b[1] + 1.5, b[2] - 3.0, b[3] - 3.0], 7.0, AMBER, if here { 1.0 } else { 0.8 }); } else { self.page.round(b, 8.0, [26.0, 30.0, 42.0], if here { 1.0 } else { 0.85 }); }
         }
@@ -225,17 +237,56 @@ impl Launch {
             self.text("\u{203a}", 4, [b[0] + b[2] - 40.0, b[1] - 3.0, 40.0, b[3]], if now == Some(last) { dim } else { AMBER }, LINE | 1);
         }
         let help = ROWS.get(self.at).map_or("", |r| r.help);
-        self.text(help, 3, [400.0, 438.0, 560.0, 44.0], QUIET, 0x810);
+        let help = if self.news.is_empty() || self.at < FOLDER { if self.at == UPDATE { "Looks for a newer Gaslamp, only when you press it. Nothing is installed without a second press." } else if self.at == STUDIO { "What the studio left in the game: other starts, test switches, every place. It plays with a copy of your saves." } else { help } } else { &self.news };
+        self.text(help, 3, [400.0, 438.0, 560.0, 54.0], QUIET, 0x810);
         if self.inside { self.text("F1, or both sticks pressed: the menu. Arrows choose and change.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE); } else {
         self.text("Game folder", 2, [400.0, 496.0, 200.0, 24.0], if self.at == FOLDER { AMBER } else { PALE }, LINE);
         self.text(if self.folder.is_empty() { "Your own copy, version 1.00: the folder with eboot.bin in it" } else { &self.folder }, 3, [400.0, 520.0, 425.0, 24.0], QUIET, LINE);
         self.text("Choose", 1, place(FOLDER), PALE, LINE | 1);
+        self.text(match self.up { Up::Idle => "Update", Up::Looks => "Looking \u{2026}", Up::Ready => "Install", Up::Builds => "Building \u{2026}" }, 1, place(UPDATE), match self.up { Up::Ready => AMBER, Up::Idle => PALE, _ => QUIET }, LINE | 1);
+        self.text("Developer", 1, place(STUDIO), PALE, LINE | 1);
         }
         self.text(if self.inside { "Go on" } else { "Play" }, 4, place(PLAY), [24.0, 18.0, 12.0], LINE | 1);
         let (says, bad) = &self.says;
         let hint = "The first minutes in a new place may stutter while the graphics driver prepares.";
         self.text(if self.inside && says.is_empty() { "The game goes on behind this." } else if says.is_empty() { hint } else { says }, 3, [400.0, 566.0, 340.0, 56.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
         unsafe { GdiFlush(); }
+    }
+    fn draw_dev(&mut self) {
+        const LINE: u32 = 0x8824;
+        let all = crate::studio::lines(self.inside);
+        self.row = self.row.min(all.len() - 1);
+        self.top = self.top.clamp((self.row + 2).saturating_sub(LINES), self.row.saturating_sub(1)).min(all.len().saturating_sub(LINES));
+        for (k, l) in all.iter().enumerate().skip(self.top).take(LINES) {
+            let (b, here) = (line(k - self.top), k == self.row);
+            if l.does == crate::studio::Does::Nothing { continue; }
+            if here { self.page.round([b[0] - 1.5, b[1] - 1.5, b[2] + 3.0, b[3] + 3.0], 9.5, AMBER, 0.9); }
+            self.page.round(b, 8.0, [26.0, 30.0, 42.0], if here { 1.0 } else { 0.85 });
+        }
+        self.text("Developer", 0, [398.0, 18.0, 400.0, 56.0], PALE, LINE);
+        for (k, l) in all.iter().enumerate().skip(self.top).take(LINES) {
+            let b = line(k - self.top);
+            if l.does == crate::studio::Does::Nothing { self.text(l.name, 2, [b[0], b[1] + 3.0, b[2], b[3]], AMBER, LINE); continue; }
+            self.text(l.name, 1, [b[0] + 14.0, b[1], 400.0, b[3]], PALE, LINE);
+            self.text(crate::studio::state(l.does), 1, [b[0] + 420.0, b[1], 126.0, b[3]], AMBER, LINE | 2);
+        }
+        if self.top > 0 { self.text("\u{2039}", 4, [964.0, 92.0, 20.0, 30.0], AMBER, LINE | 1); }
+        if self.top + LINES < all.len() { self.text("\u{203a}", 4, [964.0, 454.0, 20.0, 30.0], AMBER, LINE | 1); }
+        let head = all[..self.row].iter().rposition(|l| l.does == crate::studio::Does::Nothing).map_or("", |h| all[h].note);
+        let note = all[self.row].note;
+        self.text(if note.is_empty() { head } else { note }, 3, [400.0, 494.0, 560.0, 24.0], QUIET, LINE);
+        let how = if self.inside { "Up and down choose, left and right jump a part, cross does it, circle closes." } else { "Up and down choose, left and right jump a part, Enter starts, Esc goes back." };
+        self.text(how, 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE);
+        let (says, bad) = &self.says;
+        let hint = match (self.inside, crate::studio::copied()) { (false, _) => "Plays with a copy of your saves (dev-saves), so nothing you do there touches the real ones. After a place is chosen, load your hunter; the way there begins by itself.", (true, true) => "This game plays with a copy of your saves.", _ => "Places are listed when the game is started with Developer in the launcher: then it plays with a copy of your saves." };
+        self.text(if says.is_empty() { hint } else { says }, 3, [400.0, 556.0, 560.0, 60.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
+        unsafe { GdiFlush(); }
+    }
+    fn walk(&mut self, by: i32, parts: bool) { let l = crate::studio::lines(self.inside); self.row = if parts { crate::studio::part(&l, self.row, by) } else { crate::studio::next(&l, self.row, by) }; }
+    fn does(&self) -> crate::studio::Does { crate::studio::lines(self.inside).get(self.row).map_or(crate::studio::Does::Nothing, |l| l.does) }
+    fn line_at(&self, x: f32, y: f32) -> Option<usize> {
+        let l = crate::studio::lines(self.inside);
+        (0..LINES).find(|k| { let b = line(*k); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }).map(|k| k + self.top).filter(|k| l.get(*k).is_some_and(|l| l.does != crate::studio::Does::Nothing))
     }
     fn step(&mut self, by: i32) {
         if self.at >= FOLDER { return; }
@@ -246,7 +297,7 @@ impl Launch {
         if self.inside && std::env::var_os("BB_LOOKS").is_some() { return; } // a run with settings of its own does not write them down
         self.says = match std::fs::write("looks.txt", &self.looks) { Ok(()) if !now => ("Some of this counts from the next start.".into(), false), Ok(()) => Default::default(), Err(e) => (format!("looks.txt cannot be written: {e}"), true) };
     }
-    fn part(&self, x: f32, y: f32) -> Option<usize> { (0..=PLAY).find(|p| { let b = place(*p); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }) }
+    fn part(&self, x: f32, y: f32) -> Option<usize> { (0..=if self.inside { PLAY } else { STUDIO }).find(|p| { let b = place(*p); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }) }
 }
 
 // ---- the menu in the game
@@ -254,7 +305,22 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 /// Goes up with each change of what is to be seen.
 static SEEN: AtomicU32 = AtomicU32::new(0);
 pub fn open() -> bool { OPEN.load(Relaxed) }
-pub fn toggle() { OPEN.fetch_xor(true, Relaxed); SEEN.fetch_add(1, Relaxed); }
+/// Whether what is open is the developer page.
+static DEV: AtomicBool = AtomicBool::new(false);
+pub fn toggle() { if !OPEN.fetch_xor(true, Relaxed) { DEV.store(false, Relaxed); } SEEN.fetch_add(1, Relaxed); }
+/// F4: the developer page, also from the other one.
+pub fn studio() { let was = DEV.swap(true, Relaxed); if open() && was { toggle(); } else { OPEN.store(true, Relaxed); SEEN.fetch_add(1, Relaxed); } }
+/// F2: the next kind of numbers over the picture; kept as if chosen in the menu.
+pub fn numbers() {
+    let mut it = IT.lock().unwrap();
+    let text = it.as_ref().filter(|i| i.inside).map_or_else(crate::looks::text, |i| i.looks.clone());
+    let row = ROWS.iter().position(|r| r.choices[0].1[0].0 == "numbers").unwrap();
+    let text = choose(&text, row, (crate::looks::looks().numbers as usize + 1) % ROWS[row].choices.len());
+    crate::looks::change(&text);
+    if std::env::var_os("BB_LOOKS").is_none() { let _ = std::fs::write("looks.txt", &text); }
+    if let Some(i) = it.as_mut() { i.looks = text; }
+    SEEN.fetch_add(1, Relaxed);
+}
 /// Every look at the controller passes here. True while the menu is open: then the title gets nothing of it.
 pub fn buttons(b: u32) -> bool {
     static WAS: AtomicU32 = AtomicU32::new(0);
@@ -268,6 +334,19 @@ pub fn buttons(b: u32) -> bool {
     if new & 0x2000 != 0 { toggle(); return true; }
     let mut it = IT.lock().unwrap();
     let Some(it) = it.as_mut() else { return true };
+    if DEV.load(Relaxed) {
+        use crate::studio::Does;
+        for (b, by, parts) in [(0x10, -1, false), (0x40, 1, false), (0x80, -1, true), (0x20, 1, true)] { if new & b != 0 { it.walk(by, parts); } }
+        if new & 0x4000 != 0 { match it.does() {
+            Does::Switch(k) => crate::dev::key(k),
+            Does::Numbers => { std::thread::spawn(numbers); } // it needs what we hold here
+            Does::Place(p) => { crate::dev::go(p); toggle(); }
+            Does::Back => toggle(),
+            _ => {}
+        } }
+        SEEN.fetch_add(1, Relaxed);
+        return true;
+    }
     let rows = FOLDER as i32;
     let at = it.at.min(FOLDER) as i32; // here FOLDER stands for Go on
     if new & 0x10 != 0 { it.at = (at - 1).max(0) as usize; }
@@ -298,6 +377,7 @@ pub fn panel(room: (u32, u32), to: Option<*mut u32>) -> Option<[u32; 4]> {
         *it = Launch { looks, at, inside: true, ..new };
         SEEN.fetch_add(1, Relaxed);
     }
+    it.dev = DEV.load(Relaxed);
     let now = (SEEN.load(Relaxed), room.0, room.1);
     let mut last = LAST.lock().unwrap();
     if *last != now { *last = now; it.draw(); unsafe { std::ptr::copy_nonoverlapping(it.page.dots, to, it.page.w * it.page.h); } }
@@ -320,23 +400,35 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 /// Starts the game as a program of its own; the saves are copied first, and it does not start if that fails.
-fn start() -> Result<std::process::Child, String> {
-    let saves = std::env::var_os("BB_SAVES").map_or(PathBuf::from("play-saves"), PathBuf::from);
+fn start(what: crate::studio::Does) -> Result<std::process::Child, String> {
+    use crate::studio::Does;
+    let mut saves = std::env::var_os("BB_SAVES").map_or(PathBuf::from("play-saves"), PathBuf::from);
+    let mut more: Vec<(&str, String)> = vec![];
+    if what != Does::Nothing {
+        // the developer page plays with a copy, made anew each time
+        let own = PathBuf::from("dev-saves");
+        if saves != own && own.is_dir() { std::fs::remove_dir_all(&own).map_err(|e| format!("The copy from before cannot be cleared: {e}"))?; }
+        if saves != own && saves.is_dir() { copy(&saves, &own).map_err(|e| format!("The saves could not be copied: {e}"))?; }
+        saves = own;
+        more.push(("BB_STUDIO", "1".into()));
+        match what { Does::Start(s) => more.push(("BB_BOOT", s.into())), Does::Place(p) => more.push(("BB_GOTO", p.to_string())), _ => {} }
+    }
     let t = unsafe { let mut t = [0u16; 8]; GetLocalTime(&mut t); format!("{}-{:02}-{:02}-{:02}{:02}{:02}", t[0], t[1], t[3], t[4], t[5], t[6]) };
-    if saves.is_dir() { copy(&saves, &Path::new("play-saves-kept").join(t)).map_err(|e| format!("The saves could not be copied first: {e}"))?; }
+    if what == Does::Nothing && saves.is_dir() { copy(&saves, &Path::new("play-saves-kept").join(t)).map_err(|e| format!("The saves could not be copied first: {e}"))?; }
     std::fs::create_dir_all("logs").map_err(|e| format!("logs: {e}"))?;
     let _ = std::fs::rename("logs/play.txt", "logs/play-before.txt");
     let log = std::fs::File::create("logs/play.txt").map_err(|e| format!("logs/play.txt: {e}"))?;
     let also = log.try_clone().map_err(|e| e.to_string())?;
     use std::os::windows::process::CommandExt;
-    std::env::current_exe().and_then(|me| std::process::Command::new(me).arg("play").env("BB_SAVES", &saves).stdin(std::process::Stdio::null()).stdout(log).stderr(also).creation_flags(0x0800_0000).spawn()).map_err(|e| format!("It does not start: {e}"))
+    std::env::current_exe().and_then(|me| std::process::Command::new(me).arg("play").envs(more).env("BB_SAVES", &saves).stdin(std::process::Stdio::null()).stdout(log).stderr(also).creation_flags(0x0800_0000).spawn()).map_err(|e| format!("It does not start: {e}"))
 }
-fn play(w: u64) {
+fn play(w: u64, what: crate::studio::Does) {
     let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
     if it.playing { return; }
+    if it.up == Up::Builds { it.says = ("The new version is being built. Play as soon as that is done.".into(), false); return; }
     if !Path::new(it.folder.trim()).join("eboot.bin").is_file() { it.at = FOLDER; it.says = ("First choose the folder of your own copy, with eboot.bin in it.".into(), true); return; }
     crate::early::stop();
-    match start() {
+    match start(what) {
         Err(e) => it.says = (e, true),
         Ok(mut c) => {
             (it.playing, it.says) = (true, ("The game is starting. This window comes back when it ends.".into(), false));
@@ -353,7 +445,41 @@ fn play(w: u64) {
         }
     }
 }
-fn go(w: u64, part: usize) { match part { FOLDER => folder(w), PLAY => play(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
+/// The first press looks, the second one installs. Both take a while and run beside the window.
+fn update(w: u64) {
+    use crate::update::{self as up, Look};
+    let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+    if it.playing { it.says = ("First end the game, then update.".into(), true); return; }
+    let installs = match it.up { Up::Idle => false, Up::Ready => true, _ => return };
+    if installs {
+        // Windows does not let a program that runs be replaced; Play.cmd starts a copy
+        if std::env::current_exe().is_ok_and(|p| p.components().any(|c| c.as_os_str() == "target")) { it.says = ("Start Gaslamp with Play.cmd, then it can update.".into(), true); return; }
+        crate::early::stop();
+        (it.up, it.says) = (Up::Builds, ("The new version is being built. This takes some minutes.".into(), false));
+    } else { (it.up, it.says, it.news) = (Up::Looks, Default::default(), String::new()); }
+    std::thread::spawn(move || {
+        let here = Path::new(".");
+        let (next, says, news) = if installs { match up::install(here, up::cargo) {
+            Ok(()) => (Up::Idle, ("Updated. Close this window and start Play.cmd again.".to_string(), false), String::new()),
+            Err(e) => (Up::Idle, (e, true), String::new()),
+        } } else { match up::look(here, up::SOURCE) {
+            Ok(Look::Newest) => (Up::Idle, ("You have the newest version.".into(), false), String::new()),
+            Ok(_) if up::builder().is_none() => (Up::Idle, ("There is something new, but building it needs Rust, which is not installed. See the readme.".into(), true), String::new()),
+            Ok(Look::CutOff) => (Up::Ready, ("The last update was cut off. Press Install to finish it.".into(), false), String::new()),
+            Ok(Look::New(n, lines)) => (Up::Ready, (format!("There is something new: {n} change{}. Press Install to fetch and build it.", if n == 1 { "" } else { "s" }), false),
+                lines.iter().map(|l| if l.chars().count() > 84 { format!("\u{2022} {}\u{2026}", l.chars().take(83).collect::<String>()) } else { format!("\u{2022} {l}") }).collect::<Vec<_>>().join("\n")),
+            Err(e) => (Up::Idle, (e, true), String::new()),
+        } };
+        if let Some(it) = IT.lock().unwrap().as_mut() { (it.up, it.says, it.news) = (next, says, news); }
+        unsafe { PostMessageW(w, TOLD, 0, 0); }
+    });
+}
+fn does(w: u64) {
+    use crate::studio::Does;
+    let what = IT.lock().unwrap().as_ref().unwrap().does();
+    match what { Does::Back => IT.lock().unwrap().as_mut().unwrap().dev = false, Does::Start(_) | Does::Place(_) => play(w, what), _ => {} }
+}
+fn go(w: u64, part: usize) { match part { STUDIO => { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); (it.dev, it.says) = (true, Default::default()); } FOLDER => folder(w), PLAY => play(w, crate::studio::Does::Nothing), UPDATE => update(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
 
 extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
     let again = || unsafe { InvalidateRect(w, std::ptr::null(), 0); };
@@ -367,6 +493,21 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
             0
         },
         0x14 => 1,
+        0x200 | 0x201 | 0x20a | 0x100 if IT.lock().unwrap().as_ref().unwrap().dev => {
+            let (_, x) = point();
+            let mut act = false;
+            { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+              let here = it.line_at(x, (b >> 16 & 0xffff) as i16 as f32 / it.page.s);
+              match m {
+                0x200 => { unsafe { SetCursor(LoadCursorW(0, if here.is_some() { 32649 } else { 32512 })); } return 0; }
+                0x201 => if let Some(k) = here { it.row = k; act = true; },
+                0x20a => for _ in 0..3 { it.walk(if (a >> 16) as i16 > 0 { -1 } else { 1 }, false); },
+                _ => match a { 0x26 => it.walk(-1, false), 0x28 => it.walk(1, false), 0x25 => it.walk(-1, true), 0x27 => it.walk(1, true), 0x0d => act = true, 0x1b => it.dev = false, _ => {} },
+              } }
+            if act { does(w); }
+            again();
+            0
+        }
         0x200 => { // the mouse goes over a part
             let (p, _) = point();
             unsafe { SetCursor(LoadCursorW(0, if p.is_some() { 32649 } else { 32512 })); }
@@ -386,11 +527,12 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x100 => {
             let at = IT.lock().unwrap().as_ref().unwrap().at;
             let to = |p: usize| IT.lock().unwrap().as_mut().unwrap().at = p;
-            match a { 0x26 => to(at.saturating_sub(1)), 0x28 => to((at + 1).min(PLAY)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
+            match a { 0x26 => to(at.saturating_sub(1)), 0x28 => to((at + 1).min(STUDIO)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
             again();
             0
         }
         ENDED => { unsafe { ShowWindow(w, 5); SetForegroundWindow(w); } again(); 0 }
+        TOLD => { again(); 0 }
         2 => { unsafe { PostQuitMessage(0) }; 0 }
         _ => unsafe { DefWindowProcW(w, m, a, b) },
     }
@@ -402,9 +544,10 @@ fn home() {
     if let Ok(me) = std::env::current_exe() { let up: Vec<&Path> = me.ancestors().skip(1).take(4).collect(); if let Some(p) = up.iter().find(|p| here(p)).or(up.first()) { let _ = std::env::set_current_dir(p); } }
 }
 pub fn go_on(picture: Option<&str>) -> Result<(), String> {
-    home();
+    home(); crate::update::settings_back(Path::new("."));
     if let Some(f) = picture {
         let mut it = Launch::new(1.6);
+        it.dev = std::env::var_os("BB_STUDIO").is_some();
         (it.at, it.folder) = (1, "D:/Games/my own copy".into()); // nobody's real folder in a picture that is shown around
         it.draw();
         let dots = unsafe { std::slice::from_raw_parts(it.page.dots, it.page.w * it.page.h) };
@@ -440,11 +583,11 @@ mod tests {
     fn settings_into_the_text() {
         let t = "# How it looks\nheight=1440     # rows\nupscale=2160    # ours\nfilter=16\nstretch=1\nrays=3          # rays\n# frames=60     # experiment\n# width=3440    # wide\n";
         let now = |t: &str| ROWS.iter().map(|r| choice(t, r)).collect::<Vec<_>>();
-        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0, 0].map(Some));
+        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0, 0, 0].map(Some));
         let a = choose(t, 6, 1);
         assert!(a.contains("\nframes=60     # experiment\n") && now(&a)[6] == Some(1), "{a}");
         let a = choose(&a, 0, 0); // without upscaling there are no pictures in between
-        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0, 0].map(Some), "{a}");
+        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0, 0, 0].map(Some), "{a}");
         assert_eq!(now(&choose(&a, 0, 2)), now(t));
         let a = choose(&choose(t, 5, 1), 0, 3);
         assert!(value(&a, "width") == Some("5120") && now(&a)[5] == Some(1), "{a}");
@@ -452,7 +595,7 @@ mod tests {
         assert_eq!(now(&a)[1..3], [Some(3), Some(2)], "{a}");
         assert_eq!(now(&choose(&a, 1, 1))[1..3], [Some(1), Some(0)]);
         assert_eq!(put("height=1440 filter=16 # x\n", "height", Some("2160")), "height=2160 filter=16 # x\n");
-        assert_eq!(now(""), [Some(0); 8]);
+        assert_eq!(now(""), [Some(0); 9]);
         let a = choose(t, 3, 1);
         assert!(a.contains("smear=0") && now(&a)[3] == Some(1) && now(&choose(&a, 3, 0)) == now(t), "{a}");
         let a = choose(t, 4, 1);

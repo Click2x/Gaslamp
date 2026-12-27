@@ -51,6 +51,9 @@ pub fn took(what: &'static str) -> Took { OPEN.lock().unwrap().push((what, Insta
 static OPEN: Mutex<Vec<(&str, Instant)>> = Mutex::new(vec![]);
 static TIMES: Mutex<BTreeMap<&str, (u64, u64)>> = Mutex::new(BTreeMap::new());
 impl Drop for Took { fn drop(&mut self) { let mut o = OPEN.lock().unwrap(); if let Some(i) = o.iter().rposition(|x| x.0 == self.0) { o.remove(i); } drop(o); let mut t = TIMES.lock().unwrap(); let e = t.entry(self.0).or_insert((0, 0)); e.0 += self.1.elapsed().as_micros() as u64; e.1 += 1; } }
+/// One of the times below in microseconds, and one of the counters, up to now.
+pub fn time_of(what: &str) -> u64 { TIMES.lock().unwrap().get(what).map_or(0, |v| v.0) }
+pub fn count_of(what: &str) -> u64 { QUICK.lock().unwrap().iter().filter(|x| x.0 == what).map(|x| x.1).sum::<u64>() + COUNTS.lock().unwrap().get(what).copied().unwrap_or(0) }
 /// Counters and microseconds up to now, for BB_PACE.
 pub fn so_far() -> BTreeMap<String, u64> { let mut o = counted(); for (k, v) in TIMES.lock().unwrap().iter() { o.insert(format!("us {k}"), v.0); } o }
 /// BB_PACE: what a picture was made of that was ready later than 36 ms after the one before (`LATE`), by the longest parts.
@@ -179,8 +182,23 @@ impl Queue {
             // the size of the work was written by work before it: that must be done first
             0x24 | 0x25 if b.len() > 3 => {
                 let at = self.regs.index.sizes[0] + b[0] as u64;
-                crate::draw::finish_if(at, 20, "waits: the size of a draw");
-                let v: [u32; 5] = std::array::from_fn(|k| word(at + 4 * k as u64));
+                // where the card only copies them there, they are known already
+                let known = crate::draw::known(at);
+                // only how many points there are comes from the card (sparks, dust): then it takes that number itself, and nobody waits
+                if known.is_none() && op == 0x24 && crate::draw::writing(at, 4) && !crate::draw::writing(at + 4, 12) && [1, 2, 3].map(|k| word(at + 4 * k)) == [1, 0, 0] {
+                    let kept = [b[1], b[2]].map(|r| { let r = (r & 0xffff) as usize; (r, (r != 0 && r < 0x400).then(|| self.regs.sh[r])) });
+                    for (r, v) in kept { if v.is_some() { self.regs.sh[r] = 0; } }
+                    let before = std::mem::replace(&mut self.regs.index.instances, 1);
+                    let done = crate::draw::counted(&self.regs, at);
+                    self.regs.index.instances = before;
+                    if done { return; }
+                    for (r, v) in kept { if let Some(v) = v { self.regs.sh[r] = v; } }
+                }
+                let v: [u32; 5] = known.unwrap_or_else(|| {
+                    crate::draw::finish_if(at, 20, "waits: the size of a draw");
+                    std::array::from_fn(|k| word(at + 4 * k as u64))
+                });
+                crate::draw::late_size(at, &v, op, &self.regs);
                 let (count, many, first) = (v[0], v[1], v[2]);
                 count_all(count, many);
                 let (base, start) = if op == 0x25 { (v[3], v[4]) } else { (first, v[3]) };
@@ -255,6 +273,7 @@ impl Queue {
     }
     fn copy_data(&mut self, b: &[u32]) {
         let (from, to, wide) = (address(b[1], b[2]), address(b[3], b[4]), b[0] >> 16 & 1 != 0);
+        if let 1 | 2 = b[0] & 15 { crate::draw::finish_if(from, 8, "waits: a copy of a word"); }
         let v = match b[0] & 15 { 1 | 2 => if wide { word(from) as u64 | (word(from + 4) as u64) << 32 } else { word(from) as u64 }, 5 => b[1] as u64 | (b[2] as u64) << 32, 9 => clock(), _ => return note("a copy from the graphics processor's own registers is left out") };
         match b[0] >> 8 & 15 { 1 | 2 | 5 => if wide { put64(to, v) } else { put32(to, v as u32) }, _ => note("a copy to the graphics processor's own registers is left out") }
     }
@@ -301,10 +320,10 @@ fn thread(number: u32, jobs: std::sync::mpsc::Receiver<Job>) {
                 }
                 q.log(|| format!("== buffer {:#x}, {} words; constants {constant:x?}; flip {flip:?}", draw.0, draw.1));
                 q.run(draw.0, draw.1);
-                if let Some((h, i, arg)) = flip { crate::draw::finish_for("waits: a picture is done"); crate::draw::flipped(); count("pictures"); late(); if video::flip(h, i, arg) != 0 { note("a picture could not be put in the line for the screen"); } }
+                if let Some((h, i, arg)) = flip { let on = crate::draw::turn_over(); crate::draw::flipped(); count("pictures"); crate::meter::own(); late(); if (if on { video::flip_after(h, i, arg) } else { video::flip(h, i, arg) }) != 0 { note("a picture could not be put in the line for the screen"); } }
                 let mut n = LEFT.0.lock().unwrap();
                 *n -= 1;
-                if *n == 0 { crate::draw::finish_for("waits: nothing more to do"); LEFT.1.notify_all(); }
+                if *n == 0 { crate::draw::flush(); LEFT.1.notify_all(); }
             }
             Job::Ring { from, words, done, now } => { q.log(|| format!("== ring {from:#x}, {words} words")); q.run(from, words); crate::draw::finish_for("waits: the end of a ring"); put32(done, now); }
         }

@@ -21,8 +21,8 @@ pub struct Picture { pub at: u64, pub form: Form }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Status { count: u64, time: u64, tsc: u64, arg: i64, asked: u64, room: u64, in_graphics: i32, waiting: i32, now: i32, more: u32 }
-struct State { open: bool, every: u32, pictures: [Option<Picture>; 16], next: VecDeque<(i32, i64, u64, Option<crate::screen::Handed>)>, status: Status, tell: Vec<&'static Queue> }
-static STATE: Mutex<State> = Mutex::new(State { open: false, every: 1, pictures: [None; 16], next: VecDeque::new(), tell: vec![],
+struct State { open: bool, every: u32, pictures: [Option<Picture>; 16], next: VecDeque<(i32, i64, u64, Option<crate::screen::Handed>)>, /** those the card is not done with yet */ soon: VecDeque<i32>, status: Status, tell: Vec<&'static Queue> }
+static STATE: Mutex<State> = Mutex::new(State { open: false, every: 1, pictures: [None; 16], next: VecDeque::new(), soon: VecDeque::new(), tell: vec![],
     status: Status { count: 0, time: 0, tsc: 0, arg: -1, asked: 0, room: 0, in_graphics: 0, waiting: 0, now: -1, more: 0 } });
 static SHOWN: Condvar = Condvar::new();
 
@@ -57,7 +57,7 @@ fn clock() {
         // three in a row that had to be held: the title wants every tick, as while it loads
         if n - shown >= 2 { if held < 3 { pair = true; } if n - shown > 2 || !pair { held = 0; } } else { (pair, held) = (false, 0); }
         shown = n;
-        s.status = Status { count: s.status.count + 1, time: now(), tsc: tsc(), arg, asked, waiting: s.next.len() as i32, now: i, ..s.status };
+        s.status = Status { count: s.status.count + 1, time: now(), tsc: tsc(), arg, asked, waiting: (s.next.len() + s.soon.len()) as i32, now: i, ..s.status };
         let data = (arg << 16) | ((s.status.count as i64 & 15) << 12) | (now() as i64 & 0xfff);
         let (count, tell, picture) = (s.status.count, s.tell.clone(), usize::try_from(i).ok().and_then(|i| s.pictures[i]));
         drop(s);
@@ -104,18 +104,29 @@ pub extern "sysv64" fn register(h: i32, first: i32, at: *const u64, n: i32, form
     for i in 0..n { s.pictures[(first + i) as usize] = Some(Picture { at: unsafe { *at.add(i as usize) }, form }); }
     first
 }
-pub fn flip(h: i32, index: i32, arg: i64) -> i32 {
+pub fn flip(h: i32, index: i32, arg: i64) -> i32 { flip_when(h, index, arg, false) }
+/// The same for a picture the card still works on: it takes its place in the line when that is done.
+pub fn flip_after(h: i32, index: i32, arg: i64) -> i32 { flip_when(h, index, arg, true) }
+fn flip_when(h: i32, index: i32, arg: i64, after: bool) -> i32 {
     if h != HANDLE { return BAD_HANDLE; }
     let mut s = STATE.lock().unwrap();
     let picture = usize::try_from(index).ok().and_then(|i| s.pictures.get(i).copied().flatten());
     if index != -1 && picture.is_none() { return BAD_INDEX; }
-    if s.next.len() >= 16 { return FULL; }
+    if s.next.len() + s.soon.len() >= 16 { return FULL; }
     // the drawing asks this side for the title's pictures while it holds its own: never both the other way round
     drop(s);
     let handed = picture.and_then(|p| crate::draw::hand(&p));
     s = STATE.lock().unwrap();
-    s.next.push_back((index, arg, tsc(), handed));
-    s.status.waiting = s.next.len() as i32;
+    let asked = tsc();
+    if after {
+        s.soon.push_back(index);
+        s.status.waiting = (s.next.len() + s.soon.len()) as i32;
+        drop(s);
+        crate::gfx::after(move || { let mut s = STATE.lock().unwrap(); s.soon.pop_front(); s.next.push_back((index, arg, asked, handed)); });
+        return 0;
+    }
+    s.next.push_back((index, arg, asked, handed));
+    s.status.waiting = (s.next.len() + s.soon.len()) as i32;
     0
 }
 pub extern "sysv64" fn submit(h: i32, index: i32, _mode: u32, arg: i64) -> i32 { flip(h, index, arg) }
@@ -129,8 +140,8 @@ pub extern "sysv64" fn status(h: i32, out: *mut u8) -> i32 {
 pub fn wait_free(index: i32) {
     let mut s = STATE.lock().unwrap();
     let end = Instant::now() + Duration::from_secs(2);
-    while s.next.iter().any(|x| x.0 == index) || s.status.now == index {
-        if s.next.is_empty() && s.status.now == index || Instant::now() > end { break; } // nothing else comes: waiting would never end
+    while s.next.iter().any(|x| x.0 == index) || s.soon.contains(&index) || s.status.now == index {
+        if s.next.is_empty() && s.soon.is_empty() && s.status.now == index || Instant::now() > end { break; } // nothing else comes: waiting would never end
         s = SHOWN.wait_timeout(s, Duration::from_millis(50)).unwrap().0;
     }
 }

@@ -115,6 +115,7 @@ pub fn link(programs: Vec<(String, Image)>, base: u64, slot: u32, end: u64, ours
         }
     }
     crate::looks::widen(modules[0].block.slice());
+    crate::dev::begin(modules[0].block.slice());
     for m in &modules {
         for s in m.image.loaded() { m.block.protect(s.addr, s.size, s.flags).map_err(|e| format!("{}: {e}", m.name))?; }
     }

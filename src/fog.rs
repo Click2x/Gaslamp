@@ -143,7 +143,11 @@ pub fn smooth() -> Vec<u32> {
     let was = p.sample(p.given(13), p.given(18), held);
     let was = p.all(&[0, 1, 2].map(|k| sound(p, was.at(k))));
     let was = was.clamp((mean - spread).max(p.all(&[zero; 3])), mean + spread);
-    let keep = (off.at(0) + off.at(1)).less(p.num(1e-6)).choose(p.given(21), zero);
+    // something else stood there: the hunter, or what he swung. Its light would hang behind it in the fog as a second shape
+    let (end, size) = (p.num(END), p.given_many(6, 2));
+    let there = p.fetch(p.given(13), (held * size).floor().to_whole().max(none).min(last)).at(3).min(end);
+    let same = (there - oz.min(end)).abs().less(oz.min(end) * 0.1 + 0.05);
+    let keep = (off.at(0) + off.at(1)).less(p.num(1e-6)).and(same).choose(p.given(21), zero);
     let c = mean + (was - mean) * keep;
     p.write(p.given(14), p.spot(), p.all(&[c.at(0), c.at(1), c.at(2), own]));
     }

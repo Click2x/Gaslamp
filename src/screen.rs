@@ -115,6 +115,9 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x104 if a == 0x0d => { if b >> 30 & 1 == 0 { full(w); } 0 }
         0x106 if a == 0x0d => 0, // no sound for it
         0x100 if a == 0x70 || a == 0x1b && crate::launch::open() => { if b >> 30 & 1 == 0 { crate::launch::toggle(); } 0 } // F1: our menu; Esc closes it
+        0x100 if a == 0x71 => { if b >> 30 & 1 == 0 { crate::launch::numbers(); } 0 } // F2: numbers over the picture
+        0x100 if a == 0x73 => { if b >> 30 & 1 == 0 { crate::launch::studio(); } 0 } // F4: our developer menu
+        0x100 if (0x74..0x78).contains(&a) => { if b >> 30 & 1 == 0 { crate::dev::key(a as usize - 0x74); } 0 } // F5 to F8: the makers' test switches
         WHOLE => { if FULL.load(Relaxed) != (a != 0) { full(w); } 0 }
         0x112 if a & 0xfff0 == 0xf100 => 0, // Alt alone would open a menu we do not have, and everything would wait
         0x20 if FULL.load(Relaxed) && b & 0xffff == 1 => { unsafe { SetCursor(0) }; 1 }
@@ -166,7 +169,7 @@ pub struct Handed { pub real: Shown, pub between: Option<Shown> }
 /// Our own stretch: the program, the numbers it is pushed, and the picture it writes.
 #[derive(Clone, Copy)]
 pub struct Own { pub pipe: u64, pub push: [u32; 2], pub image: u64, pub size: (u32, u32) }
-struct Screen { g: Card, surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool, was: Option<std::time::Instant>, /** the menu's points on their way to the card */ panel: Option<Piece> }
+struct Screen { g: Card, surface: u64, chain: u64, images: Vec<u64>, size: (u32, u32), form: u32, mode: u32, lines: [u64; WAYS], fences: [u64; WAYS], got: [u64; WAYS], ready: Vec<u64>, turn: usize, old: bool, was: Option<std::time::Instant>, /** the menu's points on their way to the card */ panel: Option<Piece>, /** and those of the numbers */ meter: Option<Piece>, /** and what the studio's test tools write, if one was asked for */ words: Option<Piece> }
 impl Screen {
     fn new(g: &Gfx, window: u64) -> Res<Screen> { unsafe {
         let i = Win32SurfaceCreateInfoKHR { hinstance: GetModuleHandleW(std::ptr::null()), hwnd: window, ..Default::default() };
@@ -184,7 +187,7 @@ impl Screen {
         let mut pool = 0;
         ok((g.c.create_command_pool)(g.device, &i, std::ptr::null(), &mut pool), "the window's commands")?;
         let i = CommandBufferAllocateInfo { command_pool: pool, level: COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: WAYS as u32, ..Default::default() };
-        let mut s = Screen { g: Card { c: g.c, device: g.device, physical: g.physical, queue: g.window, shared: g.window == g.queue, set: g.set, layout: g.layout }, surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true, was: None, panel: g.buffer(crate::launch::MOST, true).ok() };
+        let mut s = Screen { g: Card { c: g.c, device: g.device, physical: g.physical, queue: g.window, shared: g.window == g.queue, set: g.set, layout: g.layout }, surface, chain: 0, images: vec![], size: (0, 0), form: 0, mode, lines: [0; WAYS], fences: [0; WAYS], got: [0; WAYS], ready: vec![], turn: 0, old: true, was: None, panel: g.buffer(crate::launch::MOST, true).ok(), meter: g.buffer(crate::meter::MOST, true).ok(), words: std::env::var_os("BB_BOOT").and_then(|_| g.buffer(crate::words::MOST, true).ok()) };
         ok((g.c.allocate_command_buffers)(g.device, &i, s.lines.as_mut_ptr()), "the window's commands")?;
         for k in 0..WAYS {
             ok((g.c.create_fence)(g.device, &FenceCreateInfo { flags: FENCE_CREATE_SIGNALED_BIT, ..Default::default() }, std::ptr::null(), &mut s.fences[k]), "a sign")?;
@@ -265,6 +268,20 @@ impl Screen {
         let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
         let b = ImageBlit { src_subresource: part, src_offsets: [Offset3D::default(), Offset3D { x: pic.0 as i32, y: pic.1 as i32, z: 1 }], dst_subresource: part, dst_offsets: fit(pic, self.size) };
         (g.c.cmd_blit_image)(l, image, IMAGE_LAYOUT_GENERAL, to, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, FILTER_LINEAR);
+        // the numbers, at the bottom in the middle
+        if let Some((from, [w, h, row])) = self.meter.and_then(|p| crate::meter::panel(self.size, p.seen as *mut u8)) {
+            (g.c.cmd_pipeline_barrier2)(l, &DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, src_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, dst_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, ..Default::default() }), ..Default::default() });
+            let gap = self.size.1 / if FULL.load(Relaxed) { 11 } else { 60 }; // over the whole screen there is room below for a bar of the desktop or a stream
+            let b = BufferImageCopy { buffer_offset: from, buffer_row_length: row, image_subresource: part, image_offset: Offset3D { x: (self.size.0 - w) as i32 / 2, y: (self.size.1 - h - gap) as i32, z: 0 }, image_extent: Extent3D { width: w, height: h, depth: 1 }, ..Default::default() };
+            (g.c.cmd_copy_buffer_to_image)(l, self.meter.unwrap().buffer, to, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b);
+        }
+        // the words of the studio's test tools, at the top left
+        if let Some((from, [w, h, row])) = self.words.and_then(|p| crate::words::panel(self.size, p.seen as *mut u8)) {
+            (g.c.cmd_pipeline_barrier2)(l, &DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, src_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, dst_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, ..Default::default() }), ..Default::default() });
+            let gap = (self.size.1 / 40) as i32;
+            let b = BufferImageCopy { buffer_offset: from, buffer_row_length: row, image_subresource: part, image_offset: Offset3D { x: gap, y: gap, z: 0 }, image_extent: Extent3D { width: w, height: h, depth: 1 }, ..Default::default() };
+            (g.c.cmd_copy_buffer_to_image)(l, self.words.unwrap().buffer, to, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b);
+        }
         // our menu lies on top, at the right
         if let Some([w, h, row, away]) = crate::launch::panel(self.size, self.panel.map(|p| p.seen as *mut u32)).filter(|_| self.panel.is_some()) {
             (g.c.cmd_pipeline_barrier2)(l, &DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, src_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_TRANSFER_BIT, dst_access_mask: ACCESS_2_TRANSFER_WRITE_BIT, ..Default::default() }), ..Default::default() });
@@ -288,6 +305,7 @@ impl Screen {
     /// For the report: how evenly pictures follow each other.
     fn beat(&mut self) {
         PUT.fetch_add(1, Relaxed);
+        crate::meter::put();
         let now = std::time::Instant::now();
         if let Some(w) = self.was.replace(now) { crate::gpu::count(match (now - w).as_micros() { 0..=12_999 => "window: next picture under 13 ms", 13_000..=20_999 => "window: next picture after 13 to 21 ms", 21_000..=29_999 => "window: next picture after 21 to 30 ms", 30_000..=37_999 => "window: next picture after 30 to 38 ms", _ => "window: next picture after more than 38 ms" }); }
     }

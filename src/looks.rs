@@ -28,8 +28,10 @@ pub struct Looks {
     pub smear: bool,
     /// red, green and blue drift apart towards the sides, as through a cheap lens; so the title does it
     pub fringe: bool,
+    /// numbers over the running game: 1 the pictures per second, 2 much more (`meter`)
+    pub numbers: u32,
 }
-const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true, fringe: true };
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true, fringe: true, numbers: 0 };
 /// The title's programs for that, and for soft edges in the finished scene (as `upscale::MOVES`).
 pub const SMEAR: u64 = 0xf36e_5b34_d991_e017;
 pub const SOFTEN: u64 = 0x71f0_24b3_9a37_a0a0;
@@ -62,6 +64,7 @@ fn read(s: &str) -> (Looks, Vec<String>) {
             Some(("full", v)) if v < 2 => l.full = v == 1,
             Some(("smear", v)) if v < 2 => l.smear = v == 1,
             Some(("fringe", v)) if v < 2 => l.fringe = v == 1,
+            Some(("numbers", v)) if v < 3 => l.numbers = v,
             _ => odd.push(w.to_string()),
         }
     }
@@ -93,7 +96,7 @@ pub fn change(text: &str) -> bool {
     let (was, l) = (*looks(), read(text).0);
     // without rays at the start the card was not made ready for them; and the shade in corners cannot be handed back to the title
     let rays = was.rays > 0 && l.rays > 0;
-    let now = Looks { smear: l.smear, fringe: l.fringe, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
+    let now = Looks { numbers: l.numbers, smear: l.smear, fringe: l.fringe, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
     NEXT.store(Box::into_raw(Box::new(now)), Ordering::Release); // a few bytes for each press, never given back: others may still read the old ones
     now == l
 }

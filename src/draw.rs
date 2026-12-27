@@ -84,7 +84,7 @@ struct Up {
 /// A picture in between, and the place of the title's that follows it.
 struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ waits: bool, /** the window has it */ given: bool }
 /// Menus are drawn onto a picture of their own; the scene below stays as it is. Newest last in each pair.
-struct Layer { /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64 }
+struct Layer { /** the menus draw with red and blue the other way round than we write the picture */ turned: Option<bool>, /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** the small map of the motion, and what is around each of its fields */ map: [usize; 2], /** the programs that make it */ maps: [u64; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64 }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** which of the needs are only read at the number of the corner */ corners: Vec<bool>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
 struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Arc<Vec<gcn::Ins>>, which: Arc<Vec<[usize; 2]>>, /** translations that a thread beside works on */ coming: HashMap<Ask, std::sync::mpsc::Receiver<Res<shade::Shader>>>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
@@ -160,8 +160,9 @@ const EVERYONES: (u32, u32) = (16, 54);
 #[derive(Clone, Copy, Default)]
 struct Block { sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool, /** it changed before where the few places do not see it */ sly: bool }
 const BLOCK: u64 = 1 << 16;
-/// The layer for menus: limited to 0 to 1 as the title's own target is, but finer, as its colours are multiplied once more.
-const LAYER: u32 = FORMAT_R16G16B16A16_UNORM;
+/// The layer for menus. Finer than the title's own target, as its colours are multiplied once more; and it may go below nothing, as some
+/// effects take light away that is only there once the scene is.
+const LAYER: u32 = FORMAT_R16G16B16A16_SFLOAT;
 /// Its tint may also make brighter.
 const TINT: u32 = FORMAT_R16G16B16A16_SFLOAT;
 /// The title's small program that fills memory with four words, by the sum of its words.
@@ -194,7 +195,9 @@ pub struct State {
     inside: Option<Vec<u32>>, said: HashSet<String>, asked: Option<(Stage, u64)>,
     shot: Option<(String, Vec<Press>)>,
     /// memory that compute work writes and that is not finished yet
-    pending: Waiting,
+    pending: Waiting, /** and what the picture before writes, while the card is still at it */ pending_old: Waiting, signs_old: HashMap<u64, u32>, /** what small copies of the card bring, by pages of 4 KB: place, words, picture. While the card has not done them yet, memory does not show it */ told: HashMap<u64, Vec<(u64, Arc<[u32]>, u64)>>, /** for BB_LATE: place, how much, the line of this file, picture */ wrote_by: Vec<(u64, u64, u32, u64)>, looked: Vec<(u64, u64, u64, u64)>, /** what the line that is being written writes, and which one that is */ fresh: (Waiting, u64),
+    /// BB_RACE=1, a test: what the card reads straight from the title's memory, and a sum of it as it was: of this picture and of the one before
+    reads: HashMap<(u64, u64, u64), u64>,
     /// fills of memory that were put off: from, how much, with which two words in turn
     owed: Vec<(u64, u64, [u32; 2])>,
     /// buffers that lie in `near` now
@@ -213,6 +216,12 @@ pub struct State {
     /// signs that are written at the next break: place in the title's memory, and the word
     later: std::collections::BTreeMap<u64, u32>,
     /// our own stretch into the window: for which sizes and form, for how many pictures that has held, picture and program
+    /// the draw at hand is one of the menus' (their depth runs to both sides of one half)
+    flat: bool,
+    /// where the card finds how many points it draws
+    sized: Option<u64>,
+    /// and it lies over the whole picture; and its pixel program looks at no picture: a fade, or what darkens the scene behind a menu
+    covers: bool, bare: bool,
     stretches: (((u32, u32), (u32, u32), u32), u32, Option<(usize, u64)>),
     up: Up,
     /// for rays: what they search, the camera of the picture, and how many corners each list of numbers names
@@ -304,6 +313,14 @@ pub fn flipped() {
     } }
     match STEPS.load(Ordering::Relaxed) { 0 if steps_at().is_some_and(|p| since(p).is_some()) => STEPS.store(1, Ordering::Relaxed), 1 => STEPS.store(2, Ordering::Relaxed), _ => {} }
 }
+/// Whether a shape reaches all four sides of the picture. `rows` turn x and y into places, `w` has a corner in every four words, x and y first.
+fn covers(rows: &[f32], w: &[u32]) -> bool {
+    let place = |r: &[f32], c: &[u32]| r[0] * fl(c[0]) + r[1] * fl(c[1]) + r[3];
+    let all: Vec<[f32; 2]> = w.chunks_exact(4).map(|c| [place(&rows[..4], c), place(&rows[4..8], c)]).collect();
+    all.iter().flatten().all(|v| v.abs() < 3.0) && [0, 1].iter().all(|k| all.iter().any(|p| p[*k] < -0.99) && all.iter().any(|p| p[*k] > 0.99))
+}
+/// BB_MENUS=1: of every 16th picture, how the menus are drawn
+fn menus_told() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_MENUS").is_some()) && crate::video::shown() % 16 == 0 }
 fn steps_at() -> Option<&'static Press> { static N: std::sync::OnceLock<Option<Press>> = std::sync::OnceLock::new(); N.get_or_init(|| moment(&std::env::var("BB_STEPS").ok()?)).as_ref() }
 /// Comes back when everything so far is done and its results are in the title's memory.
 pub fn finish() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if let Err(e) = s.finish() { s.say(&e); } } }
@@ -325,7 +342,7 @@ pub fn sign(at: u64, words: &[u32]) -> bool {
     true
 }
 /// What a word will be once the work that waits to be sent is done, if that work writes it as a sign.
-pub fn signed(at: u64) -> Option<u32> { if let Some(Ok(s)) = &*STATE.lock().unwrap() { s.signs.get(&at).copied() } else { None } }
+pub fn signed(at: u64) -> Option<u32> { if let Some(Ok(s)) = &*STATE.lock().unwrap() { s.signs.get(&at).copied().or_else(|| if s.g.behind() { s.signs_old.get(&at).copied() } else { None }) } else { None } }
 /// Someone outside is about to read or write there.
 pub fn wanted(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if let Err(e) = s.settle(at, n) { s.say(&e); } } }
 /// A copy, or one word written all over, in the order of the card's work. False when nothing waits or it cannot be done so: the caller finishes and does it.
@@ -347,18 +364,55 @@ pub fn measured(r: &Regs, at: u64) -> bool {
     });
     done
 }
+/// A draw of points, each with corners of its own, whose number the card has made: it reads that itself. False when it cannot be done so.
+pub fn counted(r: &Regs, at: u64) -> bool {
+    let mut done = false;
+    let _t = took("all of drawing");
+    with(|s| {
+        if s.there(at, 16).is_none() || at % 4 != 0 || stepping() || points_as_strips(r) == 0 || r.user[0x102].max(r.context[0x102]) != 0 { return Ok(()); }
+        s.since += 1;
+        s.sized = Some(at);
+        let drawn = s.draw(r, 1, 0, false);
+        // taken by the draw itself; if it still stands there, nothing was drawn for a reason that has nothing to do with the number
+        s.sized = None;
+        done = true;
+        if std::mem::take(&mut s.not_yet) && drawn.is_err() { s.asked = None; left_out(); return Ok(()); }
+        drawn
+    });
+    done
+}
+/// How many corners a third program makes of each point, or 0: from points, into strips, up to 64 corners.
+fn points_as_strips(r: &Regs) -> u32 { let c = &r.context; if c[0x2d5] & 0x7f == 0x30 && r.user[0x242] == 1 && c[0x29b] & 63 == 2 && (3..=64).contains(&c[0x2ce]) { c[0x2ce] } else { 0 } }
 /// Whether waiting work may still write there.
-pub fn writing(at: u64, n: u64) -> bool { STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open && (s.busy(at, n) || s.signs.keys().any(|k| *k >= at && *k < at + n)))) }
+pub fn writing(at: u64, n: u64) -> bool { STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open && (s.busy(at, n) || s.signs.keys().any(|k| *k >= at && *k < at + n) || s.g.behind() && s.signs_old.keys().any(|k| *k >= at && *k < at + n)))) }
 /// For a look: what waiting work writes there.
 pub fn writer(at: u64) -> String { STATE.lock().unwrap().as_ref().and_then(|s| s.as_ref().ok()).map_or(String::new(), |s| format!("{:x?} of {}", s.pending.each().filter(|p| p.0 <= at && at < p.0 + p.1).collect::<Vec<_>>(), s.pending.each().count())) }
+/// Five words that waiting work writes, if they are known before it is done.
+pub fn known(at: u64) -> Option<[u32; 5]> { let s = STATE.lock().unwrap(); let s = s.as_ref()?.as_ref().ok()?; let mut v = [0; 5]; (s.g.open && s.busy(at, 20) && s.told(at, 5).is_some_and(|t| { v.copy_from_slice(t); true })).then_some(v) }
+/// For BB_LATE: a draw whose size came from the card, and what wrote it.
+pub fn late_size(at: u64, v: &[u32; 5], op: u32, r: &Regs) {
+    if !asks_late() { return; }
+    if let Some(Ok(s)) = &*STATE.lock().unwrap() {
+        let who: Vec<_> = (0..5).map(|k| s.wrote_by.iter().rev().find(|w| w.0 < at + 4 * k + 4 && at + 4 * k < w.0 + w.1).map(|w| (w.0, w.1, w.2, s.frame - w.3))).collect();
+        println!("SIZE? picture {} op {op:x} at {at:x} {v:?} pixel {:x} vertex {:x} blend {:x} prim {:x} index {:x}+{} kind {:x}, written by {who:?}", s.frame, r.sh[8], r.sh[0x48], r.context[0x1e0], r.user[0x242], r.index.at, r.index.size, r.index.kind);
+    }
+}
 /// Finishes only if waiting work may still write there.
 pub fn finish_if(at: u64, n: u64, why: &'static str) { if writing(at, n) { finish_for(why); } }
 /// The title's memory was changed by a copy.
 pub fn written(at: u64, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.touched(at, n); } }
 /// The title gives a finished picture away. Made ready here, the window can show it later without asking the drawing for anything.
 pub fn hand(p: &Picture) -> Option<crate::screen::Handed> { let mut out = None; if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.screen { match s.hand(p) { Ok(h) => out = Some(h), Err(e) => s.say(&e) } } } out }
+/// The end of a picture: the card goes on with it while the next is written. False when it was waited for instead.
+pub fn turn_over() -> bool {
+    let done = if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { s.turn_over().unwrap_or_else(|e| { s.say(&e); false }) } else { false };
+    if !done { finish_for("waits: a picture is done"); }
+    done
+}
+/// All that is written so far goes to the card; nobody waits.
+pub fn flush() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.g.open && (s.since > 0 || !s.later.is_empty()) { s.close(); s.since = 0; if let Err(e) = s.g.send() { s.say(&e); } } } }
 /// The bookkeeping for a picture that was just shown.
-pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } s.spare(); if let Err(e) = s.lay_aside() { s.say(&e); } if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
+pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } if let Err(e) = s.spare() { s.say(&e); } if let Err(e) = s.lay_aside() { s.say(&e); } if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
 /// Forms of pictures: the console's data and number form, and what stands for them here; bytes of a piece, points along its side.
 fn format(data: u32, number: u32) -> Option<(u32, u32, u32)> {
@@ -399,6 +453,9 @@ fn left_to_show() -> bool {
     (1..=12).contains(&l.1)
 }
 /// BB_ROOMS also tells of every picture of 2 MB and more when it is made and when it goes.
+/// BB_LATE=1: tells, for each program that is given settings the card still writes, what writes them.
+fn asks_late() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_LATE").is_some()) }
+fn racing() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_RACE").is_some()) }
 fn told_rooms() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_ROOMS").is_some()) }
 /// After how many pictures without use a drawn one is laid aside, and whether one that was needed again stays. BB_LAY=0: none are, to compare;
 /// BB_LAY=3: after three already, and again and again; every other one comes back at once and is compared.
@@ -439,7 +496,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -479,13 +536,56 @@ impl State {
         write(&run);
         self.g.barrier();
     }
-    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.waited = true; self.since = 0; self.pending.clear(); self.signs.clear(); self.sweep(); Ok(()) }
+    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.waited = true; self.since = 0; self.pending.clear(); self.signs.clear(); self.pending_old.clear(); self.signs_old.clear(); self.told.clear(); self.reads.clear(); self.sweep(); Ok(()) }
+    /// The end of a picture without a wait for the card. Nothing, if it has to be waited for: while something looks at single pieces of work.
+    fn turn_over(&mut self) -> Res<bool> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if racing() && std::env::var_os("BB_WAIT").is_some() && self.g.open { self.close(); self.look_soon(); self.finish()?; self.look_now(); return Ok(false); }
+        if *OFF.get_or_init(|| ["BB_WAIT", "BB_AGAIN", "BB_CARD", "BB_SLOW", "BB_STEPS"].iter().any(|v| std::env::var_os(v).is_some())) || !self.g.open { return Ok(false); }
+        self.close();
+        { let _t = took("waiting for the picture before"); self.g.wait_sent()?; }
+        self.look_now(); self.look_soon(); self.g.turn_over()?;
+        std::mem::swap(&mut self.pending, &mut self.pending_old); self.pending.clear();
+        self.signs_old = std::mem::take(&mut self.signs);
+        let now = self.frame; self.told.retain(|_, l| { l.retain(|t| t.2 == now); !l.is_empty() });
+        self.copies.clear();
+        (self.waited, self.since) = (false, 0);
+        self.sweep();
+        count("pictures handed over without a wait");
+        Ok(true)
+    }
+    /// For BB_RACE: the card reads this straight from the title's memory.
+    fn read(&mut self, a: u64, place: u64, n: u64) {
+        if !racing() || self.busy(a, n) { return; }
+        let at = self.g.title.seen;
+        self.reads.entry((a, n, place)).or_insert_with(|| quick(unsafe { std::slice::from_raw_parts((at + (place & !3)) as *const u8, (n & !3) as usize) }));
+    }
+    /// For BB_RACE, at the end of a picture's commands: the card itself takes copies of what it read, once all else is done.
+    fn look_soon(&mut self) {
+        if !racing() { return; }
+        // what the picture writes itself is no change from outside
+        let all: Vec<_> = std::mem::take(&mut self.reads).into_iter().filter(|((a, n, _), _)| *n >= 32 && *n <= 1 << 20 && !self.pending.has(*a, *n)).collect();
+        for ((a, n, place), sum) in all {
+            let (from, n) = (place & !3, n & !3);
+            let Some(to) = self.g.room(n) else { count("no room to look at all the card read"); break };
+            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.own.buffer, 1, &BufferCopy { src_offset: from, dst_offset: to, size: n }) };
+            self.looked.push((a, n, self.g.own.seen + to, sum));
+        }
+    }
+    /// The card is done with that picture.
+    fn look_now(&mut self) {
+        for (a, n, seen, sum) in std::mem::take(&mut self.looked) {
+            count("pieces the card read from the title's memory");
+            if quick(unsafe { std::slice::from_raw_parts(seen as *const u8, n as usize) }) != sum { count("of them CHANGED before the card was done"); println!("RACE  {a:x} {n} bytes"); }
+        }
+    }
+
     /// The card is done with everything: replaced pictures go. A draw in the making may still name those of this picture, so they stay a little.
     /// Long sessions: when pictures take much of the card, those that only stand for memory and were not used for 20 seconds go.
     /// They are read again from there if they are needed. BB_KEEP=600: already from so many MB on, and after 2 seconds, for tests.
-    fn spare(&mut self) {
+    fn spare(&mut self) -> Res<()> {
         let short = std::mem::take(&mut self.g.short);
-        if self.frame % 32 != 0 && !short { return; }
+        if self.frame % 32 != 0 && !short { return Ok(()); }
         if short { count("looks for room because a picture did not fit"); }
         // lists not drawn for 20 seconds: looked up again when they come back
         let now = self.frame; self.still.retain(|_, s| s.0 + 600 >= now);
@@ -494,8 +594,11 @@ impl State {
         // So what is not needed goes sooner when that is near.
         let (n, may) = self.g.budget();
         crate::gpu::most("MB of the card in use at most, the driver's own included", n >> 20);
+        crate::meter::card(n, may);
         let near = short || may > 0 && n + (may / 16).max(256 << 20) > may;
         if near { count("looks at the card's memory that found little left"); }
+        // pages only move together when the card is done, and with two pictures at once it seldom is: now and then it is waited for
+        if self.g.thin() && (near || self.frame % 256 == 0) { count("waits: to move the mirror's pages together"); self.finish()?; }
         let gone = self.g.rest(now, if near { 120 } else { 240 });
         if !gone.is_empty() { self.stamp.0 += 1; self.turn += 1; }
         for page in gone { count("parts of the mirror given back"); for b in page / BLOCK..(page + crate::mirror::PAGE) / BLOCK { if let Some(x) = self.blocks.get_mut(b as usize) { (x.there, x.calm) = (false, 0); } } }
@@ -524,6 +627,7 @@ impl State {
         let (age, some) = if plenty { (900, 64) } else { (age, usize::MAX) };
         let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.used.max(if x.looked == u64::MAX { 0 } else { x.looked }) + age < self.frame }).take(some).collect();
         for p in old { self.replaced(p); count("pictures given back unused"); }
+        Ok(())
     }
     /// For BB_ROOMS: what takes the card's memory.
     fn rooms(&self) {
@@ -603,6 +707,13 @@ impl State {
         count("buffers copied to the card"); if n > 4096 { count("of these larger than 4 KB"); }
         self.copies.insert((a, n), (p as u32, self.wrote)); Some(p as u32)
     }
+    /// A small list that changes: the title writes the next picture's there while the card is still at this one. So the card gets a copy.
+    /// Nothing for a large one, or when the card writes it.
+    fn mine(&mut self, a: u64, n: u64) -> Option<u64> {
+        let p = if n <= 64 << 10 { self.near(a, n) } else { None };
+        if let (None, Some(place)) = (p, self.there(a, n)) { self.read(a, place, n); }
+        p.map(|p| p as u64)
+    }
     /// The same for a table that the card itself wrote a moment ago, such as the title's grid of light: the card copies it, in its turn.
     /// Read from the title's memory by every point of the screen it cost up to 81 ms in a picture, now next to nothing.
     fn carried(&mut self, a: u64, n: u64) -> Res<Option<u32>> {
@@ -653,6 +764,7 @@ impl State {
                 while b <= last { if let Some(end) = known(self, b) { b = end; } else { self.good[sure as usize][b as usize] = (now, last as u32 + 1); b += 1; } }
             }
             if !new.is_empty() {
+                self.read(a, place, n);
                 self.close(); self.g.begin().ok()?; self.g.barrier();
                 self.counted.retain(|(p, n), _| new.iter().all(|(from, to)| p + (n >> 1) as u64 * 4 <= from * BLOCK || *p >= to * BLOCK));
                 for (from, to) in new {
@@ -793,11 +905,35 @@ impl State {
     }
     /// Whether work that is not finished yet may write there.
     fn busy(&self, a: u64, n: u64) -> bool {
-        self.pending.has(a, n)
+        self.pending.has(a, n) || self.g.behind() && self.pending_old.has(a, n)
     }
+    /// What stands at `a` once the copies that wait are done, if they bring all of it.
+    fn told(&self, a: u64, words: usize) -> Option<&[u32]> {
+        let t = self.told.get(&(a >> 12))?.iter().find(|t| t.0 <= a && a + 4 * words as u64 <= t.0 + 4 * t.1.len() as u64)?;
+        let k = (a - t.0) as usize / 4;
+        Some(&t.1[k..k + words])
+    }
+    /// Words of the title as they will be when the card comes to the work that is written now. False: only the card will know them.
+    fn soon(&self, a: u64, out: &mut [u32]) -> bool {
+        let busy = self.busy(a, 4 * out.len() as u64);
+        if busy { if let Some(t) = self.told(a, out.len()) { out.copy_from_slice(t); return true; } }
+        self.words(a, out);
+        !busy
+    }
+    /// Whether the line that is being written now writes there itself.
+    fn line_writes(&self, a: u64, n: u64) -> bool { self.fresh.1 == self.g.line + !self.g.open as u64 && self.fresh.0.has(a, n) }
     /// Remembers that waiting work writes there.
+    #[track_caller]
     fn writes(&mut self, a: u64, n: u64) {
+        if asks_late() { let l = std::panic::Location::caller().line(); self.wrote_by.push((a, n, l, self.frame)); let f = self.frame; if self.wrote_by.len() > 40000 { self.wrote_by.retain(|w| w.3 + 1 >= f); } }
         self.pending.add(a, n); self.wrote += 1;
+        if !self.told.is_empty() {
+            if n > 1 << 20 { self.told.retain(|_, l| { l.retain(|t| t.0 + 4 * t.1.len() as u64 <= a || a + n <= t.0); !l.is_empty() }); }
+            else if n > 0 { for page in a >> 12..=(a + n - 1) >> 12 { if let Some(l) = self.told.get_mut(&page) { l.retain(|t| t.0 + 4 * t.1.len() as u64 <= a || a + n <= t.0); } } }
+        }
+        let line = self.g.line + !self.g.open as u64;
+        if self.fresh.1 != line { self.fresh.0.clear(); self.fresh.1 = line; }
+        self.fresh.0.add(a, n);
         // what the card writes is not in the mirror
         if n <= 64 << 20 && !self.blocks.is_empty() { if let Some(p) = self.there(a, n.max(1)) { for b in p / BLOCK..=(p + n.max(1) - 1) / BLOCK { if let Some(x) = self.blocks.get_mut(b as usize) { if x.there { self.turn += 1; self.stamp.0 += 1; } (x.there, x.calm, x.sum, x.rest) = (false, 0, 0, 1); } } } }
     }
@@ -865,6 +1001,9 @@ impl State {
         ask.forms.reserve_exact(needs.len());
         for (k, v) in user.iter().skip(if ask.discs > 0 { gcn::SECOND as usize } else { 0 }).take(16).enumerate() { own[k] = *v; }
         let mut close = vec![]; // numbers that say where a copy lies
+        let wide = self.flat && crate::looks::middle(MOST).is_some();
+        if wide && ask.stage == Stage::Pixel { self.bare = needs.is_empty(); }
+        let mut points: Vec<Vec<u32>> = vec![]; // the lists the corners of a small shape may stand in
         for (k, n) in needs.iter().enumerate() {
             let get = |f: &From| gcn::value(f, user, &|a| self.word(a));
             let mut d = [0u32; 8];
@@ -886,16 +1025,27 @@ impl State {
                         // the title often says 6 MB for a shape of far less, and behind it may lie what changes in each picture. Then none of it
                         // counted as still, and Cainhurst read its large shapes from the title's memory 45 times in a picture
                         let step = (d[1] >> 16 & 0x3fff) as u64;
-                        let size = if corners[k] && size > 256 << 10 && step > 0 && d[1] >> 31 == 0 { self.reach().map_or(size, |n| size.min((n * step).next_multiple_of(4))) } else { size };
-                        if let Some((p, mirror)) = self.still((d[1] as u64 & 0xff) << 32 | d[0] as u64, size) {
+                        let size = if corners[k] && size > 64 << 10 && step > 0 && d[1] >> 31 == 0 { self.reach().map_or(size, |n| size.min((n * step).next_multiple_of(4))) } else { size };
+                        let at = (d[1] as u64 & 0xff) << 32 | d[0] as u64;
+                        if let Some((p, mirror)) = self.still(at, size) {
                             *ask.forms.last_mut().unwrap() |= 1 << 24;
+                            let own_copy = if mirror { None } else { self.mine(at, size) };
+                            if racing() && !mirror && size > 64 << 10 { println!("READS   {at:x}: {size} bytes by {step}, corners {}, {:?} {a:x}", corners[k], ask.stage); }
                             if mirror { mirrored = Some((p, size)); }
                             if growing() && !mirror && ask.stage == Stage::Pixel { println!("SLOWLY picture {}: program {a:x} reads a large one, {size} bytes", self.frame); }
-                            let p = p + if mirror { self.g.still.card } else { self.g.title.card };
+                            let p = match own_copy { Some(q) => self.g.near.card + q, None => p + if mirror { self.g.still.card } else { self.g.title.card } };
                             (own[16 + k], own[16 + needs.len() + k]) = (p as u32, (p >> 32) as u32);
                         }
                     }
                     if let Some(s) = &mut stand { self.stands(s, &d, size, mirrored, writes.contains(&k)); }
+                    if wide && vertex && d[1] >> 16 & 0x3fff == 16 && (48..=4096).contains(&size) {
+                        let mut w = vec![0u32; (size / 4) as usize]; self.words((d[1] as u64 & 0xff) << 32 | d[0] as u64, &mut w); points.push(w);
+                    }
+                    if self.flat && ask.stage == Stage::Vertex && menus_told() {
+                        let at = (d[1] as u64 & 0xff) << 32 | d[0] as u64;
+                        let mut w = vec![0u32; (size.min(160) / 4) as usize]; self.words(at, &mut w);
+                        println!("MENU    list {k}: {size} bytes by {}: {:?}", d[1] >> 16 & 0x3fff, w.iter().map(|w| fl(*w)).collect::<Vec<_>>());
+                    }
                     if stepping() && ask.stage == Stage::Vertex {
                         let at = (d[1] as u64 & 0xff) << 32 | d[0] as u64;
                         let mut w = vec![0u32; (size.min(1 << 20) / 4) as usize]; self.words(at, &mut w);
@@ -928,9 +1078,8 @@ impl State {
             let get = |f: &From| gcn::value(f, user, &|a| self.word(a));
             let (Some(lo), Some(hi)) = (get(&f.base.0), get(&f.base.1)) else { return Err("a load whose place cannot be found".into()) };
             let at = (((hi & f.base.2) as u64) << 32 | lo as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
-            late |= self.busy(at, 4 * f.words as u64);
             own.resize(from + (f.slot + f.words) as usize, 0);
-            self.words(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
+            late |= !self.soon(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
         }
         // BB_GIVEN=program: what one program is given, each time that changes
         static GIVEN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -946,9 +1095,38 @@ impl State {
             let line = format!("{line} {}", peek.unwrap_or_default().join(" "));
             if !follow || *last != line { println!("STEP    picture {}: {line}", crate::video::shown()); *last = line; }
         }
+        // the menus' shapes come with a colour and two rows that turn their numbers into places from -1 to 1
+        if !points.is_empty() && !late { self.covers = fixed.iter().filter(|f| f.words == 16).any(|f| {
+            let m: Vec<f32> = (0..16).map(|k| fl(own[from + (f.slot + k) as usize])).collect();
+            points.iter().any(|w| covers(&m[8..], w))
+        }); }
+        if self.flat && ask.stage != Stage::Compute && menus_told() { println!("MENU    {:?} is given {}", ask.stage, fixed.iter().map(|f| format!("{:x}:{:?}", f.off / 4, (0..f.words.min(24)).map(|k| fl(own[from + (f.slot + k) as usize])).collect::<Vec<_>>())).collect::<Vec<_>>().join(" ")); }
+        // When only the program itself wants them, the card copies them to it in its turn, and nobody stops. Not when we look at them as well
+        let mut turned: Vec<(u64, u64, u64, u64)> = vec![];
+        if late && !lamps && !follow && !stepping() && !matches!(self.codes[&key].known, Known::Moves | Known::Shade | Known::Smear | Known::Soften | Known::Fringe) {
+            let early = std::cell::Cell::new(true);
+            for f in fixed {
+                let get = |f: &From| gcn::value(f, user, &|a| { if self.busy(a, 4) { early.set(false); } self.word(a) }).unwrap_or(0);
+                let (lo, hi) = (get(&f.base.0), get(&f.base.1));
+                let at = (((hi & f.base.2) as u64) << 32 | lo as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
+                let n = 4 * f.words as u64;
+                if !self.busy(at, n) || self.told(at, f.words as usize).is_some() { continue; }
+                if asks_late() { let who = self.wrote_by.iter().rev().find(|w| w.0 < at + n && at < w.0 + w.1).copied(); println!("LATE? {:?} {a:x} slot {} {n} bytes at {at:x} written by {:?}, {} pictures ago, now writing: {}", ask.stage, f.slot, who.map(|w| (w.0, w.1, w.2)), who.map_or(0, |w| self.frame - w.3), self.pending.has(at, n)); }
+                match self.there(at, n) { Some(p) => turned.push((p, 4 * (from + f.slot as usize) as u64, n, at)), None => early.set(false) }
+            }
+            // what vertex programs take from the table that all share also tells which camera it is
+            if let Some(st) = &mut stand { st.moves = true; }
+            if early.get() {
+                // the copies are done before this line: if it writes them itself, a new one begins here. After that one break there are no more
+                let mut own_line = false;
+                for t in &turned { own_line |= self.line_writes(t.3, t.2); }
+                if own_line || !self.g.open { self.close(); self.g.begin()?; if own_line { self.g.send()?; self.since = 0; count("lines begun anew for settings"); } }
+            }
+            if early.get() && turned.iter().all(|t| !self.line_writes(t.3, t.2)) { late = false; count("settings the card hands on by itself"); } else { turned.clear(); }
+        }
         if late {
             // work before this one writes them. One wait serves the hundreds of draws that use the same settings
-            count("waits: for settings the card makes"); self.finish()?;
+            count(if vertex { "waits: for corners' settings the card makes" } else { "waits: for settings the card makes" }); if self.said.insert(format!("late {a:x}")) { println!("NOTE  waits for its settings: {:?} program {a:x}, {:?}, lamps {lamps}", ask.stage, self.codes[&key].known); } self.finish()?;
             for f in fixed {
                 let get = |f: &From| gcn::value(f, user, &|a| self.word(a)).unwrap_or(0);
                 let at = (((get(&f.base.1) & f.base.2) as u64) << 32 | get(&f.base.0) as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
@@ -967,7 +1145,7 @@ impl State {
             }
         }
         if vertex {
-            self.eye = stand.as_ref().filter(|s| s.all != 0).map_or(0, |s| { let mut w = [0u32; 216]; self.words(s.all & !3, &mut w); w.iter().fold(1, |h, x| woven(h, *x as u64)) });
+            self.eye = stand.as_ref().filter(|s| s.all != 0).map_or(0, |s| { let mut w = [0u32; 216]; self.soon(s.all & !3, &mut w); w.iter().fold(1, |h, x| woven(h, *x as u64)) });
             self.stand = stand.and_then(|s| s.done());
         }
         let c = self.codes.get_mut(&key).unwrap();
@@ -1018,11 +1196,15 @@ impl State {
         if known == Known::Shade && (self.g.rays || crate::looks::looks().upscale > 0) { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.up.eye = crate::rays::Camera::from(&all); self.camera = self.up.eye.filter(|_| self.g.rays); if self.up.eye.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
         if lamps && crate::looks::looks().fog > 0 { for (at, color) in lit { let l = crate::fog::Lamp { place: [loaded(*at), loaded(at + 1), loaded(at + 2)], reach: loaded(at + 3), color: [loaded(*color), loaded(color + 1), loaded(color + 2)], none: 0.0 }; self.lights.add(l); } }
         self.g.begin()?;
-        if discs > 0 { own.splice(16..16, (0..16).map(|k| user.get(k).copied().unwrap_or(0))); }
+        if discs > 0 { for t in &mut turned { t.1 += 64; } own.splice(16..16, (0..16).map(|k| user.get(k).copied().unwrap_or(0))); }
         let bytes = own.len() as u64 * 4;
         let place = self.g.room_near(bytes).ok_or("no room for our own numbers")?;
         for k in close { own[k] = own[k].wrapping_sub(place as u32); }
         unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (self.g.near.seen + place) as *mut u32, own.len()) };
+        if !turned.is_empty() {
+            let c: Vec<BufferCopy> = turned.iter().map(|t| BufferCopy { src_offset: t.0, dst_offset: place + t.1, size: t.2 }).collect();
+            self.g.before(&c)?;
+        }
         self.room = own;
         self.asked = None;
         Ok((Bound { module, code: number, own: self.g.near.card + place, pictures, known, lamps, passes }, key))
@@ -1444,14 +1626,18 @@ impl State {
         let (f, t) = (ends(|x| x.src_offset), ends(|x| x.dst_offset));
         if f.0 < t.1 && t.0 < f.1 && c.iter().any(|x| c.iter().any(|y| x.src_offset < y.dst_offset + y.size && y.dst_offset < x.src_offset + x.size)) { return Ok(false); }
         if !self.owed.is_empty() { for (from, to, n) in parts { self.settle(*from, *n)?; self.settle(*to, *n)?; } }
+        let mut brings: Vec<(u64, Arc<[u32]>)> = vec![];
+        for (from, to, n) in parts { if *n <= 64 << 10 && *n > 0 { let mut w = vec![0u32; *n as usize / 4]; if self.soon(*from, &mut w) { brings.push((*to, w.into())); } } }
         self.close(); self.g.begin()?; self.g.barrier();
         unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
         self.g.barrier();
         for (_, to, n) in parts {
             self.writes(*to, *n);
             if !self.signs.is_empty() { self.signs.retain(|s, _| *s < *to || *s >= *to + *n); }
+            self.signs_old.retain(|s, _| *s < *to || *s >= *to + *n);
             self.touched(*to, *n);
         }
+        for (to, w) in brings { for page in to >> 12..=(to + 4 * w.len() as u64 - 1) >> 12 { self.told.entry(page).or_default().push((to, w.clone(), self.frame)); } }
         crate::gpu::add("pieces of memory copied by the card", c.len() as u64);
         Ok(true)
     }
@@ -1585,12 +1771,13 @@ impl State {
         let c = &self.codes[&key];
         // (0, everything) when a place is not known before the program runs
         let out: Vec<(u64, u64)> = c.facts.writes.iter().map(|w| { let d: Vec<u32> = c.facts.needs[*w].from.iter().map(|f| gcn::value(f, user, &|a| self.word(a))).collect::<Option<_>>()?; let step = (d[1] >> 16 & 0x3fff) as u64; Some((d[0] as u64 | (d[1] as u64 & 0xff) << 32, d[2] as u64 * step.max(1))) }).collect::<Vec<Option<(u64, u64)>>>().into_iter().map(|x| x.unwrap_or_else(|| { unknown = true; (0, 0) })).filter(|x| x.1 != 0).collect();
-        if unknown { self.writes(0, 1 << 40); self.signs.clear(); }
+        if unknown { self.writes(0, 1 << 40); self.signs.clear(); self.signs_old.clear(); }
         let out = if size_at.is_some() { out } else { self.regions(a & 0xff_ffff_ffff, user, groups).unwrap_or(out) };
         for (a, n) in out {
             if growing() && n >= 1 << 20 { println!("LARGE  picture {}: compute {:x} groups {groups:?} at {size_at:x?} may write {a:x}+{n:x}", self.frame, r.sh[0x20c]); }
             self.writes(a, n);
             if !self.signs.is_empty() { self.signs.retain(|s, _| *s < a || *s >= a + n); }
+            self.signs_old.retain(|s, _| *s < a || *s >= a + n);
             // so large a place is only "somewhere behind this address": nothing that was drawn is given up for that
             if n > 64 << 20 { note("a program that may write more than 64 MB: drawn pictures there are kept as they are"); } else { self.touched(a, n); }
         }
@@ -1701,14 +1888,17 @@ impl State {
         if new {
             let mut pic = |f: u32| self.new_pic(OURS, w, h, 1, 1, 1, f, None, w, 0, MOST);
             let (a, calm, tint, scenes, flows) = (pic(LAYER)?, pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(TINT)?, [pic(FORMAT_R8G8B8A8_UNORM)?, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]);
+            let mut pic = |f: u32| self.new_pic(OURS, w.div_ceil(crate::between::FIELD), h.div_ceil(crate::between::FIELD), 1, 1, 1, f, None, w.div_ceil(crate::between::FIELD), 0, MOST);
+            let map = [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?];
+            let maps = [crate::rays::pipe(&self.g, &crate::between::fields())?, crate::rays::pipe(&self.g, &crate::between::around())?];
             let (over, halfway, steady) = (crate::rays::pipe(&self.g, &crate::between::over())?, crate::rays::pipe(&self.g, &crate::between::halfway())?, crate::rays::pipe(&self.g, &crate::between::steady())?);
-            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint, l.calm].into_iter().chain(l.scenes).chain(l.flows) { self.gone.push((k, self.frame)); } }
-            self.up.layer = Some(Layer { open: None, pic: a, tint, scenes, flows, calm, good: false, over, halfway, steady });
+            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint, l.calm].into_iter().chain(l.scenes).chain(l.flows).chain(l.map) { self.gone.push((k, self.frame)); } }
+            self.up.layer = Some(Layer { turned: None, open: None, pic: a, tint, scenes, flows, calm, map, maps, good: false, over, halfway, steady });
             println!("      pictures in between: the layer for menus is ready");
         }
         let l = self.up.layer.as_mut().unwrap();
         l.scenes.swap(0, 1); l.flows.swap(0, 1);
-        (l.open, l.good) = (Some(q), good && !new);
+        (l.open, l.good, l.turned) = (Some(q), good && !new, None);
         let (a, tint, out) = (l.pic, l.tint, (l.scenes[1], l.flows[1]));
         self.g.begin()?;
         self.clear(a, [0.0, 0.0, 0.0, 1.0]);
@@ -1724,16 +1914,27 @@ impl State {
         let l = self.up.layer.as_mut().unwrap();
         let Some(q) = l.open else { return Ok(()) };
         let (pic, tint, scenes, flows, calm, steady, pipe) = (l.pic, l.tint, l.scenes, l.flows, l.calm, l.steady, if between { l.halfway } else { l.over });
+        let (map, maps) = (l.map, l.maps);
+        // the layer holds what the menus' programs gave; the picture may keep red and blue the other way round
+        let parts = if l.turned == Some(true) { 0xf2e } else { 0xfac };
         self.close();
         self.g.begin()?;
         let [w, h] = crate::looks::screen(MOST);
-        let (now, layer, tint, out) = (self.look(scenes[1], false)?, self.look(pic, false)?, self.look(tint, false)?, self.look(q, true)?);
+        let (now, layer, tint, out) = (self.look(scenes[1], false)?, self.view(pic, LAYER, 9, parts, 0, 0, 1, false)?.1, self.view(tint, TINT, 9, parts, 0, 0, 1, false)?.1, self.look(q, true)?);
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| if between { "between: the scene halfway".into() } else { "between: menus over the scene".into() }); }
         if between {
-            let given = crate::between::Steady { flow: self.look(flows[1], false)?, out: self.look(calm, true)?, size: [w as f32, h as f32] };
-            crate::rays::run(&mut self.g, steady, &given, (w, h))?;
             let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
-            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(calm, false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint };
+            let few = (w.div_ceil(crate::between::FIELD), h.div_ceil(crate::between::FIELD));
+            let given = crate::between::Fields { flow: self.look(flows[1], false)?, out: self.look(map[0], true)?, size: [w as f32, h as f32] };
+            crate::rays::run(&mut self.g, maps[0], &given, few)?;
+            let given = crate::between::Around { fields: self.look(map[0], false)?, out: self.look(map[1], true)?, flow: self.look(flows[1], false)?, flow_before: self.look(flows[0], false)?, size: [w as f32, h as f32], many: [few.0 as f32, few.1 as f32], sampler };
+            crate::rays::run(&mut self.g, maps[1], &given, few)?;
+            let around = self.look(map[1], false)?;
+            if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "between: which way each goes".into()); }
+            let given = crate::between::Steady { flow: self.look(flows[1], false)?, out: self.look(calm, true)?, size: [w as f32, h as f32], around };
+            crate::rays::run(&mut self.g, steady, &given, (w, h))?;
+            if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "between: the scene halfway".into()); }
+            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(calm, false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint, around };
             crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
         } else {
             crate::rays::run(&mut self.g, pipe, &crate::between::Over { now, layer, out, tint }, (w, h))?;
@@ -1843,7 +2044,7 @@ impl State {
         // soft discs: 4 for the kind of division it knows, one point each (`shade::disc`)
         // and points that a third program makes strips of (`shade::strip`): from points, into strips, up to 64 corners
         let kind = if c[0x2d5] & 0x7f == 0x45 && r.user[0x242] == 9 && c[0x2d6] >> 8 & 63 == 1 && c[0x2db] & 0x1f == 2 { 1 }
-            else if c[0x2d5] & 0x7f == 0x30 && r.user[0x242] == 1 && c[0x29b] & 63 == 2 && (3..=64).contains(&c[0x2ce]) { c[0x2ce] } else { 0 };
+            else { points_as_strips(r) };
         let discs = kind > 0;
         let place = |k: usize| ((r.sh[k] as u64) << 8 | (r.sh[k + 1] as u64 & 0xff) << 40) & 0xff_ffff_ffff;
         (self.first, self.third) = match kind { 0 => (0, 0), 1 => (place(0x148), 0), _ => (place(0xc8), place(0x48)) };
@@ -1867,24 +2068,30 @@ impl State {
         let (mut colors, mut targets, mut layers) = ([None; 8], [0u8; 8], [0u32; 8]);
         for k in 0..8 { if mask >> (4 * k) & 15 != 0 && c[0x31c + 15 * k] >> 2 & 31 != 0 { let (p, f, n, l) = self.target(r, k)?; colors[k] = Some((p, f)); layers[k] = l; targets[k] = 1 + n as u8; } }
         let mut depth = if has_depth { self.deep(r)? } else { None };
+        self.flat = (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5);
+        (self.covers, self.bare) = (false, false);
+        if self.flat && menus_told() { println!("MENU  picture {}: {count_} from {first} by list {indexed}, pixel {:x} vertex {:x} blend {:x} view {:?}", crate::video::shown(), r.sh[8], r.sh[main], c[0x1e0], (0x10f..0x115).map(|k| fl(c[k])).collect::<Vec<_>>()); }
         if crate::looks::looks().upscale > 0 { self.level(&mut colors, &mut depth, (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5))?; }
         // menus go onto a layer of their own, and the scene below stays free of them
         let mut mixed = None;
         if let Some(q) = self.open().filter(|q| colors.iter().flatten().any(|x| x.0 == *q)) {
-            let (l, tint) = { let l = self.up.layer.as_ref().unwrap(); (l.pic, l.tint) };
-            let alone = colors.iter().flatten().count() == 1 && colors[0].is_some_and(|x| x.0 == q && matches!(x.1, FORMAT_R8G8B8A8_UNORM | FORMAT_B8G8R8A8_UNORM)) && mask & 7 == 7;
+            let blue = |f: u32| matches!(f, FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8A8_SRGB);
+            let turned = colors[0].is_some_and(|x| blue(x.1)) != blue(self.pics[q].format);
+            let (l, tint, was) = { let l = self.up.layer.as_ref().unwrap(); (l.pic, l.tint, l.turned) };
+            let alone = colors.iter().flatten().count() == 1 && colors[0].is_some_and(|x| x.0 == q && matches!(x.1, FORMAT_R8G8B8A8_UNORM | FORMAT_B8G8R8A8_UNORM)) && mask & 7 == 7 && was.is_none_or(|w| w == turned);
             // one that runs twice must leave nothing else behind: no depth, no marks beside it
             let twice = depth.is_none() || dc & 4 == 0 && dc & 1 == 0;
             match crate::between::blend(c[0x1e0]).filter(|m| alone && !self.on_screen(q) && (!m.tints || twice)) {
-                Some(m) if self.up.tint => { colors[0] = Some((tint, TINT)); mixed = Some(m); }
+                Some(m) if self.up.tint => { colors[0] = Some((tint, TINT)); targets[0] = 4; mixed = Some(crate::between::Mix { own: m.on_tint, ..m }); }
                 Some(m) => {
+                    if was.is_none() { self.up.layer.as_mut().unwrap().turned = Some(turned); }
                     if m.tints {
                         self.up.tint = true;
                         let done = self.draw(r, count_, first, indexed);
                         self.up.tint = false;
                         done?;
                     }
-                    colors[0] = Some((l, LAYER)); mixed = Some(m); count("draws onto the layer for menus"); }
+                    colors[0] = Some((l, LAYER)); targets[0] = 4; mixed = Some(m); count("draws onto the layer for menus"); }
                 None => { if self.said.insert(format!("layer {:x}", c[0x1e0])) { println!("NOTE  between: a draw needs the scene itself: mixing {:x}, mask {mask:x}, depth {dc:x}, alone {alone}, form {:?}", c[0x1e0], colors[0].map(|x| x.1)); } count("between: a draw that needs the scene itself"); self.lay(false)?; }
             }
         }
@@ -1929,7 +2136,8 @@ impl State {
         if missing != 0 { count("draws whose pixel program may read more than it is given"); if stepping() { println!("STEP    read, but never written by the vertex program: places {missing:b}"); } }
         self.corners = count_;
         self.shape = (indexed && !discs && prim != 0x13).then(|| { let wide = r.index.kind & 3 == 1; (r.index.at + first as u64 * if wide { 4 } else { 2 }, wide, r.user[0x102].max(c[0x102]) as i32 as i64) });
-        self.reached = None;
+        // without a list the corners are simply counted; not where the card itself counts them, or one draw does the work of many
+        self.reached = (!indexed && !discs && !matches!(prim, 0x11 | 0x13) && self.sized.is_none()).then(|| u64::try_from(r.user[0x102].max(c[0x102]) as i32 as i64 + count_ as i64).ok());
         let (v, _) = self.bind(va & 0xff_ffff_ffff, given, Ask { record: solid, inputs: missing, ..vask })?;
 
         // a finished picture is read. If that is for the screen, the same draw makes ours first; then all begins anew, as what was bound may be gone
@@ -1962,6 +2170,7 @@ impl State {
         let mut key = std::mem::take(&mut self.key); key.clear();
         key.extend([1, v.module as u32, (v.module >> 32) as u32, p.as_ref().map_or(0, |p| p.module as u32), p.as_ref().map_or(0, |p| (p.module >> 32) as u32), prim, mask, c[0x205] & 0x3fff, deep, if depth.is_some() { dc } else { 0 }, if depth.is_some() && dc & 1 != 0 { c[0x10b] } else { 0 }, c[0x204] >> 27 & 1, c[0x2a5] & 1, mixed.is_some() as u32]); // the way of mixing itself follows
         for k in 0..colors_n { key.push(colors[k].map_or(0, |x| x.1)); key.push(c[0x1e0 + k]); }
+        key.push(mixed.is_some() as u32 + self.up.tint as u32); // layer and tint have one form, and mix differently
         if !self.pipes.contains_key(&key) {
             let job = self.pipe(r, &v, p.as_ref(), &colors[..colors_n], deep, mask, mixed)?;
             // what fills the picture and mixes several targets is the title's light: its other programs are made as well
@@ -2011,6 +2220,18 @@ impl State {
         if reads.iter().any(|x| now.iter().any(|n| n & 0xf_ffff == *x as u32 + 1)) && self.said.insert("feedback".into()) { println!("NOTE  picture: a draw reads the picture it draws into; what it sees is not certain"); }
         self.g.begin()?;
         let (mut width, mut height) = (16384, 16384);
+        // the count goes into a draw command of our own, beside the corners of one point. No copy is allowed while targets are open
+        let own_size = match self.sized.take() { None => None, Some(at) => {
+            self.close(); self.g.begin()?;
+            let (from, to) = (self.there(at, 4).ok_or("a count that is not in one piece")?, self.g.room_near(16).ok_or("no room for a count")?);
+            unsafe { ((self.g.near.seen + to) as *mut [u32; 4]).write_volatile([shade::corners(kind), 0, 0, 0]); }
+            self.g.barrier();
+            let c = BufferCopy { src_offset: from, dst_offset: to + 4, size: 4 };
+            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.near.buffer, 1, &c) };
+            self.g.barrier();
+            count("draws whose number of points the card took itself");
+            Some(to)
+        } };
         for x in colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)) { width = width.min(self.pics[x].width); height = height.min(self.pics[x].height); }
         if self.inside.is_none() {
             let mut a = vec![];
@@ -2047,7 +2268,8 @@ impl State {
         } else if indexed {
             let wide = r.index.kind & 3 == 1;
             let a = r.index.at + first as u64 * if wide { 4 } else { 2 };
-            let (buffer, place) = match still_index { Some((p, true)) => (self.g.still.buffer, p), Some((p, false)) => (self.g.title.buffer, p), None => (self.g.title.buffer, self.there(a, count_ as u64 * if wide { 4 } else { 2 }).ok_or("the numbers of corners are not in one piece in memory")?) };
+            let own_copy = if still_index.is_some_and(|s| s.1) { None } else { self.mine(a & !3, (count_ as u64 * if wide { 4 } else { 2 } + (a & 2)).next_multiple_of(4)) };
+            let (buffer, place) = match still_index { _ if own_copy.is_some() => (self.g.near.buffer, own_copy.unwrap() + (a & 2)), Some((p, true)) => (self.g.still.buffer, p), Some((p, false)) => (self.g.title.buffer, p), None => (self.g.title.buffer, self.there(a, count_ as u64 * if wide { 4 } else { 2 }).ok_or("the numbers of corners are not in one piece in memory")?) };
             index = Some((buffer, place, if wide { INDEX_TYPE_UINT32 } else { INDEX_TYPE_UINT16 }, count_, 0));
         }
         let (g, push) = (&self.g, [self.g.table.card, self.g.title.card, v.own, p.as_ref().map_or(0, |p| p.own)]);
@@ -2066,10 +2288,11 @@ impl State {
             x0 = x0.max((a & 0x7fff) as i32 + o.0); y0 = y0.max((a >> 16 & 0x7fff) as i32 + o.1); x1 = x1.min((b & 0x7fff) as i32 + o.0); y1 = y1.min((b >> 16 & 0x7fff) as i32 + o.1);
         }
         let mut view = view;
+        let mut sides = 0.0;
         if big > 0 {
             let [mut sx, sy] = crate::looks::scale(big);
             // menus are the only draws whose depth runs to both sides of one half: in a wide picture they keep their shape, in its middle
-            let aside = match crate::looks::middle(big) { Some((from, w)) if (zs, zo) == (0.5, 0.5) => { sx = w / 1920.0; from } _ => 0.0 };
+            let aside = match crate::looks::middle(big) { Some((from, w)) if (zs, zo) == (0.5, 0.5) => if self.covers && self.bare { let all = 2.0 * from + w; sx = all * 1.006 / 1920.0; all * -0.003 } else { sx = w / 1920.0; if self.covers { sides = from; } from } _ => 0.0 };
             for v in [&mut view.x, &mut view.width] { *v *= sx; }
             for v in [&mut view.y, &mut view.height] { *v *= sy; }
             view.x += aside;
@@ -2081,6 +2304,7 @@ impl State {
             for v in [&mut x0, &mut x1] { *v = (*v as f32 * sx + aside).round() as i32; }
             for v in [&mut y0, &mut y1] { *v = (*v as f32 * sy).round() as i32; }
         }
+        (x0, y0) = (x0.max(0), y0.max(0));
         let cut = Rect2D { offset: Offset2D { x: x0, y: y0 }, extent: Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
         unsafe {
             let b = g.commands;
@@ -2101,9 +2325,24 @@ impl State {
             if was.as_ref().map(|w| w.stencil) != Some(now.stencil) { for (side, k) in [(STENCIL_FACE_FRONT_BIT, 0x10c), (STENCIL_FACE_BACK_BIT, 0x10d)] { (g.c.cmd_set_stencil_reference)(b, side, c[k] & 255); (g.c.cmd_set_stencil_compare_mask)(b, side, c[k] >> 8 & 255); (g.c.cmd_set_stencil_write_mask)(b, side, c[k] >> 16 & 255); } }
             if was.as_ref().map(|w| w.bias) != Some(now.bias) { (g.c.cmd_set_depth_bias)(b, f(0x2e1), f(0x2df), f(0x2e0) / 16.0); }
             let many = r.index.instances.max(1);
-            match index {
+            let draw = || match index {
                 Some((i, place, ty, n, _)) => { (g.c.cmd_bind_index_buffer)(b, i, place, ty); (g.c.cmd_draw_indexed)(b, n, many, 0, base, 0); }
+                None if own_size.is_some() => (g.c.cmd_draw_indirect)(b, g.near.buffer, own_size.unwrap(), 1, 16),
                 None => (g.c.cmd_draw)(b, if rectangle { 4 } else { count_ * shade::corners(kind) }, many, base as u32, 0),
+            };
+            draw();
+            // A menu's picture that covers the whole of 16:9 ends at the middle of a wide one, and beside it the scene behind would
+            // be seen, as when a loading screen goes. Its outermost strips, a 25th of it, are drawn wide over the sides.
+            if sides >= 1.0 {
+                let wide = 25.0 * sides;
+                let right = view.x + view.width;
+                for (x, from) in [(0.0, 0.0), (right + sides - wide, right)] {
+                    (g.c.cmd_set_viewport)(b, 0, 1, &Viewport { x, width: wide, ..view });
+                    (g.c.cmd_set_scissor)(b, 0, 1, &Rect2D { offset: Offset2D { x: from.round() as i32, y: cut.offset.y }, extent: Extent2D { width: sides.round() as u32, height: cut.extent.height } });
+                    draw();
+                }
+                self.last = None;
+                count("menu pictures drawn over the sides too");
             }
         }
         count("drawn"); if discs { crate::gpu::add(if kind == 1 { "soft discs drawn" } else { "points drawn as strips" }, count_ as u64); }
@@ -2116,15 +2355,21 @@ impl State {
     fn lost(&mut self, t: usize) { let a = self.pics[t].at; for b in &mut self.up.between { if b.at == a { (b.waits, b.given) = (false, false); } } }
     /// Whether the title has this picture shown.
     fn on_screen(&self, p: usize) -> bool { let a = self.pics[p].at; crate::video::pictures().iter().flatten().any(|x| x.at == a) }
-    /// How many corners a list of their numbers names. It is known until that part of the mirror (`place`) is copied anew.
+    /// How many corners a list of their numbers names. It is known until that part of the mirror (`place`) is copied anew; a short one that
+    /// changes all the time is looked at each time.
     fn reach(&mut self) -> Option<u64> {
         if let Some(n) = self.reached { return n; }
         let n = self.shape.and_then(|(a, wide, more)| {
             // only a list that stays as it is: what was counted then still holds
-            let (p, still) = self.still(a & !3, self.corners as u64 * if wide { 4 } else { 2 } + (a & 2))?;
-            if !still { return None; }
-            u64::try_from(self.corners(a, p + (a & 2), self.corners, wide) as i64 + more).ok()
+            let size = self.corners as u64 * if wide { 4 } else { 2 } + (a & 2);
+            let (p, still) = self.still(a & !3, size)?;
+            let key = (p + (a & 2), self.corners << 1 | wide as u32);
+            if !still { if size > 16 << 10 || self.busy(a & !3, size) { return None; } self.counted.remove(&key); }
+            let n = self.corners(a, p + (a & 2), self.corners, wide);
+            if !still { self.counted.remove(&key); }
+            u64::try_from(n as i64 + more).ok()
         });
+        if racing() && n.is_none() { let s = self.shape.map(|(a, wide, more)| { let size = self.corners as u64 * if wide { 4 } else { 2 } + (a & 2); (a, wide, more, size, self.still(a & !3, size).map(|x| x.1), self.busy(a & !3, size)) }); println!("REACH unknown: {} corners, {s:x?}", self.corners); }
         self.reached = Some(n); n
     }
     /// The highest number in a list of corners, and one: so many corners it needs.
@@ -2162,6 +2407,7 @@ impl State {
             depth: look(self, depth, false)?, face: look(self, face, false)?, old: look(self, to, false)?, mid: look(self, mid, true)?, mid_read: look(self, mid, false)?, out: look(self, to, true)?, turn: camera.turn, sampler, reach: 1.5, strength: 0.65 };
         self.close();
         crate::rays::run(&mut self.g, trace, &given, (w, h))?;
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: shade in corners, their mean".into()); }
         crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
         count("pictures with shade from rays");
         if let Some(name) = self.gathers() {
@@ -2178,7 +2424,7 @@ impl State {
         let shift = if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] };
         let turn_by = ((self.frame % 64) as f32 * 0.618_034).fract();
         Ok(crate::rays::Seen { world: [0; 2], open: c.open, far: c.far, size: [w as f32, h as f32], shift: [shift[0] * w as f32 / full[0] as f32, shift[1] * h as f32 / full[1] as f32],
-            depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0 })
+            depth: self.look(depth, false)?, face: 0, gloss: 0, scene: 0, mid: 0, mid_read: 0, out: 0, sampler: self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?, turn_by, color: 0, turn: c.turn, place: c.place, old_turn: c.turn, old_place: c.place, old_open: c.open, before: 0, half: (self.frame % 2) as f32 })
     }
     /// Whether one of these pictures has another size than is needed. It is said once: what is left out must not go unseen.
     fn unlike(&mut self, what: &str, need: (u32, u32), all: &[usize]) -> bool {
@@ -2252,11 +2498,12 @@ impl State {
         let (w, h) = (self.pics[out].width, self.pics[out].height);
         if self.unlike("no reflections", (w, h), &[gloss, depth, face]) { return Ok(()); }
         self.close(); self.next()?; self.g.begin()?;
-        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: reflections".into()); }
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: reflections, the rays".into()); }
         let back = self.camera.unwrap_or_default().to(&old);
         let given = crate::rays::Seen { world: [world as u32, (world >> 32) as u32], face: self.look(face, false)?, gloss: self.look(gloss, false)?, scene: self.look(scene, false)?, mid: self.look(mid, true)?, mid_read: self.look(mid, false)?, out: self.look(out, true)?,
             old_turn: back.0.map(|r| r.map(|v| v as f32)), old_place: back.1.map(|v| v as f32), old_open: old.open, before: self.look(before, false)?, ..self.seen(w, h, depth)? };
         crate::rays::run(&mut self.g, trace, &given, (w, h))?;
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: reflections, their mean".into()); }
         crate::rays::run(&mut self.g, smooth, &given, (w, h))?;
         let scenes = self.rays.scenes;
         let m = self.rays.mirror.as_mut().unwrap();
@@ -2292,7 +2539,7 @@ impl State {
             let b = c[0x1e0 + k];
             let a = if b >> 29 & 1 == 1 { b >> 16 } else { b };
             // on the layer the fourth part keeps how much of the scene still shows
-            if let (0, Some(m)) = (k, mixed) { return PipelineColorBlendAttachmentState { blend_enable: 1, src_color_blend_factor: m.own, dst_color_blend_factor: m.there, src_alpha_blend_factor: BLEND_FACTOR_ZERO, dst_alpha_blend_factor: m.shows, color_write_mask: 15, ..Default::default() }; }
+            if let (0, Some(m)) = (k, mixed) { return PipelineColorBlendAttachmentState { blend_enable: 1, src_color_blend_factor: m.own, color_blend_op: if m.minus { BLEND_OP_REVERSE_SUBTRACT } else { BLEND_OP_ADD }, dst_color_blend_factor: m.there, src_alpha_blend_factor: BLEND_FACTOR_ZERO, dst_alpha_blend_factor: m.shows, color_write_mask: 15, ..Default::default() }; }
             PipelineColorBlendAttachmentState { blend_enable: b >> 30 & 1, src_color_blend_factor: part(b), color_blend_op: sum(b >> 5), dst_color_blend_factor: part(b >> 8), src_alpha_blend_factor: part(a), alpha_blend_op: sum(a >> 5), dst_alpha_blend_factor: part(a >> 8), color_write_mask: mask >> (4 * k) & 15 }
         }).collect();
         let forms: Vec<u32> = colors.iter().map(|x| x.map_or(FORMAT_UNDEFINED, |x| x.1)).collect();
@@ -2301,7 +2548,6 @@ impl State {
 
     /// All the window needs to show a finished picture, and ours before it if there is one.
     fn hand(&mut self, p: &Picture) -> Res<crate::screen::Handed> {
-        if self.g.open { self.finish()?; }
         let ours = self.up.between.iter_mut().find(|b| b.at == p.at && b.waits).map(|b| { (b.waits, b.given) = (false, true); b.pic });
         let k = self.find(p.at, |_| true).ok_or("the picture for the screen was never drawn")?;
         let real = self.shown(k, p)?;
@@ -2519,4 +2765,20 @@ pub fn png(w: u32, h: u32, rows: &[u8]) -> Vec<u8> {
     part(b"IDAT", &z);
     part(b"IEND", &[]);
     o
+}
+
+#[cfg(test)]
+mod shapes {
+    /// The fade to black as it was seen: a black shape with the corners of the whole picture. One that ends before a side does not count.
+    #[test]
+    fn a_fade_covers_all() {
+        let rows = [3.0536416e-5, 0.0, 0.0, 2.3841858e-7, 0.0, -3.0550975e-5, 0.0, -9.262562e-5f32];
+        let list = |r: f32| [[-32733.0, -32707.0], [32748.0, -32736.0], [r, 29363.0], [2167.0, 32723.0f32]].iter().flat_map(|c| [c[0].to_bits(), c[1].to_bits(), 0xff00_0000, 0]).collect::<Vec<_>>();
+        assert!(super::covers(&rows, &list(32746.0)));
+        let mut small = list(32746.0); small[4] = 20000f32.to_bits(); small[8] = 20000f32.to_bits();
+        assert!(!super::covers(&rows, &small));
+        // the same list read one place too early is colours
+        let mut off = list(32746.0); off.rotate_right(2);
+        assert!(!super::covers(&rows, &off));
+    }
 }

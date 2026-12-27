@@ -30,6 +30,24 @@ Set in the launcher, in the menu over the running game (F1, or both sticks press
 - **Fog in the light (off):** lamps light up the air around them, and what stands in between throws a shadow into it
 - **Pictures in between (experiment, off):** shows close to 60 pictures per second in most scenes, with visible faults at edges in fast camera turns
 
+## Keys for the curious
+
+The studio left its own test switches in the game, turned off. Here they work, while you play:
+
+| Key | What it does |
+| --- | --- |
+| F2 | Numbers at the bottom of the picture: pictures per second, then everything, then off |
+| F5 | The studio's free camera. First it flies (left stick or W A S D to move, right stick or I J K L to look, L2 and R2 down and up, L1 slow, R1 fast) and your hunter stands still; press again and it stays where it is while you play on; press again and it is off |
+| F6 | You cannot die |
+| F7 | Enemies stand still |
+| F8 | Stamina, bullets and the like do not run out |
+
+F4 opens them as a menu.
+
+**Developer** in the launcher opens our own version of the start menu the studio had: other starts than the title, and every place with a lantern. It always plays with a fresh copy of your saves (`dev-saves`), so nothing you do there touches the real ones.
+
+What is on is written on the picture. Everything is off again at the next start. What you win while they are on is saved as always.
+
 ## What you need
 
 - Your **own copy of the game**, version 1.00, as an unencrypted folder with `eboot.bin` in it. We do not provide it, link to it, or help to get or decrypt one. Encrypted files are refused
@@ -41,6 +59,8 @@ Set in the launcher, in the menu over the running game (F1, or both sticks press
 1. `cargo build --release --offline`
 2. Double-click `Play.cmd`: the launcher opens
 3. Choose your game folder there, once. It is only read, never changed. Then press Play
+
+**Update** in the launcher looks for a newer version when you press it, and only then; a second press fetches and builds it. It needs Git and a folder that was fetched with `git clone`. Your saves and settings stay, and if the new version cannot be built, the old one does.
 
 Saves go into `play-saves`, and are copied before each start. The first minutes stutter while the graphics driver prepares. Keys and controllers: [working notes](docs/notes.md).
 

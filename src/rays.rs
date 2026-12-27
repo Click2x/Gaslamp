@@ -218,12 +218,11 @@ impl Rays {
         self.check.camera = *camera;
         self.tidy(g, frame);
         const LOW: u32 = ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        const QUICK: u32 = BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
         const GOOD: u32 = BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
         let step = |n: u64| n.next_multiple_of(256);
         // what moves, all in one
         let counts: Vec<u32> = self.ranges.iter().map(|r| r.primitive_count).collect();
-        let mut low = info(LOW, self.shapes.as_ptr(), self.shapes.len(), QUICK);
+        let mut low = info(LOW, self.shapes.as_ptr(), self.shapes.len(), GOOD);
         let mut things: Vec<(u64, [[f32; 4]; 3])> = vec![];
         let mut work = 0;
         if !self.shapes.is_empty() {
@@ -338,9 +337,14 @@ pub fn shade(rays: u32) -> Vec<u32> {
     let ring = (qx * 3.0 + qy * 7.0) / 16.0; let ring = ring - ring.floor();
     let reach = p.given(26);
     let from = here + n * (w * 0.0015 + 0.004);
+    // nothing for the empty sky. And half as many rays where the shade is a few points wide: sixteen neighbours still make 48 of them
+    let light = p.either(d.less(p.num(0.99999)), || {
+    let some = |from_: u32, to: u32| {
     let mut dark = p.num(0.0);
-    for k in 0..rays {
-        let part = (p.num(k as f32) + ring + 0.03) / rays as f32;
+    for k in from_..to {
+        // each half of them covers the whole half ball by itself
+        let turn_ = if k < rays / 2 { 2 * k } else { 2 * (k - rays / 2) + 1 };
+        let part = (p.num(turn_ as f32) + ring + 0.03) / rays as f32;
         let out = part.sqrt();
         let round = (turnby + k as f32 * 0.618_034) * std::f32::consts::TAU;
         let way = u * (out * round.cos()) + v * (out * round.sin()) + n * (p.num(1.0) - part).max(p.num(0.0)).sqrt();
@@ -348,9 +352,10 @@ pub fn shade(rays: u32) -> Vec<u32> {
         let near = p.num(1.0) - t / reach;
         dark = dark + hit.choose(near.clamp(p.num(0.0), p.num(1.0)), p.num(0.0));
     }
-    let light = p.num(1.0) - dark * p.given(27) / rays as f32;
-    // nothing for the empty sky
-    let light = d.less(p.num(0.99999)).choose(light, p.num(1.0)).clamp(p.num(0.0), p.num(1.0));
+    dark };
+    let dark = p.either(p.num(15.0).less(w), || some(0, rays / 2) * 2.0, || some(0, rays), 1);
+    (p.num(1.0) - dark * p.given(27) / rays as f32).clamp(p.num(0.0), p.num(1.0))
+    }, || p.num(1.0), 1);
     p.write(p.given(13), me, p.all(&[light, w, p.num(0.0), p.num(1.0)]));
     }
     pen.done()
@@ -377,7 +382,7 @@ pub fn smooth() -> Vec<u32> {
 }
 /// What the programs for reflections are given.
 #[repr(C)]
-pub struct Seen { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub gloss: u32, pub scene: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub sampler: u32, pub turn_by: f32, pub color: u32, pub turn: [[f32; 3]; 3], pub place: [f32; 3], pub old_turn: [[f32; 3]; 3], pub old_place: [f32; 3], pub old_open: [f32; 2], pub before: u32 }
+pub struct Seen { pub world: [u32; 2], pub open: [f32; 2], pub far: [f32; 2], pub size: [f32; 2], pub shift: [f32; 2], pub depth: u32, pub face: u32, pub gloss: u32, pub scene: u32, pub mid: u32, pub mid_read: u32, pub out: u32, pub sampler: u32, pub turn_by: f32, pub color: u32, pub turn: [[f32; 3]; 3], pub place: [f32; 3], pub old_turn: [[f32; 3]; 3], pub old_place: [f32; 3], pub old_open: [f32; 2], pub before: u32, /** 0 and 1 in turn: which half of the points sends rays */ pub half: f32 }
 /// What is no number becomes 0: these pictures are handed on from one to the next, and it would spread.
 fn sound<'a>(p: &'a Pen, v: V<'a>) -> V<'a> { v.abs().less(p.num(1e6)).choose(v, p.num(0.0)) }
 /// Keeps the finished scene, and how far away each point is.
@@ -415,6 +420,13 @@ pub fn mirror() -> Vec<u32> {
     let gloss = p.sample(p.given(12), p.given(17), mid).at(0);
     // very dull things keep the title's own
     let much = ((gloss - 0.12) / 0.1).clamp(zero, one);
+    // most of a street is dull stone, and there is the sky: nothing to do there
+    // where it is not a clear mirror, half of the points send a ray in one picture and the others in the next, two by two like a chess
+    // board; those without say so with a share below 0. Neighbours and the pictures before fill it in
+    let field = (me.at(0).to_num() * 0.5).floor() + (me.at(1).to_num() * 0.5).floor() + p.given(47);
+    let other = p.num(0.5).less(field - (field * 0.5).floor() * 2.0).and(gloss.less(p.num(0.75)));
+    let todo = zero.less(much).and(d.less(p.num(0.99999)));
+    let all = p.either(todo.and(p.num(0.5).less(other.choose(zero, one))), || {
     // two numbers, others for each point and picture (R2 sequence over interleaved gradient noise)
     fn fract(v: V<'_>) -> V<'_> { v - v.floor() }
     let (px, py) = (me.at(0).to_num(), me.at(1).to_num());
@@ -450,7 +462,9 @@ pub fn mirror() -> Vec<u32> {
     let known = inside * same;
     let light = p.all(&[c.at(0), c.at(1), c.at(2)]) * known;
     let share = hit.and(good).choose(known.max(p.num(0.15)) * much, zero);
-    p.write(p.given(14), me, p.all(&[light.at(0) * share, light.at(1) * share, light.at(2) * share, share]));
+    p.all(&[light.at(0) * share, light.at(1) * share, light.at(2) * share, share])
+    }, || p.all(&[zero, zero, zero, todo.and(other).choose(p.num(-1.0), zero)]), 4);
+    p.write(p.given(14), me, all);
     }
     pen.done()
 }
@@ -465,19 +479,6 @@ pub fn mirror_smooth() -> Vec<u32> {
     let own = far(p, p.fetch(p.given(10), me).at(0));
     let face = p.fetch(p.given(11), me) * 2.0 - 1.0;
     let gloss = p.fetch(p.given(12), me).at(0);
-    let (mut sum, mut weight) = (p.all(&[zero; 4]), p.num(1e-4));
-    // a clear mirror stays sharp
-    let wide = p.num(0.02) + gloss * gloss * 0.8;
-    for y in -2..=2 { for x in -2..=2 {
-        let at_ = (me + p.all(&[p.whole(2 * x), p.whole(2 * y)])).max(p.all(&[none, none])).min(last);
-        let c = p.fetch(p.given(15), at_);
-        let w = far(p, p.fetch(p.given(10), at_).at(0));
-        let g = p.fetch(p.given(11), at_) * 2.0 - 1.0;
-        let turned = one - (g.at(0) * face.at(0) + g.at(1) * face.at(1) + g.at(2) * face.at(2));
-        let k = (-((w - own).abs() / own * 60.0) - turned.max(zero) * 8.0 - wide * ((x * x + y * y) as f32 * 2.0)).exp();
-        sum = sum + c * k; weight = weight + k;
-    } }
-    let c = sum / weight;
     // the same point in the last picture
     let size = p.given_many(6, 2);
     let at_ = (p.spot().to_num() + 0.5 - p.given_many(8, 2)) / size;
@@ -491,6 +492,25 @@ pub fn mirror_smooth() -> Vec<u32> {
     let good = (moved.at(0) + moved.at(1)).less(p.num(1e-6)).and(((was - oz).abs() / oz).less(p.num(0.02)));
     let b = p.sample(p.given(46), p.given(17), in_);
     let b = p.all(&[sound(p, b.at(0) * b.at(3)), sound(p, b.at(1) * b.at(3)), sound(p, b.at(2) * b.at(3)), sound(p, b.at(3))]);
+    // where neither a neighbour nor the last picture has any, there is none
+    let seen: Vec<V> = (-2..=2).flat_map(|y| (-2..=2).map(move |x| (x, y))).map(|(x, y)| p.fetch(p.given(15), (me + p.all(&[p.whole(2 * x), p.whole(2 * y)])).max(p.all(&[none, none])).min(last))).collect();
+    let any = seen.iter().fold(good.choose(b.at(3), zero), |a, c| a + c.at(3).max(zero));
+    let c = p.either(zero.less(any), || {
+    let (mut sum, mut weight) = (p.all(&[zero; 4]), p.num(1e-4));
+    // a clear mirror stays sharp
+    let wide = p.num(0.02) + gloss * gloss * 0.8;
+    for y in -2..=2 { for x in -2..=2 {
+        let at_ = (me + p.all(&[p.whole(2 * x), p.whole(2 * y)])).max(p.all(&[none, none])).min(last);
+        let c = seen[((y + 2) * 5 + x + 2) as usize];
+        let w = far(p, p.fetch(p.given(10), at_).at(0));
+        let g = p.fetch(p.given(11), at_) * 2.0 - 1.0;
+        let turned = one - (g.at(0) * face.at(0) + g.at(1) * face.at(1) + g.at(2) * face.at(2));
+        let k = (-((w - own).abs() / own * 60.0) - turned.max(zero) * 8.0 - wide * ((x * x + y * y) as f32 * 2.0)).exp();
+        let k = c.at(3).less(zero).choose(zero, k);
+        sum = sum + c * k; weight = weight + k;
+    } }
+    sum / weight
+    }, || p.all(&[zero; 4]), 4);
     let c = p.all(&[sound(p, c.at(0)), sound(p, c.at(1)), sound(p, c.at(2)), sound(p, c.at(3))]);
     let c = c + (b - c) * good.choose(p.num(0.92), zero);
     let share = c.at(3);

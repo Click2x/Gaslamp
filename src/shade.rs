@@ -225,11 +225,16 @@ impl Make<'_> {
         match self.ask.stage {
             Stage::Vertex => {
                 let mut v = vertex.unwrap();
+                let mut nth = None;
                 if self.ask.discs > 0 {
                     for k in 0..self.ask.user.min(16) { let v = self.own(k); self.set_s(gcn::SECOND + k as Reg, v); }
                     let (n, three, twelve) = (self.c(corners(self.ask.discs)), self.c(3), self.c(12));
                     let corner = self.u2(UMod, v, n);
                     v = self.u2(UDiv, v, n);
+                    // when the card counts them itself, each point is a copy of its corners (`draw::counted`)
+                    let copy = self.b.global(StorageClassInput, self.i, &[&[DecorationBuiltIn, BuiltInInstanceIndex]]);
+                    let copy = self.b.load(self.i, copy); let copy = self.iu(copy);
+                    v = self.u2(IAdd, v, copy); nth = Some(copy);
                     let p = self.vv(253); self.b.store(p, v);
                     let (t, j) = (self.u2(UDiv, corner, three), self.u2(UMod, corner, three));
                     if self.ask.discs > 1 {
@@ -259,8 +264,10 @@ impl Make<'_> {
                     }
                 }
                 let p = self.vv(0); self.b.store(p, v);
-                let n = self.b.global(StorageClassInput, self.i, &[&[DecorationBuiltIn, BuiltInInstanceIndex]]);
-                let n = self.b.load(self.i, n); let n = self.iu(n);
+                let n = if nth.is_some() { self.c(0) } else {
+                    let n = self.b.global(StorageClassInput, self.i, &[&[DecorationBuiltIn, BuiltInInstanceIndex]]);
+                    let n = self.b.load(self.i, n); self.iu(n)
+                };
                 let p = self.vv(3); self.b.store(p, n);
             }
             Stage::Compute => {
@@ -427,8 +434,9 @@ impl Make<'_> {
     /// What fades a lamp with the distance runs from 0 at the lamp to 1 at its reach. Where something stands between, it is made 1.
     fn shadow(&mut self, dst: Reg, slot: [Id; 6]) {
         let fade = self.get(256 + (dst & 255), 0); let fade = self.uf(fade);
-        let one = self.cf(1.0);
-        let (near, on) = (self.b2(FOrdLessThan, fade, one), self.active());
+        // nor at the very edge of its reach, where so little light is left that a shadow could not be seen
+        let edge = self.cf(0.93);
+        let (near, on) = (self.b2(FOrdLessThan, fade, edge), self.active());
         let near = self.b2(LogicalAnd, near, on);
         let kept = self.b.local(self.f, None);
         self.b.store(kept, fade);
@@ -1024,9 +1032,11 @@ impl Make<'_> {
                 if to < 8 {
                     let kind = self.ask.targets[to as usize];
                     if kind == 0 { return Ok(()); }
-                    let of = [self.f, self.f, self.u, self.i][kind as usize];
+                    let of = [self.f, self.f, self.u, self.i, self.f][kind as usize];
                     let t = self.b.vec(of, 4);
-                    if kind > 1 { for p in &mut part { *p = self.b.op(Bitcast, of, &[*p]); } }
+                    // a layer of floats that stands for a picture of eight bits: that one would take nothing beyond 0 and 1
+                    if kind == 4 { let (zero, one) = (self.cf(0.0), self.cf(1.0)); for p in &mut part { *p = self.e(GNClamp, &[*p, zero, one]); } }
+                    if matches!(kind, 2 | 3) { for p in &mut part { *p = self.b.op(Bitcast, of, &[*p]); } }
                     let o = match self.colors[to as usize] { Some(o) => o, None => { let o = self.b.global(StorageClassOutput, t, &[&[DecorationLocation, to as u32]]); self.colors[to as usize] = Some(o); o } };
                     let v = self.b.op(CompositeConstruct, t, &part);
                     self.b.store(o, v);

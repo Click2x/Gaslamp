@@ -21,7 +21,7 @@ struct Info { density: f32, touch: [u16; 2], dead: [u8; 2], kind: u8, times: u8,
 #[repr(C)]
 struct State { buttons: u32, sticks: [u8; 4], pulls: [u8; 2], turn: [f32; 4], push: [f32; 3], spin: [f32; 3], touch: [u32; 6], there: u8, time: u64, more: [u8; 16], times: u8, room: [u8; 15] }
 
-const NAMES: [(&str, u32); 16] = [("l3", 2), ("r3", 4), ("options", 8), ("up", 0x10), ("right", 0x20), ("down", 0x40), ("left", 0x80), ("l2", 0x100), ("r2", 0x200), ("l1", 0x400), ("r1", 0x800),
+const NAMES: [(&str, u32); 21] = [("f4", 1 << 28), ("f5", 1 << 24), ("f6", 1 << 25), ("f7", 1 << 26), ("f8", 1 << 27), ("l3", 2), ("r3", 4), ("options", 8), ("up", 0x10), ("right", 0x20), ("down", 0x40), ("left", 0x80), ("l2", 0x100), ("r2", 0x200), ("l1", 0x400), ("r1", 0x800),
     ("triangle", 0x1000), ("circle", 0x2000), ("cross", 0x4000), ("square", 0x8000), ("touch", 0x10_0000)];
 /// Sticks pushed all the way: which of the four directions of movement, and where to.
 const STICKS: [(&str, usize, u8); 8] = [("goleft", 0, 0), ("goright", 0, 255), ("forward", 1, 0), ("backward", 1, 255), ("lookleft", 2, 0), ("lookright", 2, 255), ("lookup", 3, 0), ("lookdown", 3, 255)];
@@ -127,10 +127,12 @@ fn read() -> (u32, [u8; 4], [u8; 2]) {
     // both sticks pressed: our own menu, which then keeps everything for itself
     let menu = crate::launch::buttons(r.0);
     rest(menu || !front());
-    if menu { (0, [128; 4], [0; 2]) } else { r }
+    if menu { crate::dev::takes(&(0, [128; 4], [0; 2])); } // the free camera hangs still meanwhile
+    if menu || crate::dev::takes(&r) { (0, [128; 4], [0; 2]) } else { r }
 }
 fn hands() -> (u32, [u8; 4], [u8; 2]) {
     let (mut b, mut s) = planned(crate::ours::world().began.elapsed().as_secs_f32(), crate::video::shown());
+    if !plan().is_empty() { crate::dev::planned(b >> 24); b &= 0xff_ffff; }
     let mut p = [0u8; 2];
     let w = WINDOW.load(Ordering::Relaxed);
     let front = front();

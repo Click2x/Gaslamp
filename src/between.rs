@@ -9,7 +9,7 @@ use crate::pen::{Pen, V};
 pub struct Over { pub now: u32, pub layer: u32, pub out: u32, pub tint: u32 }
 /// Numbers for `halfway`. `flow` is what the upscaling writes: where a point was one picture ago, how far away it is.
 #[repr(C)]
-pub struct Halfway { pub now: u32, pub layer: u32, pub out: u32, pub before: u32, pub flow: u32, pub flow_before: u32, pub sampler: u32, pub size: [f32; 2], pub tint: u32 }
+pub struct Halfway { pub now: u32, pub layer: u32, pub out: u32, pub before: u32, pub flow: u32, pub flow_before: u32, pub sampler: u32, pub size: [f32; 2], pub tint: u32, pub around: u32 }
 
 /// The layer holds colour that is added, and in its fourth part how much of the scene still shows; the tint what each of the
 /// scene's colours is multiplied with.
@@ -42,9 +42,99 @@ fn cubic<'a>(p: &'a Pen, picture: V<'a>, sampler: V<'a>, at: V<'a>, size: V<'a>)
     all.unwrap().clamp(p.num(0.0), p.num(1.0))
 }
 
+/// How many points wide and high one field of the small map is.
+pub const FIELD: u32 = 32;
+/// Numbers for `fields`.
+#[repr(C)]
+pub struct Fields { pub flow: u32, pub out: u32, pub size: [f32; 2] }
+/// A small map of the motion: for each field how far neighbours in it move apart, in points, and whether there is something in it
+/// whose way is not known.
+pub fn fields() -> Vec<u32> {
+    let pen = Pen::new(false);
+    { let p = &pen;
+    let (flow, out, size) = (p.given(0), p.given(1), p.given_many(2, 2));
+    let (none, last) = (p.all(&[p.whole(0), p.whole(0)]), (size - 1.0).to_whole());
+    let (zero, one) = (p.num(0.0), p.num(1.0));
+    let corner = p.spot().to_num() * FIELD as f32;
+    let all: Vec<V> = (0..81).map(|k| p.fetch(flow, (corner + p.two((k % 9) as f32 * 4.0 + 1.0, (k / 9) as f32 * 4.0 + 1.0)).to_whole().max(none).min(last))).collect();
+    // and more roughly in the fields around as well: `around` asks only every third field for what goes far
+    let wide: Vec<V> = (0..81).map(|k| p.fetch(flow, (corner + p.two((k % 9) as f32 * 12.0 - 32.0, (k / 9) as f32 * 12.0 - 32.0)).to_whole().max(none).min(last))).collect();
+    let (mut jump, mut far, mut lost, mut most) = (zero, zero, zero, zero);
+    fn apart<'a>(size: V<'a>, a: V<'a>, b: V<'a>) -> V<'a> { ((a.at(0) - b.at(0)) * size.at(0)).abs().max(((a.at(1) - b.at(1)) * size.at(1)).abs()) }
+    for k in 0..81 {
+        for o in [1, 9] { if if o == 1 { k % 9 < 8 } else { k < 72 } {
+            jump = jump.max(apart(size, all[k], all[k + o]));
+            far = far.max(apart(size, wide[k], wide[k + o]));
+        } }
+        most = most.max(apart(size, wide[k], p.two(0.0, 0.0)));
+        lost = lost + p.num(1.5).less(wide[k].at(3)).choose(one, zero);
+    }
+    p.write(out, p.spot(), p.all(&[jump, p.num(8.5).less(lost).choose(one, zero), far, most])); }
+    pen.done()
+}
+/// Numbers for `around`: the small map, where its answer goes, both motions, their size and the map's.
+#[repr(C)]
+pub struct Around { pub fields: u32, pub out: u32, pub flow: u32, pub flow_before: u32, pub size: [f32; 2], pub many: [f32; 2], pub sampler: u32 }
+/// For each field: whether things that move apart may meet in it, whether something near has a way nobody knows, and whether the
+/// last picture is to stay as a whole.
+pub fn around() -> Vec<u32> {
+    let pen = Pen::new(false);
+    { let p = &pen;
+    let (fields, out, size, many) = (p.given(0), p.given(1), p.given_many(4, 2), p.given_many(6, 2));
+    let (none, last, end) = (p.all(&[p.whole(0), p.whole(0)]), (many - 1.0).to_whole(), (size - 1.0).to_whole());
+    let (zero, one, half) = (p.num(0.0), p.num(1.0), p.num(0.5));
+    let me = p.spot().to_num();
+    let (mut busy, mut lost) = (zero, zero);
+    // in a fast turn the first look goes half the ground's way, and what it meets there must be of one kind too
+    let most = p.fetch(fields, p.spot().to_whole()).at(3);
+    let close = (-7i32..=7).flat_map(|y| (-7i32..=7).map(move |x| (x, y)));
+    let far = (-7i32..=7).flat_map(|y| (-7i32..=7).map(move |x| (3 * x, 3 * y)));
+    for (k, (x, y)) in close.chain(far).enumerate() {
+        let f = p.fetch(fields, (me + p.two(x as f32, y as f32)).to_whole().max(none).min(last));
+        // a thing halfway on its way is at most half of it from where it was; what is around it is looked at too
+        let away = ((x.abs().max(y.abs()) - 1) * FIELD as i32) as f32;
+        let jump = if k < 225 { f.at(0) } else { f.at(2) };
+        let meets = p.num(1.5).less(jump).and(p.num(away).less(jump.max(most) * 0.6 + 64.0));
+        busy = meets.choose(one, busy);
+    }
+    // far enough for a whole attacker, and without gaps: each look mixes four fields
+    for k in 0..29 * 29 {
+        let at = (me + p.two((k % 29 * 2 - 28) as f32, (k / 29 * 2 - 28) as f32)) / many;
+        lost = lost.max(p.sample(fields, p.given(8), at).at(1));
+    }
+    let lost = p.num(0.1).less(lost).choose(one, zero);
+    // in a fast turn the border of such a place would be a seam across the picture: then all of it is shown as it is
+    let lost = p.either(p.num(12.0).less(most).and(lost.less(half)), || {
+        let mut any = zero;
+        // each look mixes four fields: 81 by 34 leave none out up to 5184 points by 2176
+        for k in 0..81 * 34 { any = any.max(p.sample(fields, p.given(8), p.two(((k % 81) as f32 + 0.5) / 81.0, ((k / 81) as f32 + 0.5) / 34.0)).at(1)); }
+        p.num(0.1).less(any).choose(one, zero)
+    }, || lost, 1);
+    // the camera went through a board: for one picture it fills the view, a hand from the eye. Nothing sensible lies between that and
+    // the next, so the last picture stays. Looked for at a few places; the hunter, who may be that close, does not count
+    let (mut close, mut wide, mut fast, mut slow) = (zero, zero, zero, zero);
+    for k in 0..2 { for x in 0..5 { for y in 0..4 {
+        let m = p.fetch(p.given(2 + k), (p.two((x as f32 + 0.5) / 5.0, (y as f32 + 0.5) / 4.0) * size).floor().to_whole().max(none).min(end));
+        close = close + m.at(3).less(half).and(zero.less(m.at(2))).and(m.at(2).less(p.num(0.4))).choose(one, zero);
+        // and a jump that `jumped` does not see, because it knows no distances: many places move by more than a quarter of the picture
+        if k == 0 {
+            let goes = m.at(0).abs().max(m.at(1).abs());
+            wide = wide + p.num(0.25).less(goes).choose(one, zero);
+            fast = fast + p.num(0.035).less(goes).choose(one, zero);
+            slow = slow + goes.less(p.num(0.0175)).choose(one, zero);
+        }
+    } } }
+    let stays = p.num(7.5).less(wide).choose(one, p.num(1.5).less(close).choose(one, zero));
+    // the camera swings round something near: much of the picture stands, much of it races past behind. What comes into sight there is in
+    // neither picture halfway, and would be torn: then the new one is shown as it is
+    let lost = lost.max(p.num(4.5).less(fast.min(slow)).choose(one, zero));
+    p.write(out, p.spot(), p.all(&[busy, lost, stays, zero])); }
+    pen.done()
+}
+
 /// Numbers for `steady`: the motion as the upscaling chose it, where the steadied one goes, and the size.
 #[repr(C)]
-pub struct Steady { pub flow: u32, pub out: u32, pub size: [f32; 2] }
+pub struct Steady { pub flow: u32, pub out: u32, pub size: [f32; 2], pub around: u32 }
 /// On the hunter each point chose for itself whether it goes with the camera or stays, and single points chose wrongly: flecks. Here they
 /// go with most of those around them on the same thing. Only for the picture in between; the upscaling keeps its own choice.
 pub fn steady() -> Vec<u32> {
@@ -53,33 +143,39 @@ pub fn steady() -> Vec<u32> {
     let (flow, out, size) = (p.given(0), p.given(1), p.given_many(2, 2));
     let me = p.spot();
     let at = me.to_whole();
-    let (zero, one, half) = (p.num(0.0), p.num(1.0), p.num(0.5));
+    let (zero, half) = (p.num(0.0), p.num(0.5));
+    let field = p.fetch(p.given(4), (me.to_num() / FIELD as f32).floor().to_whole());
     let (none, last) = (p.all(&[p.whole(0), p.whole(0)]), (size - 1.0).to_whole());
     let step = size.at(1) / 2160.0;
     let own = p.fetch(flow, at);
     fn way<'a>(p: &'a Pen, m: V<'a>) -> V<'a> { p.all(&[m.at(0), m.at(1)]) }
-    // two rings around it; who is not on the same thing, or stands much nearer or farther, has no voice
-    let mut all = vec![(way(p, own), one)];
-    for (ring, r) in [90.0f32, 45.0].into_iter().enumerate() { for k in 0..6 {
+    // where all goes the same way there is nothing to vote about
+    let to = p.either(half.less(field.at(0)), || {
+    // three rings around it; who is not on the same thing, or stands much nearer or farther, has no voice
+    // who is sure of its motion has more of a voice; the smallest ring is for what is thin, a weapon or an arm
+    fn sure<'a>(m: V<'a>) -> V<'a> { let k = m.at(3); k.p.num(1.5).less(k).choose(k.p.num(0.1), (k - 0.6) * 2.5 + 0.1) }
+    let mut all = vec![(way(p, own), sure(own))];
+    for (ring, r) in [90.0f32, 45.0, 16.0].into_iter().enumerate() { for k in 0..6 {
         let a = (k as f32 + ring as f32 * 0.4) * std::f32::consts::FRAC_PI_3;
         let m = p.fetch(flow, (me.to_num() + p.two(r * a.cos(), r * a.sin()) * step).to_whole().max(none).min(last));
         let same = half.less(m.at(3)).and((m.at(2) - own.at(2)).abs().less(own.at(2) * 0.25));
-        all.push((way(p, m), same.choose(one, zero)));
+        all.push((way(p, m), same.choose(sure(m), zero)));
     } }
     fn like<'a>(a: V<'a>, b: V<'a>, size: V<'a>) -> V<'a> { let d = (a - b) * size; d.dot(d).sqrt().less(size.at(1) / 2160.0 * 24.0) }
-    // itself and the outer ring stand for election
+    // itself, the outer and the smallest ring stand for election
     let mut best: Option<(V, V)> = None;
-    let mut mine = one;
-    for &(a, counts) in &all[..7] {
+    let mut mine = zero;
+    for &(a, counts) in all[..7].iter().chain(&all[13..]) {
         let mut votes = zero;
         for &(b, voice) in &all { votes = votes + like(a, b, size).choose(voice, zero); }
-        let votes = votes * counts;
+        let votes = zero.less(counts).choose(votes, zero);
         best = Some(match best { None => { mine = votes; (votes, a) }, Some((v, w)) => { let more = v.less(votes); (more.choose(votes, v), more.choose(a, w)) } });
     }
     let (votes, won) = best.unwrap();
     let (mut sum, mut n) = (p.two(0.0, 0.0), zero);
     for &(a, voice) in &all { let k = like(a, won, size).choose(voice, zero); sum = sum + a * k; n = n + k; }
-    let to = half.less(own.at(3)).and((mine + 1.0).less(votes)).choose(sum / n.max(one), way(p, own));
+    half.less(own.at(3)).and((mine * 1.1).less(votes)).choose(sum / n.max(p.num(0.01)), way(p, own))
+    }, || way(p, own), 2);
     p.write(out, me, p.all(&[to.at(0), to.at(1), own.at(2), own.at(3)])); }
     pen.done()
 }
@@ -99,13 +195,24 @@ pub fn halfway() -> Vec<u32> {
     fn way<'a>(p: &'a Pen, m: V<'a>) -> V<'a> { p.all(&[m.at(0), m.at(1)]) }
     // which point of the new picture passes here halfway? Motions from around are tried; of those that lead here the nearest thing wins
     let step = size.at(1) / 2160.0;
-    let mut best: Option<(V, V)> = None; // how bad, and the motion found
+    let half = p.num(0.5);
+    let field = p.fetch(p.given(10), (me.to_num() / FIELD as f32).floor().to_whole());
+    // around something whose way is not known the new picture is shown as it is: one weapon in one piece, half a step early, instead of shreds
+    let scene = p.either(half.less(field.at(1).max(field.at(2))), || half.less(field.at(2)).choose(three(p, p.fetch(before, me.to_whole())), three(p, p.fetch(now, me.to_whole()))), || {
     // in a fast turn what stands before the ground is as far off as the ground moves: so also half of its way there and back
     let ground = way(p, motion(p, flow, place, size, none, last)) * 0.5;
-    let near = [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (28.0, 28.0), (-28.0, 28.0), (28.0, -28.0), (-28.0, -28.0), (64.0, 0.0), (-64.0, 0.0)];
-    for from in near.map(|(x, y)| place + p.two(x, y) * step / size).into_iter().chain([place + ground, place - ground]) {
+    let near = [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (28.0, 28.0), (-28.0, 28.0), (28.0, -28.0), (-28.0, -28.0), (64.0, 0.0), (-64.0, 0.0), (0.0, 64.0), (0.0, -64.0)];
+    // a weapon in full swing goes 300 points and more from one picture to the next: it is looked for farther out as well
+    let far = [(140.0, 0.0), (-140.0, 0.0), (0.0, 140.0), (0.0, -140.0), (99.0, 99.0), (-99.0, 99.0), (99.0, -99.0), (-99.0, -99.0)];
+    let tries = near.into_iter().enumerate().map(|(k, x)| (x, if k == 0 { 2 } else { 1 })).chain(far.map(|x| (x, 1))).map(|((x, y), n)| (place + p.two(x, y) * step / size, n)).chain([(place + ground, 2), (place - ground, 2)]);
+    let tries: Vec<(V, i32)> = tries.collect();
+    // where all goes the same way the first try is right
+    fn look<'a>(p: &'a Pen, tries: &[(V<'a>, i32)], flow: V<'a>, place: V<'a>, size: V<'a>, none: V<'a>, last: V<'a>) -> V<'a> {
+    let (zero, one) = (p.num(0.0), p.num(1.0));
+    let mut best: Option<(V, V)> = None; // how bad, and the motion found
+    for &(from, times) in tries {
         let mut m = motion(p, flow, from, size, none, last);
-        for _ in 0..3 { m = motion(p, flow, place - way(p, m) * 0.5, size, none, last); }
+        for _ in 0..times { m = motion(p, flow, place - way(p, m) * 0.5, size, none, last); }
         let from = place - way(p, m) * 0.5;
         let m = motion(p, flow, from, size, none, last);
         let miss = (from + way(p, m) * 0.5 - place) * size;
@@ -115,6 +222,10 @@ pub fn halfway() -> Vec<u32> {
         best = Some(match best { None => (bad, m), Some((b, w)) => { let better = bad.less(b); (better.choose(bad, b), better.choose(m, w)) } });
     }
     let (bad, m) = best.unwrap();
+    p.all(&[m.at(0), m.at(1), m.at(2), bad])
+    }
+    let m = p.either(half.less(field.at(0)), || look(p, &tries, flow, place, size, none, last), || look(p, &tries[..1], flow, place, size, none, last), 4);
+    let bad = m.at(3);
     let (at_now, at_old) = (place - way(p, m) * 0.5, place + way(p, m) * 0.5);
     let new = cubic(p, now, linear, at_now, size);
     let old = cubic(p, before, linear, at_old, size);
@@ -125,10 +236,15 @@ pub fn halfway() -> Vec<u32> {
     let off = (new - old).abs();
     let off = off.at(0).max(off.at(1)).max(off.at(2));
     // where both differ much the motion is not to be trusted: one picture alone gives no double lines
-    let trust = (one - (off - 0.08) * 6.0).clamp(zero, one);
+    // How much is much depends on how bright it is there: in fog a weapon that swings differs little from what is behind it, and with one
+    // limit for all it stood there twice, half to be seen through
+    let bright = new.at(0).max(new.at(1)).max(new.at(2)).max(old.at(0).max(old.at(1)).max(old.at(2)));
+    let limit = bright * 0.04 + 0.01;
+    let trust = (p.num(2.0) - off / limit).clamp(zero, one);
     let mixed = new.mix(old, seen.choose(trust * 0.5, zero));
     // what leaves the picture is beyond the edge of the new one already: there is nothing but its last row, pulled out into streaks
     let mixed = inside(p, at_now).choose(mixed, inside(p, at_old).choose(old, new));
+    p.either(p.num(3.0).less(bad), || {
     // nothing of the new picture leads here: it was only to be seen in the old one, and goes on as it went
     let w = motion(p, flow_before, place, size, none, last);
     let w = motion(p, flow_before, place + way(p, w) * 0.5, size, none, last);
@@ -136,18 +252,13 @@ pub fn halfway() -> Vec<u32> {
     fn most<'a>(m: V<'a>) -> V<'a> { m.at(0).abs().max(m.at(1).abs()) }
     let w = p.num(0.15).less(most(w)).and(most(ground).less(p.num(0.075))).choose(ground * 2.0, way(p, w));
     let gone = cubic(p, before, linear, place + w * 0.5, size);
-    let scene = p.num(3.0).less(bad).choose(gone, mixed);
-    // the camera went through a board: for one picture it fills the view, a hand from the eye. Nothing sensible lies between that and
-    // the next, so the last picture stays. Looked for at a few places; the hunter, who may be that close, does not count
-    let (mut close, mut wide) = (zero, zero);
-    for (k, f) in [flow, flow_before].into_iter().enumerate() { for x in 0..5 { for y in 0..4 {
-        let m = motion(p, f, p.two((x as f32 + 0.5) / 5.0, (y as f32 + 0.5) / 4.0), size, none, last);
-        close = close + m.at(3).less(p.num(0.5)).and(zero.less(m.at(2))).and(m.at(2).less(p.num(0.4))).choose(one, zero);
-        // and a jump that `jumped` does not see, because it knows no distances: many places move by more than a quarter of the picture
-        if k == 0 { wide = wide + p.num(0.25).less(most(m)).choose(one, zero); }
-    } } }
-    let stays = three(p, p.fetch(before, me.to_whole()));
-    let scene = p.num(7.5).less(wide).choose(stays, p.num(1.5).less(close).choose(stays, scene));
+    // a thing that moves by itself and still is there was found above: what is left of it here is a scrap in a wrong place
+    let gone = half.less(motion(p, flow_before, place + w * 0.5, size, none, last).at(3)).choose(three(p, p.fetch(now, me.to_whole())), gone);
+    // light that hangs there before and after, a flame above all, was there in between too
+    let lit = three(p, p.fetch(before, me.to_whole())).min(three(p, p.fetch(now, me.to_whole())));
+    gone.max(lit)
+    }, || mixed, 3)
+    }, 3);
     p.write(out, me, p.all(&[lay(p, scene, layer, p.given(9), me.to_whole()), one]));
     }
     pen.done()
@@ -167,23 +278,25 @@ pub fn jumped(t: &[f32]) -> bool {
 
 /// How a draw's colour goes onto the layer, in Vulkan's numbers.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Mix { /** what its own colour is multiplied with */ pub own: u32, /** what is there */ pub there: u32, /** and the part of the scene that shows */ pub shows: u32, /** it only multiplies what is there: the same goes onto the tint */ pub tints: bool }
+pub struct Mix { /** what its own colour is multiplied with */ pub own: u32, /** what is there */ pub there: u32, /** and the part of the scene that shows */ pub shows: u32, /** its colour is taken away and not added */ pub minus: bool, /** what its colour is multiplied with on the tint */ pub on_tint: u32, /** it only multiplies what is there: the same goes onto the tint */ pub tints: bool }
 /// Nothing when the scene below would have to be known for it. `b` is the title's word for mixing.
 pub fn blend(b: u32) -> Option<Mix> {
     use crate::vk::*;
-    let plain = |own, there| Some(Mix { own, there, shows: there, tints: false });
+    let plain = |own, there| Some(Mix { own, there, shows: there, minus: b >> 30 & 1 == 1 && b >> 5 & 7 == 4, on_tint: BLEND_FACTOR_ZERO, tints: false });
     if b >> 30 & 1 == 0 { return plain(BLEND_FACTOR_ONE, BLEND_FACTOR_ZERO); }
-    if b >> 5 & 7 != 0 { return None; }
+    if !matches!(b >> 5 & 7, 0 | 4) { return None; }
     // own colour times what is there, or nothing of its own but its colour as the measure of what stays
-    let tint = |own, there| Some(Mix { own, there, shows: BLEND_FACTOR_ONE, tints: true });
-    match (b & 31, b >> 8 & 31) {
+    let tint = |own, there| Some(Mix { own, there, shows: BLEND_FACTOR_ONE, minus: false, on_tint: own, tints: true });
+    if b >> 5 & 7 == 0 { match (b & 31, b >> 8 & 31) {
+        // brighter, but never over white: the scene is multiplied with what is left to white. The title draws it when the hunter is hit
+        (9, 1) => return Some(Mix { own: BLEND_FACTOR_ONE, there: BLEND_FACTOR_ONE_MINUS_SRC_COLOR, shows: BLEND_FACTOR_ONE, minus: false, on_tint: BLEND_FACTOR_ZERO, tints: true }),
         (8, 0) => return tint(BLEND_FACTOR_DST_COLOR, BLEND_FACTOR_ZERO),
         (8, 1) => return tint(BLEND_FACTOR_DST_COLOR, BLEND_FACTOR_ONE),
         (8, 5) => return tint(BLEND_FACTOR_DST_COLOR, BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
         (0, 2) => return tint(BLEND_FACTOR_ZERO, BLEND_FACTOR_SRC_COLOR),
         (0, 3) => return tint(BLEND_FACTOR_ZERO, BLEND_FACTOR_ONE_MINUS_SRC_COLOR),
         _ => {}
-    }
+    } }
     let own = match b & 31 { 0 => BLEND_FACTOR_ZERO, 1 => BLEND_FACTOR_ONE, 4 => BLEND_FACTOR_SRC_ALPHA, 5 => BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, _ => return None };
     let there = match b >> 8 & 31 { 0 => BLEND_FACTOR_ZERO, 1 => BLEND_FACTOR_ONE, 5 => BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, _ => return None };
     plain(own, there)
@@ -193,19 +306,19 @@ pub fn blend(b: u32) -> Option<Mix> {
 mod tests {
     use super::*;
     #[test]
-    fn programs() { for (n, w) in [("over", over()), ("halfway", halfway()), ("steady", steady())] { std::fs::write(format!("{}/target/between-{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); } }
+    fn programs() { for (n, w) in [("over", over()), ("halfway", halfway()), ("steady", steady()), ("fields", fields()), ("around", around())] { std::fs::write(format!("{}/target/between-{n}.spv", env!("CARGO_MANIFEST_DIR")), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); } }
     #[test]
     fn a_layer_gives_what_drawing_on_the_scene_gives() {
         use crate::vk::*;
         // the title's two ways, one after the other, on the scene itself and on the layer
         let part = |f: u32, c: f32, a: f32, there: f32| match f { BLEND_FACTOR_ZERO => 0.0, BLEND_FACTOR_ONE => 1.0, BLEND_FACTOR_SRC_ALPHA => a, BLEND_FACTOR_ONE_MINUS_SRC_ALPHA => 1.0 - a, BLEND_FACTOR_DST_COLOR => there, BLEND_FACTOR_SRC_COLOR => c, BLEND_FACTOR_ONE_MINUS_SRC_COLOR => 1.0 - c, _ => panic!() };
-        let mix = |m: Mix, there: f32, c: f32, a: f32| c * part(m.own, c, a, there) + there * part(m.there, c, a, there);
+        let mix = |m: Mix, there: f32, c: f32, a: f32| (if m.minus { -c } else { c }) * part(m.own, c, a, there) + there * part(m.there, c, a, there);
         let (mut scene, mut layer, mut shows, mut tint) = (0.6f32, 0.0f32, 1.0f32, 1.0f32);
         let below = scene;
-        for (b, c, a) in [(0x4000_0508u32, 0.3, 0.6), (0x4000_0504, 0.9, 0.3), (0x4000_0104, 0.2, 0.5), (0x4000_0508, 0.2, 0.7), (0x4000_0504, 0.1, 0.8), (0x4000_0200, 0.8, 0.1), (0x4000_0300, 0.3, 0.1), (0x4000_0504, 1.0, 0.25)] {
+        for (b, c, a) in [(0x4000_0508u32, 0.3, 0.6), (0x4000_0504, 0.9, 0.3), (0x4000_0104, 0.2, 0.5), (0x4000_0508, 0.2, 0.7), (0x4000_0504, 0.1, 0.8), (0x4000_0200, 0.8, 0.1), (0x4000_0300, 0.3, 0.1), (0x4000_0109, 0.3, 0.9), (0x4000_0184, 0.2, 0.5), (0x4000_0504, 1.0, 0.25)] {
             let m = blend(b).unwrap();
             (scene, layer, shows) = (mix(m, scene, c, a), mix(m, layer, c, a), shows * part(m.shows, c, a, shows));
-            if m.tints { tint = mix(m, tint, c, a); }
+            if m.tints { tint = mix(Mix { own: m.on_tint, ..m }, tint, c, a); }
         }
         assert!((below * tint * shows + layer - scene).abs() < 1e-6 && tint < 0.5 && shows > 0.0);
         // without mixing, nothing of the scene shows any more
