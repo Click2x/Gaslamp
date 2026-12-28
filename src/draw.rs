@@ -660,7 +660,18 @@ impl State {
         let (age, some) = if plenty { (900, 64) } else { (age, usize::MAX) };
         let old: Vec<usize> = (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; x.at > OURS && x.image != 0 && !x.drawn && !x.targeted && x.beside == 0 && x.used.max(if x.looked == u64::MAX { 0 } else { x.looked }) + age < self.frame }).take(some).collect();
         for p in old { self.replaced(p); count("pictures given back unused"); }
+        for p in self.left_behind() { count("screens left behind given back"); crate::gpu::add("MB of screens left behind given back", self.pics[p].memory.1 >> 20); self.replaced(p); }
         Ok(())
+    }
+    /// The title draws into one set of screens for as long as a place stays, and on arrival it sometimes takes new ones elsewhere in
+    /// its memory. The old ones with more points than the title's can neither be laid aside nor are they ever drawn over: some 210 MB
+    /// lay there until the end. One goes when it was not touched for 20 seconds and a newer one just like it is in use now. While
+    /// nothing is drawn but a menu, none like it is in use, and all stay.
+    fn left_behind(&self) -> Vec<usize> {
+        let like = |x: &Pic| (x.width, x.height, x.depth, x.layers, x.levels, x.format, x.big);
+        let live = |x: &Pic| x.at > OURS && x.image != 0 && x.big > 0 && (x.drawn || x.targeted);
+        let in_use: Vec<_> = self.pics.iter().filter(|x| live(x) && x.used + 2 >= self.frame).map(|x| (like(x), x.at)).collect();
+        (0..self.pics.len()).filter(|k| { let x = &self.pics[*k]; live(x) && x.used + 600 < self.frame && !self.on_screen(*k) && in_use.iter().any(|u| u.0 == like(x) && u.1 != x.at) }).collect()
     }
     /// For BB_ROOMS: what takes the card's memory.
     fn rooms(&self) {
@@ -1606,6 +1617,7 @@ impl State {
         };
         if let Some(c) = color {
             self.clear(p, c); count("pictures cleared");
+            self.pics[p].used = self.frame;
             // the title often wipes a surface and only reads it in the next picture: ours is as good as its memory, until that is written again.
             // Without this the wipe had to be written there first, waited for, and read back: 20 ms
             if self.pics[p].targeted { self.pics[p].drawn = true; count("wiped surfaces kept"); }
@@ -1734,6 +1746,8 @@ impl State {
         let q = match self.find(to, |q| (q.pitch, q.depth, q.layers, q.levels) == (pitch, d, layers, levels) && alike(q.format)) { Some(q) => q, None => self.new_pic(to, w, h, d, layers, levels, form, order, pitch, bytes, big)? };
         let q = if self.pics[q].big != big { self.sized(q, big)? } else { q };
         self.across(p, q, (w.min(self.pics[q].width), h.min(self.pics[q].height)))?;
+        // some are only ever copied into, once in each picture: that is use as well, or they would be given back and made again
+        for k in [p, q] { self.pics[k].used = self.frame; }
         count("pictures copied");
         Ok(true)
     }

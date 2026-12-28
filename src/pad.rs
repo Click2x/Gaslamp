@@ -3,7 +3,7 @@
 //! set times for runs that nobody plays, e.g. BB_KEYS="5:options 8:cross 9.5:down"; with a p before it the number counts shown pictures: "p450:down".
 //! "NAME#2+30:up" is 30 pictures after the second time a file with NAME in its name was opened, "p800/22<NAME:cross" is every 22
 //! pictures from 800 on until such a file is opened. "NAME+40:forward*20" holds it for 20 pictures; without a number it is 5. Files are the surest clock: loading takes longer one time than another.
-use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock}};
+use std::{collections::HashMap, sync::{atomic::{AtomicU32, AtomicU64, Ordering}, Mutex, OnceLock}, time::{Duration, Instant}};
 
 #[link(name = "xinput1_4", kind = "raw-dylib")]
 extern "system" { fn XInputGetState(n: u32, out: *mut XState) -> u32; fn XInputSetState(n: u32, v: *const [u16; 2]) -> u32; }
@@ -101,22 +101,55 @@ fn rested(s: [u8; 4]) -> [u8; 4] {
     let ([a, b], [c, d]) = (stick(far(s[0]), -far(s[1]), 0.08), stick(far(s[2]), -far(s[3]), 0.08));
     [a, b, c, d]
 }
-/// The first controller of the four Windows knows. Asking for one that is not there takes long, so that is done once a second.
-static SLOT: Mutex<Option<(Option<u32>, std::time::Instant)>> = Mutex::new(None);
+/// The first controller of the four Windows knows, asked by a thread of its own: the title reads it with its first thread, and when
+/// Windows once did not answer, the whole game would have stood still. So the title only takes what was heard last; what is older than
+/// a quarter of a second counts as let go.
+type Heard = Option<(crate::sony::Hands, Instant)>;
+static NOW: Mutex<Heard> = Mutex::new(None);
+/// When the title last wanted to know, in milliseconds of `BEGAN`: while another window is in front nobody asks.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+static BEGAN: OnceLock<Instant> = OnceLock::new();
+/// How it is to shake, and how often that was changed.
+static SHAKE: Mutex<([u16; 2], u32)> = Mutex::new(([0; 2], 0));
+static SHAKEN: AtomicU32 = AtomicU32::new(0);
+fn fresh(h: Heard, now: Instant) -> Option<crate::sony::Hands> { h.filter(|h| now.saturating_duration_since(h.1).as_millis() < 250).map(|h| h.0) }
 fn xbox() -> Option<crate::sony::Hands> {
-    let mut at = SLOT.lock().unwrap();
-    let mut x = XState::default();
-    let mut ask = |n: u32| unsafe { XInputGetState(n, &mut x) } == 0;
-    let there = match *at { Some((Some(n), _)) if ask(n) => true, Some((None, t)) if t.elapsed().as_secs() < 1 => false, _ => { let n = (0..4).find(|n| ask(*n)); *at = Some((n, std::time::Instant::now())); n.is_some() } };
-    if !there { return None; }
+    let began = BEGAN.get_or_init(|| { std::thread::spawn(listen); Instant::now() });
+    WANTED.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    fresh(*NOW.lock().unwrap(), Instant::now())
+}
+fn listen() {
+    let (mut at, mut shaken) = (None, 0);
+    loop {
+        let wish = *SHAKE.lock().unwrap();
+        if wish.1 != shaken { shaken = wish.1; if let Some(n) = at { unsafe { XInputSetState(n, &wish.0) }; } SHAKEN.store(shaken, Ordering::Release); }
+        let wanted = BEGAN.get().is_some_and(|b| b.elapsed().as_millis() as u64 <= WANTED.load(Ordering::Relaxed) + 500);
+        if !wanted { std::thread::sleep(Duration::from_millis(20)); continue; }
+        let began = Instant::now();
+        let ask = |n: u32| { let mut x = XState::default(); (unsafe { XInputGetState(n, &mut x) } == 0).then_some((n, x)) };
+        let got = at.and_then(ask).or_else(|| (0..4).find_map(ask));
+        let took = began.elapsed().as_millis();
+        if took > 100 { println!("NOTE  Windows took {took} ms to answer for the controller"); }
+        at = got.as_ref().map(|g| g.0);
+        *NOW.lock().unwrap() = got.map(|g| (hands_of(&g.1), Instant::now()));
+        // asking for one that is not there takes long, so that is done once a second; a wish to shake then waits for nobody
+        for _ in 0..if at.is_some() { 1 } else { 250 } { std::thread::sleep(Duration::from_millis(if at.is_some() { 2 } else { 4 })); if at.is_none() && SHAKE.lock().unwrap().1 != shaken { break; } }
+    }
+}
+fn hands_of(x: &XState) -> crate::sony::Hands {
     let mut b = 0;
     for (from, to) in [(1, 0x10), (2, 0x40), (4, 0x80), (8, 0x20), (0x10, 8), (0x20, 0x10_0000), (0x40, 2), (0x80, 4), (0x100, 0x400), (0x200, 0x800), (0x1000, 0x4000), (0x2000, 0x2000), (0x4000, 0x8000), (0x8000, 0x1000)] { if x.buttons & from != 0 { b |= to } }
     let ([lx, ly], [rx, ry]) = (stick(x.lx, x.ly, 0.24), stick(x.rx, x.ry, 0.265));
-    Some((b, [lx, ly, rx, ry], [x.l2, x.r2]))
+    (b, [lx, ly, rx, ry], [x.l2, x.r2])
 }
-/// Stops the shaking, at the end.
-pub fn still() { shake_all([0, 0]); }
-fn shake_all(v: [u16; 2]) { if let Ok(s) = SLOT.lock() { if let Some((Some(n), _)) = *s { unsafe { XInputSetState(n, &v) }; } } }
+/// Stops the shaking, at the end: waits until it is done, but not for long.
+pub fn still() {
+    shake_all([0, 0]);
+    if BEGAN.get().is_none() { return; }
+    let n = SHAKE.lock().unwrap().1;
+    for _ in 0..50 { if SHAKEN.load(Ordering::Acquire) == n { return; } std::thread::sleep(Duration::from_millis(2)); }
+}
+fn shake_all(v: [u16; 2]) { let mut s = SHAKE.lock().unwrap(); *s = (v, s.1.wrapping_add(1)); }
 
 /// What the title last asked for, and whether that rests: while another window is in front or our menu is open nothing shakes.
 static ASKED: Mutex<([u16; 2], bool)> = Mutex::new(([0; 2], false));
@@ -183,6 +216,11 @@ mod tests {
         let (mut b, mut s, mut p) = (1, [128, 0, 128, 128], [0, 9]);
         add(&mut b, &mut s, &mut p, (2, [255, 100, 128, 130], [7, 3]));
         assert_eq!((b, s, p), (3, [255, 0, 128, 130], [7, 9]));
+    }
+    #[test]
+    fn what_was_heard_long_ago_is_let_go() {
+        let (h, t) = ((0x4000, [128; 4], [0, 0]), Instant::now());
+        assert_eq!((fresh(Some((h, t)), t + Duration::from_millis(100)), fresh(Some((h, t)), t + Duration::from_millis(300)), fresh(None, t)), (Some(h), None, None));
     }
     #[test]
     fn a_plan_of_buttons() {
