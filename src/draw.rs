@@ -214,7 +214,7 @@ pub struct State {
     /// lies there need not wait for them
     brought: Vec<(u64, u64, Brings)>,
     /// where textures are put in rows
-    in_rows: Vec<u8>,
+    in_rows: Vec<u8>, /** the most of our own numbers one stretch of work had */ fullest: u64,
     pending: Waiting, /** and what the picture before writes, while the card is still at it */ pending_old: Waiting, signs_old: HashMap<u64, u32>, /** what small copies of the card bring, by pages of 4 KB: place, words, picture. While the card has not done them yet, memory does not show it */ told: HashMap<u64, Vec<(u64, Arc<[u32]>, u64)>>, /** for BB_LATE: place, how much, the line of this file, picture */ wrote_by: Vec<(u64, u64, u32, u64)>, looked: Vec<(u64, u64, u64, u64)>, /** what the line that is being written writes, and which one that is */ fresh: (Waiting, u64),
     /// BB_RACE=1, a test: what the card reads straight from the title's memory, and a sum of it as it was: of this picture and of the one before
     reads: HashMap<(u64, u64, u64), u64>,
@@ -516,7 +516,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { brought: vec![], in_rows: vec![], late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { brought: vec![], in_rows: vec![], fullest: 0, late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -704,7 +704,8 @@ impl State {
     /// Not only when nothing is open: a fill put off, or the window's picture, may have begun the new stretch already. Then the
     /// tables of the last picture would be used for this one.
     fn next(&mut self) -> Res<()> {
-        if self.g.full() { count("waits: our own numbers fill their room"); self.finish()?; }
+        if self.g.full() { count(if self.g.used_near > self.g.used / 16 { "waits: our own numbers fill their room" } else { "waits: what goes to the card fills its room" }); self.finish()?; }
+        if self.g.used_near > self.fullest { self.fullest = self.g.used_near; crate::gpu::most("KB of our own numbers at most", self.fullest >> 10); }
         if !self.g.open { self.g.used = 0; self.g.used_near = 0; self.copies.clear(); }
         else if self.waited && !self.copies.is_empty() { count("tables of the last picture, not to be used again"); self.copies.clear(); }
         self.waited = false;
@@ -747,7 +748,7 @@ impl State {
         if self.busy(a, n) { return None; }
         if let Some((p, _)) = had { self.copies.insert((a, n), (p, self.wrote)); return Some(p); }
         let from = self.part(a, n)?;
-        let p = self.g.room_near(n + 32)?;
+        let p = self.g.room_table(n + 32)?;
         unsafe { let to = (self.g.near.seen + p) as *mut u8; std::ptr::copy_nonoverlapping(from.as_ptr(), to, n as usize); std::ptr::write_bytes(to.add(n as usize), 0, 32); }
         count("buffers copied to the card"); if n > 4096 { count("of these larger than 4 KB"); }
         self.copies.insert((a, n), (p as u32, self.wrote)); Some(p as u32)
@@ -764,7 +765,7 @@ impl State {
     fn carried(&mut self, a: u64, n: u64) -> Res<Option<u32>> {
         if (a | n) & 3 != 0 { return Ok(None); }
         let Some(from) = self.there(a, n) else { return Ok(None) };
-        let Some(p) = self.g.room_near(n + 32) else { return Ok(None) };
+        let Some(p) = self.g.room_table(n + 32) else { return Ok(None) };
         self.close(); self.g.begin()?;
         unsafe { std::ptr::write_bytes((self.g.near.seen + p + n) as *mut u8, 0, 32); }
         self.g.barrier();
@@ -814,6 +815,7 @@ impl State {
             if !new.is_empty() {
                 self.read(a, place, n);
                 self.close(); self.g.begin().ok()?; self.g.barrier();
+                let _t = growing().then(|| took("forgetting counted corners"));
                 self.counted.retain(|(p, n), _| new.iter().all(|(from, to)| p + (n >> 1) as u64 * 4 <= from * BLOCK || *p >= to * BLOCK));
                 for (from, to) in new {
                     if test_sure() { for b in from..to { let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) }; self.shadow.insert(b, m.to_vec()); } }
@@ -2292,7 +2294,8 @@ impl State {
         if solid && !still_index.is_some_and(|s| s.1) { count("objects rays do not find: their list changes"); }
         if let (true, Some((p, true))) = (solid, still_index) {
             let wide = r.index.kind & 3 == 1;
-            let n = self.corners(r.index.at + first as u64 * if wide { 4 } else { 2 }, p, count_, wide);
+            let n = { let _t = growing().then(|| took("counting corners")); self.corners(r.index.at + first as u64 * if wide { 4 } else { 2 }, p, count_, wide) };
+            let _t = growing().then(|| took("handing objects to rays"));
             let card = p + self.g.still.card;
             // the numbers of its corners belong to it as well
             let key = self.stand.map(|k| { let (from, to) = (p / BLOCK, (p + count_ as u64 * if wide { 4 } else { 2 } - 1) / BLOCK);
@@ -2488,7 +2491,7 @@ impl State {
         let Some(camera) = self.camera else { return Ok(()) };
         self.close(); self.next()?; self.g.begin()?;
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: what they search".into()); }
-        let Some(world) = self.rays.build(&mut self.g, &camera, self.frame)? else { return Ok(()) };
+        let Some(world) = ({ let _t = growing().then(|| took("building for rays")); self.rays.build(&mut self.g, &camera, self.frame)? }) else { return Ok(()) };
         if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "rays: shade in corners".into()); }
         let x = &self.pics[to];
         let (w, h) = points(x.width, x.height, x.big);

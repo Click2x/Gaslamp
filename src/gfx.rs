@@ -36,8 +36,12 @@ pub fn after(what: impl FnOnce() + Send + 'static) {
 }
 /// Held while something is sent to the card: both queues may be the same one.
 pub static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// What one stretch of work hands to the card; the most seen is 2 MB.
+/// What one stretch of work hands to the card. Mostly 2 MB; on arrival, when no shape is known to stay as it is, more than 8.
 const NEAR: u64 = 16 << 20;
+/// With more in it than this, the card is waited for before the next draw.
+const NEAR_FULL: u64 = 12 << 20;
+/// And tables go in only up to here: the rest is for the numbers a draw cannot do without.
+const NEAR_LAST: u64 = 15 << 20;
 /// So many marks of the card's clock between two waits.
 const MARKS: u32 = 16384;
 
@@ -464,7 +468,7 @@ impl Gfx {
         Ok(())
     } }
     /// Time to send everything, before the next draw.
-    pub fn full(&self) -> bool { self.used > OWN / 2 || self.used_near > NEAR / 2 }
+    pub fn full(&self) -> bool { self.used > OWN / 2 || self.used_near > NEAR_FULL }
     /// Everything before is finished and seen by everything after.
     pub fn barrier(&self) { unsafe {
         let m = MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: ACCESS_2_MEMORY_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT | PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT | ACCESS_2_HOST_READ_BIT, ..Default::default() };
@@ -474,6 +478,8 @@ impl Gfx {
     /// Room for our own data until the card is done: its place in `own`, or nothing when the commands must be sent first.
     pub fn room(&mut self, size: u64) -> Option<u64> { let a = self.used.next_multiple_of(256); if a + size > OWN { return None; } self.used = a + size; Some(a) }
 
+    /// The same for a table, which can also be read elsewhere: the last piece stays free for what a draw cannot do without.
+    pub fn room_table(&mut self, size: u64) -> Option<u64> { if self.used_near + size > NEAR_LAST { return None; } self.room_near(size) }
     pub fn room_near(&mut self, size: u64) -> Option<u64> { let a = self.used_near.next_multiple_of(64); if a + size > NEAR { return None; } self.used_near = a + size; Some(a) }
 
     // ---- pictures
