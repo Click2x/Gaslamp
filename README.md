@@ -14,7 +14,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 | Title screen, menus, character creator, opening scene | Sound and films are new and were only tried for minutes |
 | Saving, and going on with a save | Most of each place: twelve were visited for under a minute each, and nobody has played for long |
 | Walking and looking around in twelve places, among them Central Yharnam, the Hunter's Dream, the Cathedral Ward and Cainhurst | Graphics cards other than the RTX 3090 are untested |
-| 29 to 30 pictures per second (the game's own limit is 30); 17 to 30 in Central Yharnam with ultra wide and the 60 mode both on | Typing a name, mouse, vibration on PlayStation controllers |
+| 29 to 30 pictures per second (the game's own limit is 30); also in the fight in Central Yharnam with ultra wide, ray tracing and the 60 mode all on, except for a second or two on the first visit after an update | Typing a name, mouse, vibration on PlayStation controllers |
 
 Some system functions are still missing or simplified, so expect it to stop in places nobody has been to.
 
@@ -44,7 +44,7 @@ The studio left its own test switches in the game, turned off. Here they work, w
 
 F4 opens them as a menu.
 
-**Developer** in the launcher opens our own version of the start menu the studio had: other starts than the title, every place with a lantern, a map viewer that flies from one to the next, and a menu viewer that opens the menus of the game, with the studio's own test menus in English. The map viewer is new: so far it was flown at 32 of the 45 places, and it froze once on the way to one of them. It always plays with a fresh copy of your saves (`dev-saves`), so nothing you do there touches the real ones.
+**Developer** in the launcher opens our own version of the start menu the studio had: other starts than the title, every place with a lantern, a map viewer that flies from one to the next, and a menu viewer that opens the menus of the game, with the studio's own test menus in English. It always plays with a fresh copy of your saves (`dev-saves`), so nothing you do there touches the real ones.
 
 What is on is written on the picture. Everything is off again at the next start. What you win while they are on is saved as always.
 

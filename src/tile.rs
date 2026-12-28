@@ -42,18 +42,21 @@ pub fn levels(order: Order, (width, height, pitch): (u32, u32, u32), side: u32, 
 }
 
 /// Puts one level into rows without gaps. Nothing when the memory is too short or the order is not written yet.
-pub fn rows(from: &[u8], order: Order, l: &Level, size: u32) -> Option<Vec<u8>> {
+#[cfg(test)]
+pub fn rows(from: &[u8], order: Order, l: &Level, size: u32) -> Option<Vec<u8>> { let mut out = vec![0u8; l.width as usize * l.height as usize * size as usize]; rows_into(from, order, l, size, &mut out).map(|_| out) }
+/// The same into `out`, which is just as large as the level. All of it is written.
+pub fn rows_into(from: &[u8], order: Order, l: &Level, size: u32, out: &mut [u8]) -> Option<()> {
     let n = size as usize;
-    let mut out = vec![0u8; l.width as usize * l.height as usize * n];
+    if out.len() != l.width as usize * l.height as usize * n { return None; }
     match order {
         Order::Rows => for y in 0..l.height as usize { let a = y * l.pitch as usize * n; out[y * l.width as usize * n..][..l.width as usize * n].copy_from_slice(from.get(a..a + l.width as usize * n)?); },
         Order::Small { screen } => {
             let place: [u8; 64] = std::array::from_fn(|k| inside(k as u32 & 7, k as u32 >> 3, size, screen) as u8);
-            match n { 1 => small::<1>(from, &mut out, l, &place), 2 => small::<2>(from, &mut out, l, &place), 4 => small::<4>(from, &mut out, l, &place), 8 => small::<8>(from, &mut out, l, &place), 16 => small::<16>(from, &mut out, l, &place), _ => None }?
+            match n { 1 => small::<1>(from, out, l, &place), 2 => small::<2>(from, out, l, &place), 4 => small::<4>(from, out, l, &place), 8 => small::<8>(from, out, l, &place), 16 => small::<16>(from, out, l, &place), _ => None }?
         }
         Order::Large { .. } => return None,
     }
-    Some(out)
+    Some(())
 }
 
 /// Tile by tile. The size of a piece is known when this is compiled, so that each is copied in one go.
