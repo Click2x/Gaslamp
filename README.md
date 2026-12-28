@@ -44,7 +44,7 @@ The studio left its own test switches in the game, turned off. Here they work, w
 
 F4 opens them as a menu.
 
-**Developer** in the launcher opens our own version of the start menu the studio had: other starts than the title, and every place with a lantern. It always plays with a fresh copy of your saves (`dev-saves`), so nothing you do there touches the real ones.
+**Developer** in the launcher opens our own version of the start menu the studio had: other starts than the title, every place with a lantern, a map viewer that flies from one to the next, and a menu viewer that opens the menus of the game, with the studio's own test menus in English. The map viewer is new: so far it was flown at 32 of the 45 places, and it froze once on the way to one of them. It always plays with a fresh copy of your saves (`dev-saves`), so nothing you do there touches the real ones.
 
 What is on is written on the picture. Everything is off again at the next start. What you win while they are on is saved as always.
 

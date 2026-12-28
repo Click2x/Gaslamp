@@ -341,6 +341,7 @@ pub fn buttons(b: u32) -> bool {
             Does::Switch(k) => crate::dev::key(k),
             Does::Numbers => { std::thread::spawn(numbers); } // it needs what we hold here
             Does::Place(p) => { crate::dev::go(p); toggle(); }
+            Does::Menu(m) => { crate::dev::menu(m); toggle(); }
             Does::Back => toggle(),
             _ => {}
         } }
@@ -411,7 +412,7 @@ fn start(what: crate::studio::Does) -> Result<std::process::Child, String> {
         if saves != own && saves.is_dir() { copy(&saves, &own).map_err(|e| format!("The saves could not be copied: {e}"))?; }
         saves = own;
         more.push(("BB_STUDIO", "1".into()));
-        match what { Does::Start(s) => more.push(("BB_BOOT", s.into())), Does::Place(p) => more.push(("BB_GOTO", p.to_string())), _ => {} }
+        match what { Does::Start(s) => more.push(("BB_BOOT", s.into())), Does::View => more.push(("BB_VIEW", "1".into())), Does::Menus => more.push(("BB_VIEW", "menus".into())), Does::Place(p) => more.push(("BB_GOTO", p.to_string())), _ => {} }
     }
     let t = unsafe { let mut t = [0u16; 8]; GetLocalTime(&mut t); format!("{}-{:02}-{:02}-{:02}{:02}{:02}", t[0], t[1], t[3], t[4], t[5], t[6]) };
     if what == Does::Nothing && saves.is_dir() { copy(&saves, &Path::new("play-saves-kept").join(t)).map_err(|e| format!("The saves could not be copied first: {e}"))?; }
@@ -477,7 +478,7 @@ fn update(w: u64) {
 fn does(w: u64) {
     use crate::studio::Does;
     let what = IT.lock().unwrap().as_ref().unwrap().does();
-    match what { Does::Back => IT.lock().unwrap().as_mut().unwrap().dev = false, Does::Start(_) | Does::Place(_) => play(w, what), _ => {} }
+    match what { Does::Back => IT.lock().unwrap().as_mut().unwrap().dev = false, Does::Start(_) | Does::View | Does::Menus | Does::Place(_) => play(w, what), _ => {} }
 }
 fn go(w: u64, part: usize) { match part { STUDIO => { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); (it.dev, it.says) = (true, Default::default()); } FOLDER => folder(w), PLAY => play(w, crate::studio::Does::Nothing), UPDATE => update(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
 

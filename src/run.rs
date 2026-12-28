@@ -88,6 +88,8 @@ fn where_all() {
     for (name, stack) in threads::stacks() {
         println!("AT    thread {name:?}");
         if stack.first().is_some_and(|a| !place(*a).contains("outside")) { println!("        {}", place(stack[0])); }
+        // the title's first thread may be stuck in ours: the places in our own program, as far from `place` as they are
+        if name == "main" { let own = place as *const () as u64; println!("        ours: {}", stack.iter().filter(|a| a.abs_diff(own) < 1 << 22).take(16).map(|a| format!("{:#x}", *a as i64 - own as i64)).collect::<Vec<_>>().join(" ")); }
         show_calls(stack.into_iter().skip(1), 10);
     }
 }

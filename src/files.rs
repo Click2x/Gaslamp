@@ -108,6 +108,7 @@ fn read_at(o: &Open, to: *mut u8, n: u64, place: u64) -> Result<u64, i32> {
         let part = unsafe { std::slice::from_raw_parts_mut(to.add(done as usize), (n - done).min(1 << 30) as usize) };
         match f.seek_read(part, place + done) { Ok(0) => break, Ok(k) => done += k as u64, Err(e) if e.raw_os_error() == Some(38) => break, Err(_) => return Err(EIO) }
     }
+    if !o.write && done > 0 { crate::english::file(&o.name, unsafe { std::slice::from_raw_parts_mut(to, done as usize) }); }
     crate::gpu::add("KB read from files", done >> 10);
     Ok(done)
 }

@@ -8,7 +8,7 @@ mod arena;
 mod audio;
 mod between;
 mod dev; mod draw;
-mod events;
+mod english; mod events;
 mod files; mod film;
 mod gnm;
 mod gcn;

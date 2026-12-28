@@ -58,6 +58,8 @@ static CAMERA: AtomicU32 = AtomicU32::new(0);
 static HANDS: Mutex<(u32, [u8; 4], [u8; 2])> = Mutex::new((0, [128; 4], [0; 2]));
 struct Flight { at: Instant, side: f32 }
 static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
+/// What is held on the controller right now, whoever gets it.
+static HELD: AtomicU32 = AtomicU32::new(0);
 
 fn set(k: usize, on: bool) { let b = BASE.load(Relaxed); if b != 0 { for a in KEYS[k].0 { unsafe { ((b + *a as u64) as *mut u8).write_volatile(on as u8) } } } }
 /// F5 to F8, as 0 to 3.
@@ -70,9 +72,64 @@ pub fn key(k: usize) {
 pub fn planned(keys: u32) { static WAS: AtomicU32 = AtomicU32::new(0); let was = WAS.swap(keys, Relaxed); let new = keys & !was; for k in 0..4 { if new & 1 << k != 0 { key(k) } } if new & 16 != 0 { crate::launch::studio(); } }
 /// While the camera flies the controller is ours and the title sees nothing pressed. Where there is no camera to fly, as in the first
 /// menu, the title keeps it.
-pub fn takes(h: &(u32, [u8; 4], [u8; 2])) -> bool { let flies = CAMERA.load(Relaxed) == 1 && FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.at.elapsed().as_secs_f32() < 0.5); *HANDS.lock().unwrap() = if flies { *h } else { (0, [128; 4], [0; 2]) }; flies }
+pub fn takes(h: &(u32, [u8; 4], [u8; 2])) -> bool { HELD.store(h.0, Relaxed); let flies = CAMERA.load(Relaxed) == 1 && FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.at.elapsed().as_secs_f32() < 0.5); *HANDS.lock().unwrap() = if flies { *h } else { (0, [128; 4], [0; 2]) }; flies }
+/// The map viewer (BB_VIEW=1): the hunter is loaded without anyone pressing anything, foes stand still, the camera flies, and the arrows
+/// go from place to place. The studio's own had been emptied. `STOP` is where in the list one is, and 0 where the hunter was loaded.
+static VIEW: AtomicU32 = AtomicU32::new(0);
+static STOP: AtomicU32 = AtomicU32::new(0);
+/// Which stop the arrows lead to: right and left the next and the one before, down and up the first of the next area and of the one before.
+fn turn(areas: &[usize], stop: usize, new: u32) -> usize {
+    let n = areas.len();
+    if new & 0x20 != 0 { return stop % n + 1; }
+    if new & 0x80 != 0 { return if stop < 2 { n } else { stop - 1 }; }
+    if stop == 0 { return if new & 0x40 != 0 { 1 } else if new & 0x10 != 0 { turn(areas, 1, new) } else { 0 }; }
+    let here = areas[stop - 1];
+    if new & 0x40 != 0 { return areas.iter().position(|a| *a > here).map_or(1, |k| k + 1); }
+    if new & 0x10 != 0 { let to = areas.iter().rfind(|a| **a < here).unwrap_or(&areas[n - 1]); return areas.iter().position(|a| a == to).unwrap() + 1; }
+    stop
+}
+/// For tests, BB_PICK=3,-1: goes down to line 3 of the first menu that BB_OPEN opens and presses cross there, in the second one up by 1.
+fn pick() -> u32 {
+    static PICKS: OnceLock<Vec<i32>> = OnceLock::new();
+    static AT: Mutex<(usize, bool)> = Mutex::new((0, false));
+    let picks = PICKS.get_or_init(|| std::env::var("BB_PICK").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect());
+    if picks.is_empty() { return 0; }
+    let w = *WANT.lock().unwrap();
+    let mut at = AT.lock().unwrap();
+    if w.1 != 3 { if at.1 { *at = (at.0 + 1, false); } return 0; }
+    at.1 = true;
+    let (Some(n), Some(t)) = (picks.get(at.0), w.2.map(|t| t.elapsed().as_secs_f32() - 0.6)) else { return 0 };
+    if t < 0.0 || t % 0.3 > 0.14 { return 0; }
+    match ((t / 0.3) as u32).cmp(&(n.unsigned_abs() + 1)) { std::cmp::Ordering::Less => if (t / 0.3) as u32 == n.unsigned_abs() { 0 } else if *n < 0 { 0x10 } else { 0x40 }, std::cmp::Ordering::Equal => 0x4000, _ => 0 }
+}
+/// What the viewer presses to get past the title: cross, now and then, until the hunter is there. Only when there is one to load.
+pub fn presses(now: f32) -> u32 {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    static SINCE: Mutex<f32> = Mutex::new(0.0);
+    if !SHUT.load(Relaxed) { *SINCE.lock().unwrap() = 0.0; } else {
+        // circle; and when that only brought up a question or a notice: the answer at the left, and cross
+        let mut s = SINCE.lock().unwrap();
+        if *s == 0.0 { *s = now; }
+        let t = now - *s;
+        return if t % 0.6 > 0.12 { 0 } else if t < 2.0 { 0x2000 } else { [0x80, 0x4000, 0x2000][(t / 0.6) as usize % 3] };
+    }
+    if WHO.load(Relaxed) != 0 { let p = pick(); if p != 0 { return p; } }
+    if VIEW.load(Relaxed) == 0 || WHO.load(Relaxed) != 0 || STOP.load(Relaxed) != 0 { return 0; }
+    let can = *CAN.get_or_init(|| std::env::var_os("BB_SAVES").is_some_and(|s| std::path::Path::new(&s).join("SPRJ0005/userdata0000").is_file()));
+    if can && (4.0..90.0).contains(&now) && now % 0.6 < 0.12 { 0x4000 } else { 0 }
+}
 /// What is on, for the picture: at most two lines.
 pub fn says() -> Option<[String; 2]> {
+    if menus() { return (WHO.load(Relaxed) == 0).then(|| ["Menu viewer  loads your hunter".into(), String::new()]); }
+    if VIEW.load(Relaxed) != 0 {
+        let p = crate::studio::places();
+        let stop = STOP.load(Relaxed) as usize;
+        let at = match stop.checked_sub(1).and_then(|k| p.get(k)) { Some(x) => format!("Map viewer  {stop} of {}   {}: {}", p.len(), x.1, x.2), None => "Map viewer  where your hunter was".into() };
+        return Some(if WHO.load(Relaxed) == 0 && stop == 0 { ["Map viewer  loads your hunter".into(), String::new()] }
+            else if CAMERA.load(Relaxed) == 1 { [at, "Arrows: next place and area   Sticks fly, L2 R2 down and up, L1 slow, R1 fast   F5 walk".into()] }
+            else if WAY.lock().unwrap().is_some() { [at, "On the way".into()] }
+            else { [at, "F5 fly".into()] });
+    }
     let (c, on) = (CAMERA.load(Relaxed), ON.load(Relaxed));
     if c == 0 && on == 0 { return None; }
     let camera = ["", "F5 Free camera: L2 R2 down and up, L1 slow, R1 fast", "F5 The camera stays here, you play on"][c as usize].to_string();
@@ -95,11 +152,79 @@ fn fly(m: &mut [[f32; 4]; 4], side: f32, h: &(u32, [u8; 4], [u8; 2]), t: f32) {
     let rise = (h.2[1] as f32 - h.2[0] as f32) / 255.0;
     for k in 0..3 { m[0][k] = r[k]; m[1][k] = u[k]; m[2][k] = f[k]; m[3][k] += (r[k] * x - f[k] * y + if k == 1 { rise } else { 0.0 }) * speed; }
 }
+/// Which menu the pause button opens is a setting the studio left (`MenuMan.IngameTop`): empty, or the name of any of forty menus. The
+/// title asks for it with an empty text for when it is not set; `NAME` stands there instead. (`Asks`: the place in the title.)
+const ASKS: usize = 0x1bafb21;
+const ASKS_REST: [u8; 13] = [0x48, 0x8d, 0xbd, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xde, 0x4c, 0x89, 0xfa];
+const MENUS: usize = 0x5562870; // the menus of the game: at +0xa88 the one that is open
+const MENU_MAN: usize = 0x5562878; // at +0x54 a 7 asks for the pause menu
+static NAME: AtomicU64 = AtomicU64::new(0);
+/// The menu viewer: whether it runs, what was asked for and how far that is (0 nothing, 1 asked, 2 told, 3 open), and since when.
+pub fn menus() -> bool { VIEW.load(Relaxed) == 2 }
+static WANT: Mutex<(&str, u32, Option<Instant>)> = Mutex::new(("", 0, None));
+/// For tests: the menus to open, one after the other (BB_OPEN), and whether the one that is open is to be closed.
+static TRY: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
+static SHUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many seconds each stays open in such a test (BB_STAY).
+fn stay() -> f32 { static S: OnceLock<f32> = OnceLock::new(); *S.get_or_init(|| std::env::var("BB_STAY").ok().and_then(|s| s.parse().ok()).unwrap_or(1.8)) }
+pub fn menu(name: &'static str) { *WANT.lock().unwrap() = (name, 1, Some(Instant::now())); }
+fn name_it(name: &str) { let p = NAME.load(Relaxed) as *mut u16; if !p.is_null() { let w: Vec<u16> = name.encode_utf16().take(60).chain([0]).collect(); unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()) } } }
+/// Each picture: opens the menu that was asked for, and sees when it was closed.
+unsafe fn ask() { unsafe {
+    let base = BASE.load(Relaxed);
+    let (all, man) = (*((base + MENUS as u64) as *const u64), *((base + MENU_MAN as u64) as *const u64));
+    if all == 0 || man == 0 || NAME.load(Relaxed) == 0 { return; }
+    let open = *((all + 0xa88) as *const u64) != 0;
+    let mut w = WANT.lock().unwrap();
+    let t = w.2.map_or(0.0, |t| t.elapsed().as_secs_f32());
+    let mut over = false;
+    match w.1 {
+        1 if !open && t > 0.3 => { name_it(w.0); *((man + 0x54) as *mut u32) = 7; w.1 = 2; w.2 = Some(Instant::now()); }
+        2 if open => { println!("DEV   menu {}: open", w.0); w.1 = 3; w.2 = Some(Instant::now()); }
+        2 if t > 2.0 => { println!("DEV   menu {}: does not open", w.0); over = true; }
+        3 if !open => { println!("DEV   menu {}: closed after {t:.1} s", w.0); over = true; }
+        3 if t > stay() && !TRY.lock().unwrap().is_empty() => SHUT.store(true, Relaxed),
+        0 => { static FIRST: std::sync::Once = std::sync::Once::new(); FIRST.call_once(|| over = menus() || !TRY.lock().unwrap().is_empty()); }
+        _ => {}
+    }
+    if !over { return; }
+    name_it(""); SHUT.store(false, Relaxed); *w = ("", 0, None);
+    let mut t = TRY.lock().unwrap();
+    if !t.is_empty() { let next = t.remove(0); if !next.is_empty() || !t.is_empty() { *w = (next, 1, Some(Instant::now())); } return; }
+    drop((t, w));
+    if menus() && !crate::launch::open() { crate::launch::studio(); }
+} }
+/// The viewer's part of each picture.
+fn view() {
+    static WAS: AtomicU32 = AtomicU32::new(0);
+    static TOURS: OnceLock<Option<u32>> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if WHO.load(Relaxed) == 0 || CAMERA.load(Relaxed) == 2 { if CAMERA.load(Relaxed) == 2 { CAMERA.store(0, Relaxed); } return; } // F5 only flies or walks here
+    let way = WAY.lock().unwrap().map(|w| w.3.map_or(0.0, |b| b.elapsed().as_secs_f32()));
+    // it flies from the start and again at each arrival, a moment after the hunter stands there
+    let who = WHO.load(Relaxed);
+    if LAST.load(Relaxed) != who && way.is_none_or(|t| t > 1.0) { LAST.store(who, Relaxed); CAMERA.store(1, Relaxed); }
+    let held = if CAMERA.load(Relaxed) == 1 { HANDS.lock().unwrap().0 & 0xf0 } else { 0 };
+    let mut new = held & !WAS.swap(held, Relaxed);
+    if let (Some(from), None, 0) = (*TOURS.get_or_init(|| std::env::var("BB_TOUR").ok()?.parse::<u32>().ok()), way, PLACE.load(Relaxed)) {
+        // for tests: on to the next place by itself, once it has flown here for a while
+        static FLOWN: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut f = FLOWN.lock().unwrap();
+        if CAMERA.load(Relaxed) != 1 || FLIGHT.lock().unwrap().is_none() { *f = None; }
+        else if f.get_or_insert_with(Instant::now).elapsed().as_secs_f32() > 1.5 { println!("DEV   the map viewer flies at {}", STOP.load(Relaxed)); if STOP.load(Relaxed) == 0 { STOP.store(from, Relaxed); } new = 0x20; *f = None; }
+    }
+    if new == 0 || way.is_some() || PLACE.load(Relaxed) != 0 { return; }
+    let p = crate::studio::places();
+    let stop = turn(&p.iter().map(|x| x.0).collect::<Vec<_>>(), STOP.load(Relaxed) as usize, new);
+    if stop > 0 { STOP.store(stop as u32, Relaxed); go(p[stop - 1].3); }
+}
 unsafe extern "sysv64" fn step(o: u64) { unsafe {
     // only here are they set, so that two threads never disagree; again and again, as the title may set them anew while loading
     static WAS: AtomicU32 = AtomicU32::new(0);
     let on = ON.load(Relaxed); let was = WAS.swap(on, Relaxed);
     for k in 1..4 { if (on | was) >> k & 1 != 0 { set(k, on >> k & 1 != 0) } }
+    if VIEW.load(Relaxed) == 1 { view(); }
+    if WHO.load(Relaxed) != 0 { ask(); }
     let want = CAMERA.load(Relaxed);
     let (seen, games, theirs) = ((o + SEEN_IS as u64) as *mut u32, *((o + GAMES as u64) as *const u64), *((o + THEIRS as u64) as *const u64));
     let mut flight = FLIGHT.lock().unwrap();
@@ -178,7 +303,33 @@ pub fn list(path: &str) -> Option<&'static str> {
     path.eq_ignore_ascii_case("/app0/dvdroot_ps4/testdata/moduletest.textlist")
         .then_some("module_havokBehavior\tmovements\n")
 }
+/// A menu takes presses only in a picture in which its owner said that one is open; the title forgets it after each. All starts say so,
+/// the menu viewer does not, so its menu heard nothing. We say it before its step.
+const LOOKS: usize = 0x20585a0;
+const LOOKS_BEGINS: [u8; 12] = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const HEARS: usize = 0x5562880;
+type Looks = unsafe extern "sysv64" fn(u64, u64);
+static LOOK: OnceLock<Looks> = OnceLock::new();
+unsafe extern "sysv64" fn looks(o: u64, t: u64) { unsafe {
+    let base = BASE.load(Relaxed);
+    *((base + HEARS as u64) as *mut u8) = 1;
+    LOOK.get().unwrap()(o, t);
+    static WAS: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    let (all, man) = (*((base + MENUS as u64) as *const u64), *((base + MENU_MAN as u64) as *const u64));
+    let now = [*((o + 0x120) as *const u64), *((o + 0x128) as *const u64), all, if all != 0 { *((all + 0xa88) as *const u64) } else { 0 }, if man != 0 { *((man + 0x58) as *const u32) as u64 } else { 0 }];
+    // its second line goes dark at circle but never says that it is over, so the list never came back: a second later we end it
+    static LEFT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut left = LEFT.lock().unwrap();
+    if left.is_none() && now[1] != 0 && HELD.load(Relaxed) & 0x2000 != 0 { *left = Some((Instant::now(), now[1])); }
+    if let Some((_, job)) = left.filter(|l| l.0.elapsed().as_secs_f32() > 1.0) {
+        if now[1] == job { println!("DEV   the studio's viewer begins again"); *((o + 0x128) as *mut u64) = 0; *((o + 0x5c) as *mut u32) = 0; }
+        *left = None;
+    }
+    let mut was = WAS.lock().unwrap();
+    if *was != now { println!("DEV   the studio's viewer: {now:x?}"); *was = now; }
+} }
 fn mend(program: &mut [u8]) {
+    if let Some(own) = before(program, LOOKS, &LOOKS_BEGINS, looks as *const () as u64) { let _ = LOOK.set(unsafe { std::mem::transmute::<*mut u8, Looks>(own) }); } else { println!("NOTE  the menu viewer could not be mended"); }
     if program.get(LOADERS..LOADERS + 5) == Some(&[0xff, 0x4b, 0x10, 0x75, 0x27]) { program[LOADERS..LOADERS + 2].copy_from_slice(&[0xeb, 0x50]); }
     if program.get(CLOSED..CLOSED + 8) == Some(&[0x4c, 0x89, 0xff, 0xe8, 0xad, 0x36, 0, 0]) { program[CLOSED..CLOSED + 8].copy_from_slice(&[0x41, 0xc7, 0x47, 0x5c, 0, 0, 0, 0]); }
     for at in ENDS {
@@ -316,6 +467,23 @@ pub fn begin(program: &mut [u8]) {
         program[TITLE_AT..TITLE_AT + c.len()].copy_from_slice(&c);
         if let Ok(b) = std::env::var("BB_BOOT") { match BOOTS.iter().position(|x| x.0 == b) { Some(k) => { BOOT.store(k as u32, Relaxed); if k > 0 { mend(program); } } None => println!("NOTE  BB_BOOT: {b} is not known") } }
     }
+    if let Ok(v) = std::env::var("BB_VIEW") { VIEW.store(if v == "menus" { 2 } else { 1 }, Relaxed); ON.store(0b110, Relaxed); }
+    if let Ok(t) = std::env::var("BB_OPEN") { VIEW.store(2, Relaxed); ON.store(0b110, Relaxed); *TRY.lock().unwrap() = t.leak().split(',').chain([""]).collect(); }
+    if crate::studio::copied() {
+        crate::english::begin(program);
+        if program.get(ASKS + 7..ASKS + 20) == Some(&ASKS_REST[..]) {
+            // mov rcx, our text; what stood there; ret. The text lies behind it
+            let own = unsafe { VirtualAlloc(0, 256, 0x3000, 0x40) };
+            if !own.is_null() {
+                let text = own as u64 + 64;
+                let mut c = vec![0x48, 0xb9]; c.extend(text.to_le_bytes()); c.extend(ASKS_REST); c.push(0xc3);
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), own, c.len()) };
+                let mut to = vec![0x48, 0xb8]; to.extend((own as u64).to_le_bytes()); to.extend([0xff, 0xd0]); to.resize(20, 0x90);
+                program[ASKS..ASKS + 20].copy_from_slice(&to);
+                NAME.store(text, Relaxed);
+            }
+        } else { println!("NOTE  the menus cannot be chosen"); }
+    }
     let mut all: Vec<u32> = std::env::var("BB_GOTO").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect();
     if !all.is_empty() { go(all.remove(0)); WAITS.store(60, Relaxed); *TOUR.lock().unwrap() = all; }
     let Ok(s) = std::env::var("BB_DEV") else { return };
@@ -328,6 +496,15 @@ mod tests {
     use super::*;
     #[test]
     fn every_lantern_has_a_row() { assert_eq!([2100999, 2110950, 2800953, 3600952].map(row), [None, Some(2112950), Some(2802953), Some(3602952)]); }
+    #[test]
+    fn the_viewer_goes_round() {
+        let a = [3, 3, 4, 7, 7, 7];
+        assert_eq!([0, 1, 6].map(|s| turn(&a, s, 0x20)), [1, 2, 1]);
+        assert_eq!([0, 1, 6].map(|s| turn(&a, s, 0x80)), [6, 6, 5]);
+        assert_eq!([0, 2, 3, 5].map(|s| turn(&a, s, 0x40)), [1, 3, 4, 1]);
+        assert_eq!([0, 2, 3, 5].map(|s| turn(&a, s, 0x10)), [4, 4, 1, 3]);
+        assert_eq!(turn(&a, 4, 0), 4);
+    }
     #[test]
     fn marks_have_their_bits() { assert_eq!([6005, 12500000, 12500810].map(bit), [(6, 0, 0x04), (12500, 0, 0x80), (12500, 101, 0x20)]); }
     #[test]

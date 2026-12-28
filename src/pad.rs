@@ -133,6 +133,7 @@ fn read() -> (u32, [u8; 4], [u8; 2]) {
 fn hands() -> (u32, [u8; 4], [u8; 2]) {
     let (mut b, mut s) = planned(crate::ours::world().began.elapsed().as_secs_f32(), crate::video::shown());
     if !plan().is_empty() { crate::dev::planned(b >> 24); b &= 0xff_ffff; }
+    b |= crate::dev::presses(crate::ours::world().began.elapsed().as_secs_f32());
     let mut p = [0u8; 2];
     let w = WINDOW.load(Ordering::Relaxed);
     let front = front();
