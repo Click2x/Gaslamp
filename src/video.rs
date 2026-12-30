@@ -50,12 +50,15 @@ fn clock() {
         // before the title hears of the next one: it may then draw into this one again
         let taken = late.take().map(|p| crate::screen::show(&p)).is_some();
         let mut s = STATE.lock().unwrap();
-        let hold = s.every == 1 && pair && held < 3 && n - shown == 1 && s.next.len() == 1;
+        let hold = s.every == 1 && crate::looks::looks().pace == 30 && pair && held < 3 && n - shown == 1 && s.next.len() == 1;
         if hold { held += 1; crate::gpu::count("held a tick for an even beat"); }
         let next = if n % s.every == 0 && !hold { s.next.pop_front() } else { None };
         let Some((i, arg, asked, handed)) = next else { continue };
         // three in a row that had to be held: the title wants every tick, as while it loads
         if n - shown >= 2 { if held < 3 { pair = true; } if n - shown > 2 || !pair { held = 0; } } else { (pair, held) = (false, 0); }
+        let stood = (n - shown).min(3);
+        crate::dev::passes(stood);
+        BEATS.fetch_add(stood as u64, std::sync::atomic::Ordering::Relaxed); STOOD.store(stood, std::sync::atomic::Ordering::Relaxed);
         shown = n;
         s.status = Status { count: s.status.count + 1, time: now(), tsc: tsc(), arg, asked, waiting: (s.next.len() + s.soon.len()) as i32, now: i, ..s.status };
         let data = (arg << 16) | ((s.status.count as i64 & 15) << 12) | (now() as i64 & 0xfff);
@@ -145,6 +148,11 @@ pub fn wait_free(index: i32) {
         s = SHOWN.wait_timeout(s, Duration::from_millis(50)).unwrap().0;
     }
 }
+static BEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOOD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// For plans: how far the game is, and by how much the last picture brought it on. At 30 that is the number of pictures; at 60 it is what
+/// the game was told has gone by, in sixtieths, so a plan stays the same when 60 is not always reached.
+pub fn beats() -> (u64, u64) { if crate::looks::looks().pace == 60 { (BEATS.load(std::sync::atomic::Ordering::Relaxed), STOOD.load(std::sync::atomic::Ordering::Relaxed) as u64) } else { (shown(), 1) } }
 /// How many pictures were shown.
 pub fn shown() -> u64 { STATE.lock().unwrap().status.count }
 pub fn pictures() -> [Option<Picture>; 16] { STATE.lock().unwrap().pictures }

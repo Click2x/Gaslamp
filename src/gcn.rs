@@ -208,11 +208,16 @@ pub fn value(f: &From, user: &[u32], read: &impl Fn(u64) -> u32) -> Option<u32> 
 /// and the instruction that fades it with the distance: distance times distance times one over reach times reach, held between 0 and 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lamp { pub way: [usize; 3], pub fade: usize, pub base: Reg }
-/// Finds them by their pattern: a record of four scalars, place and one over reach squared.
+/// Finds them by their pattern: a record of four scalars, place and one over reach squared. All four come from one load, and nothing wrote to them
+/// since: other programs hold a gloss times 16 between 0 and 1 with a number that lies behind three used ones, and the cobwebs of the Lecture
+/// Building shone where that was made 1.
 pub fn lamps(code: &[Ins]) -> Vec<Lamp> {
     let (mut last, mut found): (std::collections::HashMap<Reg, usize>, Vec<Lamp>) = Default::default();
     let scalar = |r: Reg| r < 104;
+    let mut from = [usize::MAX; 104]; // which instruction wrote each scalar last
     for (k, n) in code.iter().enumerate() {
+        let many = match n.what { Do::Smrd(op) => 1 << (op & 7).min(4), Do::Sop1(_) | Do::Sop2(_) => 1 + wide(n.what) as usize, Do::Sopk(o) if !(3..=14).contains(&o) => 1, _ => 0 };
+        for r in from.iter_mut().skip(n.dst as usize).take(many) { *r = k; }
         match n.what {
             // scalar minus something, or something times a number plus scalar
             Do::Vop3(0x140 | 0x141 | 0x14b) if scalar(n.src[2]) => { last.insert(n.src[2], k); }
@@ -221,7 +226,9 @@ pub fn lamps(code: &[Ins]) -> Vec<Lamp> {
             Do::Vop2(7 | 8) if n.flags & CLAMP != 0 => {
                 let r = if scalar(n.src[0]) { n.src[0] } else { n.src[1] };
                 if !scalar(r) || r < 3 { continue; }
-                if let (Some(x), Some(y), Some(z)) = (last.get(&(r - 3)), last.get(&(r - 2)), last.get(&(r - 1))) { found.push(Lamp { way: [*x, *y, *z], fade: k, base: r - 3 }); }
+                let load = from[r as usize];
+                if load == usize::MAX || !matches!(code[load].what, Do::Smrd(_)) || from[r as usize - 3..r as usize].iter().any(|f| *f != load) { continue; }
+                if let (Some(x), Some(y), Some(z)) = (last.get(&(r - 3)), last.get(&(r - 2)), last.get(&(r - 1))) { if [x, y, z].iter().any(|x| **x < load) { continue; } found.push(Lamp { way: [*x, *y, *z], fade: k, base: r - 3 }); }
             }
             _ => {}
         }
@@ -260,6 +267,15 @@ mod lamp_tests {
         let (list, which, _) = needs(&code);
         assert_eq!(list.iter().map(|n| n.from[0].clone()).collect::<Vec<_>>(), [From::User(4), From::User(8), From::User(12)]);
         assert_eq!(by_corner(&code, &which, 3), [true, false, false]);
+    }
+    #[test]
+    fn a_lamp_comes_from_one_load() {
+        // four words into s4..s7; the way: s4..s6 minus v1; v2 times s7, held between 0 and 1. Then the same after s7 was written over
+        let way = [0x0802_0204u32, 0x0802_0205, 0x0802_0206];
+        let fade = [0xd210_0802u32, 0x0000_0f02];
+        let load = 0xc282_0100u32;
+        let all = |over: bool| { let mut c = vec![load]; c.extend(way); if over { c.push(0xbe87_0390); } c.extend(fade); lamps(&read(|i| c.get(i).copied().unwrap_or(0xbf81_0000)).unwrap()) };
+        assert_eq!((all(false).iter().map(|l| (l.base, l.way, l.fade)).collect::<Vec<_>>(), all(true).len()), (vec![(4, [1, 2, 3], 4)], 0));
     }
     #[test]
     fn lamps_of_kept_programs() {

@@ -9,8 +9,12 @@ logs/
 saves/
 cache/
 folder.txt
+looks-mine*.txt
 busy.txt
 play-saves/
 play-saves-kept/
 dev-saves/
 play/
+*.dll
+__pycache__/
+photos/

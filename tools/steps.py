@@ -21,6 +21,9 @@ def main(stop, moment, out, looks='', *more):
     out.mkdir(parents=True)
     if s['save']:
         shutil.copytree(tour.HOME / s['save'], out / 'saves')
+    if move := s.get('move'):
+        save = out / 'saves' / move['file']
+        save.write_bytes(tour.moved(save.read_bytes(), move['from'], move['to'], move.get('map')))
     env = {k: v for k, v in os.environ.items() if not k.startswith(('BB_', 'VK_'))}
     env |= {'BB_SAVES': str(out / 'saves'), 'BB_SHOT': str(out), 'BB_STEPS': moment, 'BB_FAST': s['fast'], 'BB_KEYS': s['keys'] or 'p99999999:cross', 'BB_LOOKS': looks}
     env |= dict(m.split('=', 1) for m in more)

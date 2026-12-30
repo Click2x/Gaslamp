@@ -484,7 +484,9 @@ mod tests {
         { let mut r = s.pictures.ready.lock().unwrap(); for ms in [0, 40, 10_000] { r.pieces.push_back((Duration::from_millis(ms), vec![ms as u8])); } r.over = true; }
         assert_eq!(s.picture().unwrap().0, Duration::ZERO);
         assert!(s.picture().is_none(), "the first one stands until the sound is there");
-        std::thread::sleep(LEAD + Duration::from_millis(45));
+        assert!(s.clock.lock().unwrap().since.is_some());
+        // the clock is set by hand: a PC with much to do sleeps longer than it was told, and then the picture is rightly left out
+        *s.clock.lock().unwrap() = Clock { before: Duration::from_millis(45), since: None, stands: true };
         assert_eq!(s.picture().unwrap().0, Duration::from_millis(40));
         assert!(s.picture().is_none() && s.on());
         { let mut r = s.pictures.ready.lock().unwrap(); r.pieces.clear(); let t = s.now(); for k in [100, 60, 20] { r.pieces.push_back((t.saturating_sub(Duration::from_millis(k)), vec![k as u8])); } }

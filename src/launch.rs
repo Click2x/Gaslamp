@@ -7,7 +7,7 @@ use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU32, Ordering
 type Set = &'static [(&'static str, Option<&'static str>)];
 struct Row { name: &'static str, help: &'static str, choices: &'static [(&'static str, Set)] }
 /// `None` is what the title itself does. width=wide stands for the width that suits the height.
-const ROWS: [Row; 9] = [
+const ROWS: [Row; 18] = [
     Row { name: "Sharpness", help: "How many rows of points the scene has. The console drew 1080.", choices: &[
         ("Original, 1080 rows", &[("height", None), ("upscale", None), ("filter", None), ("stretch", None)]),
         ("Sharp, 1440 rows", &[("height", Some("1440")), ("upscale", None), ("filter", Some("16")), ("stretch", Some("1"))]),
@@ -23,19 +23,48 @@ const ROWS: [Row; 9] = [
         ("As on the console", &[("fringe", None)]), ("Off", &[("fringe", Some("0"))])] },
     Row { name: "Shape", help: "A wide picture shows more at both sides. Only for wide screens.", choices: &[
         ("Normal, 16:9", &[("width", None)]), ("Wide, 21:9", &[("width", Some("wide"))])] },
-    Row { name: "Pictures per second", help: "60 is an experiment: every second picture is ours, with ragged edges in fast turns. Needs 4K upscaling.", choices: &[
-        ("30, as in the original", &[("frames", None)]), ("60, experiment", &[("frames", Some("60"))])] },
+    Row { name: "Pictures per second", help: "The game itself at 60 needs a fast card and processor. Or every second picture is ours: ragged in fast turns, needs 4K upscaling.", choices: &[
+        ("30, as in the original", &[("frames", None), ("pace", None)]), ("60, every second one ours", &[("frames", Some("60")), ("pace", None)]), ("60, the game itself", &[("frames", None), ("pace", Some("60"))])] },
+    Row { name: "Health and items", help: "They can go away while nothing happens and come back when you need them. Needs 4K upscaling.", choices: &[
+        ("As on the console", &[("hud", None)]), ("Only when needed", &[("hud", Some("1"))]), ("Needed, items below", &[("hud", Some("2"))]), ("The same, at the edges of 21:9", &[("hud", Some("3"))])] },
+    Row { name: "Pause", help: "The original never stops. With this the game stands still while this menu is open.", choices: &[
+        ("Off", &[("pause", None)]), ("While this menu is open", &[("pause", Some("1"))])] },
+    Row { name: "Field of view", help: "How much the camera sees to all sides. Wider shows more and makes the hunter smaller.", choices: &[
+        ("As on the console", &[("view", None)]), ("A little wider", &[("view", Some("10"))]), ("Wider", &[("view", Some("20"))]), ("Widest", &[("view", Some("30"))])] },
+    Row { name: "Mouse", help: "It turns the camera. Left strikes, with Shift hard, right shoots, the wheel changes items, pressed it fixes on a foe.", choices: &[
+        ("Off", &[("mouse", None)]), ("Slow", &[("mouse", Some("15"))]), ("Medium", &[("mouse", Some("25"))]), ("Fast", &[("mouse", Some("40"))])] },
+    Row { name: "Buttons in hints", help: "The original's pictures of buttons are small and soft. These are drawn anew, for what you play with.", choices: &[
+        ("As on the console", &[("icons", None)]), ("PlayStation, sharp", &[("icons", Some("1"))]), ("Xbox", &[("icons", Some("2"))]), ("Keyboard and mouse", &[("icons", Some("3"))])] },
+    Row { name: "Start", help: "The makers' names stand for four seconds each before the title appears.", choices: &[
+        ("As on the console", &[("logos", None)]), ("Straight to the title", &[("logos", Some("0"))])] },
     Row { name: "Screen", help: "F11 or Alt+Enter changes it while you play.", choices: &[
         ("Window", &[("full", None)]), ("Whole screen", &[("full", Some("1"))])] },
     Row { name: "Numbers on screen", help: "How fast the game runs, at the bottom of the picture. F2 changes it while you play.", choices: &[
         ("Off", &[("numbers", None)]), ("Pictures per second", &[("numbers", Some("1"))]), ("Everything", &[("numbers", Some("2"))])] },
+    Row { name: "Compass", help: "At the top, with a red mark where you fell and lost your echoes. It fades with health and items. Needs 4K upscaling.", choices: &[
+        ("Off", &[("compass", None)]), ("At the top", &[("compass", Some("1"))])] },
+    Row { name: "Attack buttons", help: "On a controller: the shoulder buttons and the triggers change places. The hints on screen show the new ones.", choices: &[
+        ("As on the console", &[("triggers", None)]), ("On the triggers", &[("triggers", Some("1"))])] },
+    // all at once: this one stands above the others, beside the words "How it looks"
+    Row { name: "", help: "Sets the rows below in one go; each can still be changed. Remaster needs a fast card that can trace rays. A mix of your own is kept in looks-mine.txt.", choices: &[
+        ("As on the console", &[("height", None), ("upscale", None), ("filter", None), ("stretch", None), ("rays", None), ("fog", None), ("smear", None), ("fringe", None), ("frames", None), ("pace", None), ("hud", None), ("compass", None), ("pause", None), ("view", None), ("icons", None), ("logos", None)]),
+        ("Remaster", &[("height", Some("1440")), ("upscale", Some("2160")), ("filter", Some("16")), ("stretch", Some("1")), ("rays", Some("3")), ("fog", Some("30")), ("smear", Some("0")), ("fringe", Some("0")), ("hud", Some("1")), ("compass", Some("1")), ("pause", Some("1")), ("icons", Some("1")), ("logos", Some("0")), ("frames", None), ("pace", None)]),
+        ("Remaster at a real 60", &[("height", Some("1440")), ("upscale", Some("2160")), ("filter", Some("16")), ("stretch", Some("1")), ("rays", Some("3")), ("fog", Some("30")), ("smear", Some("0")), ("fringe", Some("0")), ("hud", Some("1")), ("compass", Some("1")), ("pause", Some("1")), ("icons", Some("1")), ("logos", Some("0")), ("frames", None), ("pace", Some("60"))])] },
 ];
+const COMPASS: usize = 15;
+const TRIGGERS: usize = 16;
+const WHOLE: usize = 17;
+/// The part so many steps below this one, as they stand on the page.
+fn below(at: usize, by: i32, last: usize) -> usize {
+    let seen = match at { WHOLE => 0, a if a < WHOLE => a + 1, a => a } as i32;
+    match (seen + by).clamp(0, last as i32) as usize { 0 => WHOLE, s if s <= WHOLE => s - 1, s => s }
+}
 
 // ---- looks.txt
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> { text.lines().map(|l| l.split('#').next().unwrap()).flat_map(str::split_whitespace).filter_map(|w| w.split_once('=')).filter(|w| w.0 == key).last().map(|w| w.1) }
 /// What a setting is, in the words of ROWS.
 fn chosen<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    match (key, value(text, key)) { ("smear" | "fringe", Some("0")) => Some("0"), ("smear" | "fringe", _) => None, (_, None | Some("0")) | ("height", Some("1080")) | ("frames", Some("30")) => None, ("width", Some(_)) => Some("wide"), (_, v) => v }
+    match (key, value(text, key)) { ("smear" | "fringe" | "logos", Some("0")) => Some("0"), ("smear" | "fringe" | "logos", _) => None, (_, None | Some("0")) | ("height", Some("1080")) | ("frames" | "pace", Some("30")) => None, ("width", Some(_)) => Some("wide"), (_, v) => v }
 }
 fn choice(text: &str, row: &Row) -> Option<usize> { row.choices.iter().position(|c| c.1.iter().all(|(k, v)| chosen(text, k) == *v)) }
 /// Writes one setting into the text and leaves the rest, remarks too, as it stands. A line of a setting that is switched off stays as a remark.
@@ -69,7 +98,7 @@ fn choose(text: &str, row: usize, to: usize) -> String {
     let mut set = |s: Set| for (k, v) in s { t = put(&t, k, *v); };
     set(ROWS[row].choices[to].1);
     // what needs another one takes it along
-    match row { 2 if to > 0 => set(ROWS[1].choices[3].1), 1 if to < 3 => set(ROWS[2].choices[0].1), 6 if to > 0 => set(ROWS[0].choices[2].1), 0 if to != 2 => set(ROWS[6].choices[0].1), _ => {} }
+    match row { 2 if to > 0 => set(ROWS[1].choices[3].1), 1 if to < 3 => set(ROWS[2].choices[0].1), 6 if to == 1 => set(ROWS[0].choices[2].1), TRIGGERS if to > 0 && chosen(text, "icons").is_none() => set(ROWS[11].choices[1].1), 7 | COMPASS if to > 0 && chosen(text, "upscale").is_none() => set(ROWS[0].choices[2].1), 0 if to != 2 => { set(ROWS[7].choices[0].1); set(ROWS[COMPASS].choices[0].1); if chosen(text, "frames").is_some() { set(ROWS[6].choices[0].1) } } _ => {} }
     if chosen(&t, "width").is_some() { let w = match value(&t, "height") { Some("1440") => "3440", Some("2160") => "5120", _ => "2560" }; t = put(&t, "width", Some(w)); }
     t
 }
@@ -186,7 +215,7 @@ const TOLD: u32 = 0x8002;
 /// How far an update is: nothing asked yet, it looks, something is there to install, it builds.
 #[derive(Clone, Copy, PartialEq)]
 enum Up { Idle, Looks, Ready, Builds }
-fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], UPDATE => [850.0, 34.0, 110.0, 30.0], STUDIO => [728.0, 34.0, 114.0, 30.0], r => [620.0, 110.0 + 36.0 * r as f32, 340.0, 31.0] } }
+fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], UPDATE => [850.0, 34.0, 110.0, 30.0], STUDIO => [728.0, 34.0, 114.0, 30.0], WHOLE => [620.0, 80.0, 340.0, 20.4], r => [620.0, 104.0 + 20.0 * r as f32, 340.0, 18.6] } }
 
 struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, up: Up, /** the first lines of what is new */ news: String, /** the developer page: whether it is open, the line chosen, the first one seen */ dev: bool, row: usize, top: usize, /** the menu in the running game */ inside: bool }
 unsafe impl Send for Launch {}
@@ -216,7 +245,7 @@ impl Launch {
         DrawTextW(self.dc, wide(t).as_ptr(), -1, &mut Rect { left: v[0], top: v[1], right: v[0] + v[2], bottom: v[1] + v[3] }, how);
     } }
     fn draw(&mut self) {
-        const LINE: u32 = 0x8824; // one line, in the middle of its height, the end of what is too long as dots; & is a plain letter
+        const LINE: u32 = 0x8924; // one line, in the middle of its height and a little over it where it must, the end of what is too long as dots; & is a plain letter
         unsafe { GdiFlush(); std::ptr::copy_nonoverlapping(self.back.as_ptr(), self.page.dots, self.back.len()); }
         if self.dev { return self.draw_dev(); }
         for p in 0..=STUDIO {
@@ -226,20 +255,20 @@ impl Launch {
             if p == PLAY { self.page.round([b[0] + 1.5, b[1] + 1.5, b[2] - 3.0, b[3] - 3.0], 7.0, AMBER, if here { 1.0 } else { 0.8 }); } else { self.page.round(b, 8.0, [26.0, 30.0, 42.0], if here { 1.0 } else { 0.85 }); }
         }
         self.text("Gaslamp", 0, [398.0, 24.0, 400.0, 60.0], PALE, LINE);
-        self.text("How it looks", 1, [400.0, 80.0, 400.0, 24.0], QUIET, LINE);
+        self.text("How it looks", 1, [400.0, 78.0, 210.0, 24.0], if self.at == WHOLE { AMBER } else { QUIET }, LINE);
         for (k, row) in ROWS.iter().enumerate() {
             let (b, now) = (place(k), choice(&self.looks, row));
             let (last, on) = (row.choices.len() - 1, now != Some(0));
             self.text(row.name, 2, [400.0, b[1], 210.0, b[3]], if k == self.at { AMBER } else { PALE }, LINE);
-            self.text(now.map_or("Set by hand in looks.txt", |n| row.choices[n].0), 1, [b[0] + 40.0, b[1], b[2] - 80.0, b[3]], if on { PALE } else { QUIET }, LINE | 1);
+            self.text(now.map_or(if k == WHOLE { "Your own mix" } else { "Set by hand in looks.txt" }, |n| row.choices[n].0), 1, [b[0] + 40.0, b[1], b[2] - 80.0, b[3]], if on { PALE } else { QUIET }, LINE | 1);
             let dim = [70.0, 74.0, 88.0];
             self.text("\u{2039}", 4, [b[0], b[1] - 3.0, 40.0, b[3]], if now == Some(0) { dim } else { AMBER }, LINE | 1);
             self.text("\u{203a}", 4, [b[0] + b[2] - 40.0, b[1] - 3.0, 40.0, b[3]], if now == Some(last) { dim } else { AMBER }, LINE | 1);
         }
         let help = ROWS.get(self.at).map_or("", |r| r.help);
         let help = if self.news.is_empty() || self.at < FOLDER { if self.at == UPDATE { "Looks for a newer Gaslamp, only when you press it. Nothing is installed without a second press." } else if self.at == STUDIO { "What the studio left in the game: other starts, test switches, every place. It plays with a copy of your saves." } else { help } } else { &self.news };
-        self.text(help, 3, [400.0, 438.0, 560.0, 54.0], QUIET, 0x810);
-        if self.inside { self.text("F1, or both sticks pressed: the menu. Arrows choose and change.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE); } else {
+        self.text(help, 3, [400.0, 446.0, 560.0, 48.0], QUIET, 0x810);
+        if self.inside { self.text("F1, or both sticks pressed: the menu. F3, or triangle here: photo mode.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE); } else {
         self.text("Game folder", 2, [400.0, 496.0, 200.0, 24.0], if self.at == FOLDER { AMBER } else { PALE }, LINE);
         self.text(if self.folder.is_empty() { "Your own copy, version 1.00: the folder with eboot.bin in it" } else { &self.folder }, 3, [400.0, 520.0, 425.0, 24.0], QUIET, LINE);
         self.text("Choose", 1, place(FOLDER), PALE, LINE | 1);
@@ -249,7 +278,19 @@ impl Launch {
         self.text(if self.inside { "Go on" } else { "Play" }, 4, place(PLAY), [24.0, 18.0, 12.0], LINE | 1);
         let (says, bad) = &self.says;
         let hint = "The first minutes in a new place may stutter while the graphics driver prepares.";
-        self.text(if self.inside && says.is_empty() { "The game goes on behind this." } else if says.is_empty() { hint } else { says }, 3, [400.0, 566.0, 340.0, 56.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
+        self.text(if self.inside && says.is_empty() { if crate::looks::looks().pause { "The game stands still." } else { "The game goes on behind this." } } else if says.is_empty() { hint } else { says }, 3, [400.0, 566.0, 340.0, 56.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
+        unsafe { GdiFlush(); }
+    }
+    /// A box to type in (`typed`).
+    fn draw_words(&mut self, t: &[String; 2]) {
+        const LINE: u32 = 0x8824;
+        unsafe { GdiFlush(); std::ptr::copy_nonoverlapping(self.back.as_ptr(), self.page.dots, self.back.len()); }
+        self.text(&t[0], 0, [398.0, 170.0, 560.0, 60.0], PALE, LINE);
+        self.page.round([398.5, 258.5, 563.0, 63.0], 9.5, AMBER, 0.9);
+        self.page.round([400.0, 260.0, 560.0, 60.0], 8.0, [26.0, 30.0, 42.0], 1.0);
+        self.text(&format!("{}_", t[1]), 0, [418.0, 260.0, 524.0, 58.0], PALE, LINE);
+        self.text("Type it and press Enter. Esc goes back.", 1, [400.0, 336.0, 560.0, 26.0], QUIET, LINE);
+        self.text("With a controller: up and down change the letter, right adds one, left takes one away, cross when done.", 1, [400.0, 362.0, 560.0, 60.0], QUIET, 0x810);
         unsafe { GdiFlush(); }
     }
     fn draw_dev(&mut self) {
@@ -291,7 +332,14 @@ impl Launch {
     fn step(&mut self, by: i32) {
         if self.at >= FOLDER { return; }
         let n = ROWS[self.at].choices.len() as i32;
-        let to = choice(&self.looks, &ROWS[self.at]).map_or(0, |c| (c as i32 + by).clamp(0, n - 1));
+        let to = choice(&self.looks, &ROWS[self.at]).map_or(if self.at == WHOLE && by > 0 { 1 } else { 0 }, |c| (c as i32 + by).clamp(0, n - 1));
+        // settings made by hand are not lost with one press
+        let mine = (self.at == WHOLE && choice(&self.looks, &ROWS[WHOLE]).is_none() && std::env::var_os("BB_LOOKS").is_none()).then(|| {
+            // and the one kept before it stays too, unless it is the same
+            if std::fs::read_to_string("looks-mine.txt").is_ok_and(|t| t != self.looks) { std::fs::rename("looks-mine.txt", "looks-mine-before.txt")?; }
+            std::fs::write("looks-mine.txt", &self.looks)
+        });
+        if let Some(Err(e)) = mine { self.says = (format!("Your own mix cannot be kept in looks-mine.txt, so nothing was changed: {e}"), true); return; }
         self.looks = choose(&self.looks, self.at, to as usize);
         let now = !self.inside || crate::looks::change(&self.looks);
         if self.inside && std::env::var_os("BB_LOOKS").is_some() { return; } // a run with settings of its own does not write them down
@@ -304,6 +352,8 @@ impl Launch {
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// Goes up with each change of what is to be seen.
 static SEEN: AtomicU32 = AtomicU32::new(0);
+/// Something else that is drawn here has changed.
+pub fn again() { SEEN.fetch_add(1, Relaxed); }
 pub fn open() -> bool { OPEN.load(Relaxed) }
 /// Whether what is open is the developer page.
 static DEV: AtomicBool = AtomicBool::new(false);
@@ -326,10 +376,12 @@ pub fn buttons(b: u32) -> bool {
     static WAS: AtomicU32 = AtomicU32::new(0);
     static LET: AtomicBool = AtomicBool::new(false);
     let new = b & !WAS.swap(b, Relaxed);
+    if crate::typed::on() { LET.store(true, Relaxed); crate::typed::buttons(new); return true; }
     if b & 6 == 6 && new & 6 != 0 { toggle(); LET.store(true, Relaxed); return true; }
     // what closed the menu is not to reach the title as well, until it is let go
     if !open() { if b == 0 { LET.store(false, Relaxed); } return LET.load(Relaxed); }
     LET.store(true, Relaxed);
+    if new & 0x1000 != 0 && !DEV.load(Relaxed) { toggle(); crate::dev::photo(); return true; }
     if new & 0x60f0 == 0 { return true; }
     if new & 0x2000 != 0 { toggle(); return true; }
     let mut it = IT.lock().unwrap();
@@ -348,10 +400,9 @@ pub fn buttons(b: u32) -> bool {
         SEEN.fetch_add(1, Relaxed);
         return true;
     }
-    let rows = FOLDER as i32;
-    let at = it.at.min(FOLDER) as i32; // here FOLDER stands for Go on
-    if new & 0x10 != 0 { it.at = (at - 1).max(0) as usize; }
-    if new & 0x40 != 0 { it.at = (at + 1).min(rows) as usize; }
+    let at = it.at.min(FOLDER); // here FOLDER stands for Go on
+    if new & 0x10 != 0 { it.at = below(at, -1, FOLDER); }
+    if new & 0x40 != 0 { it.at = below(at, 1, FOLDER); }
     if it.at >= FOLDER { it.at = PLAY; }
     if new & 0x80 != 0 { it.step(-1); }
     if new & 0x20 != 0 { it.step(1); }
@@ -366,7 +417,8 @@ pub const MOST: u64 = (SIZE.0 * SIZE.1 * 16.0) as u64;
 /// the scene is seen while it changes. It is drawn into `to` when anything of it has changed.
 pub fn panel(room: (u32, u32), to: Option<*mut u32>) -> Option<[u32; 4]> {
     static LAST: Mutex<(u32, u32, u32)> = Mutex::new((u32::MAX, 0, 0));
-    if !open() { return None; }
+    let typed = crate::typed::shown();
+    if !open() && typed.is_none() { return None; }
     let to = to?;
     let s = (room.1 as f32 * 0.72 / SIZE.1).min(room.0 as f32 * 0.94 / SIZE.0).min(2.0);
     if s < 0.3 { return None; }
@@ -381,7 +433,7 @@ pub fn panel(room: (u32, u32), to: Option<*mut u32>) -> Option<[u32; 4]> {
     it.dev = DEV.load(Relaxed);
     let now = (SEEN.load(Relaxed), room.0, room.1);
     let mut last = LAST.lock().unwrap();
-    if *last != now { *last = now; it.draw(); unsafe { std::ptr::copy_nonoverlapping(it.page.dots, to, it.page.w * it.page.h); } }
+    if *last != now { *last = now; if let Some(t) = &typed { it.draw_words(t) } else { it.draw() } unsafe { std::ptr::copy_nonoverlapping(it.page.dots, to, it.page.w * it.page.h); } }
     let away = (it.page.w as f32 * 0.37) as u32;
     Some([it.page.w as u32 - away, it.page.h as u32, it.page.w as u32, away])
 }
@@ -528,7 +580,7 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x100 => {
             let at = IT.lock().unwrap().as_ref().unwrap().at;
             let to = |p: usize| IT.lock().unwrap().as_mut().unwrap().at = p;
-            match a { 0x26 => to(at.saturating_sub(1)), 0x28 => to((at + 1).min(STUDIO)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
+            match a { 0x26 => to(below(at, -1, STUDIO)), 0x28 => to(below(at, 1, STUDIO)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
             again();
             0
         }
@@ -584,11 +636,12 @@ mod tests {
     fn settings_into_the_text() {
         let t = "# How it looks\nheight=1440     # rows\nupscale=2160    # ours\nfilter=16\nstretch=1\nrays=3          # rays\n# frames=60     # experiment\n# width=3440    # wide\n";
         let now = |t: &str| ROWS.iter().map(|r| choice(t, r)).collect::<Vec<_>>();
-        assert_eq!(now(t), [2, 3, 0, 0, 0, 0, 0, 0, 0].map(Some));
+        let row = |k: usize, v: [usize; 16]| -> Vec<Option<usize>> { v.map(Some).into_iter().chain([Some(0), (k < 2).then_some(k)]).collect() };
+        assert_eq!(now(t), row(9, [2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         let a = choose(t, 6, 1);
         assert!(a.contains("\nframes=60     # experiment\n") && now(&a)[6] == Some(1), "{a}");
         let a = choose(&a, 0, 0); // without upscaling there are no pictures in between
-        assert_eq!(now(&a), [0, 3, 0, 0, 0, 0, 0, 0, 0].map(Some), "{a}");
+        assert_eq!(now(&a), row(9, [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "{a}");
         assert_eq!(now(&choose(&a, 0, 2)), now(t));
         let a = choose(&choose(t, 5, 1), 0, 3);
         assert!(value(&a, "width") == Some("5120") && now(&a)[5] == Some(1), "{a}");
@@ -596,11 +649,24 @@ mod tests {
         assert_eq!(now(&a)[1..3], [Some(3), Some(2)], "{a}");
         assert_eq!(now(&choose(&a, 1, 1))[1..3], [Some(1), Some(0)]);
         assert_eq!(put("height=1440 filter=16 # x\n", "height", Some("2160")), "height=2160 filter=16 # x\n");
-        assert_eq!(now(""), [Some(0); 9]);
+        assert_eq!(now(""), [Some(0); 18]);
+        let mut way = vec![WHOLE]; while way.len() < 20 { way.push(below(*way.last().unwrap(), 1, FOLDER)); }
+        assert_eq!(way[..3], [WHOLE, 0, 1]); assert_eq!(way[17..], [16, FOLDER, FOLDER]); assert!(way[1..19].iter().zip(&way).all(|(b, a)| below(*b, -1, FOLDER) == *a));
+        for (k, pace) in [(1, 0), (2, 2)] { let a = now(&choose("frames=60", WHOLE, k)); assert_eq!((a[WHOLE], a[6]), (Some(k), Some(pace))); }
+        // all at once and back, and what it does not name stays
+        let a = choose("mouse=25\nnumbers=1\n", WHOLE, 1);
+        assert_eq!(now(&a), row(1, [2, 3, 2, 1, 1, 0, 0, 1, 1, 0, 2, 1, 1, 0, 1, 1]), "{a}");
+        assert_eq!(now(&choose(&a, WHOLE, 0)), row(0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0]));
+        assert_eq!((now(&choose(&a, 0, 1))[COMPASS], now(&choose("", COMPASS, 1))[0]), (Some(0), Some(2)), "the compass needs a layer of its own too");
+        assert_eq!(now(&choose("", TRIGGERS, 1))[11..17], [1, 0, 0, 0, 0, 1].map(Some), "the hints show where the buttons went");
+        let a = choose("height=1440\n", 6, 2);
+        assert!(a.contains("pace=60") && !a.contains("upscale") && now(&choose(&a, 0, 3))[6] == Some(2) && now(&choose(&a, 6, 1))[6] == Some(1) && now(&choose(&a, 6, 0))[6] == Some(0), "{a}");
         let a = choose(t, 3, 1);
         assert!(a.contains("smear=0") && now(&a)[3] == Some(1) && now(&choose(&a, 3, 0)) == now(t), "{a}");
         let a = choose(t, 4, 1);
         assert!(a.contains("fringe=0") && now(&a)[4] == Some(1) && now(&choose(&a, 4, 0)) == now(t), "{a}");
+        let a = choose("", 7, 2); // what lies over the scene can only be moved where it has a layer of its own
+        assert_eq!((now(&a)[0], now(&a)[7], now(&choose(&a, 0, 1))[7]), (Some(2), Some(2), Some(0)), "{a}");
         assert_eq!(now("height=1800")[0], None);
         assert_eq!(now(&choose("", 0, 2))[0], Some(2));
     }

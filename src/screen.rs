@@ -34,6 +34,7 @@ extern "system" {
     fn LoadCursorW(i: u64, name: u64) -> u64;
     fn LoadImageW(i: u64, name: u64, kind: u32, w: i32, h: i32, how: u32) -> u64;
     fn GetSystemMetrics(n: i32) -> i32;
+    fn GetForegroundWindow() -> u64;
     fn SetCursor(c: u64) -> u64;
     fn GetClientRect(w: u64, r: *mut Rect) -> i32;
     fn GetWindowPlacement(w: u64, p: *mut Placement) -> i32;
@@ -76,6 +77,8 @@ pub fn open(quiet: bool) -> Res<()> {
         let h = CreateWindowExW(0, name.as_ptr(), wide("Gaslamp").as_ptr(), STYLE, work.left + (room_w - cx) / 2, work.top + (room_h - cy) / 2, cx, cy, 0, 0, instance, 0);
         if h != 0 {
             SetTimer(h, 1, 1000, 0);
+            SetTimer(h, 2, 100, 0); // whose the mouse is
+            crate::mouse::begin(h);
             ShowWindow(h, if quiet { 4 } else { 5 });
             // BB_WINDOW=full: a run to be watched. It covers the whole screen, but what is typed still goes where it went before
             if quiet && std::env::var("BB_WINDOW").is_ok_and(|v| v == "full") { full(h); SetWindowPos(h, u64::MAX, 0, 0, 0, 0, 0x13); }
@@ -111,16 +114,21 @@ fn full(w: u64) { unsafe {
 extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
     match m {
         0x10 => { leave(); 0 }
+        0x100 if a == 0x1b && crate::typed::on() => { crate::typed::buttons(0x2000); 0 }
+        0x102 if crate::typed::letter(a as u16) => 0,
         0x100 if a == 0x7a => { if b >> 30 & 1 == 0 { full(w); } 0 }
         0x104 if a == 0x0d => { if b >> 30 & 1 == 0 { full(w); } 0 }
         0x106 if a == 0x0d => 0, // no sound for it
         0x100 if a == 0x70 || a == 0x1b && crate::launch::open() => { if b >> 30 & 1 == 0 { crate::launch::toggle(); } 0 } // F1: our menu; Esc closes it
         0x100 if a == 0x71 => { if b >> 30 & 1 == 0 { crate::launch::numbers(); } 0 } // F2: numbers over the picture
+        0x100 if a == 0x72 => { if b >> 30 & 1 == 0 { crate::dev::photo(); } 0 } // F3: photo mode
         0x100 if a == 0x73 => { if b >> 30 & 1 == 0 { crate::launch::studio(); } 0 } // F4: our developer menu
         0x100 if (0x74..0x78).contains(&a) => { if b >> 30 & 1 == 0 { crate::dev::key(a as usize - 0x74); } 0 } // F5 to F8: the makers' test switches
+        0xff => { crate::mouse::told(b as u64); unsafe { DefWindowProcW(w, m, a, b) } }
+        0x113 if a == 2 => { crate::mouse::hold(w, crate::looks::looks().mouse > 0 && WINDOW.load(Relaxed) == w && unsafe { GetForegroundWindow() } == w && crate::dev::plays() && !crate::launch::open()); 0 }
         WHOLE => { if FULL.load(Relaxed) != (a != 0) { full(w); } 0 }
         0x112 if a & 0xfff0 == 0xf100 => 0, // Alt alone would open a menu we do not have, and everything would wait
-        0x20 if FULL.load(Relaxed) && b & 0xffff == 1 => { unsafe { SetCursor(0) }; 1 }
+        0x20 if (FULL.load(Relaxed) || crate::mouse::ours()) && b & 0xffff == 1 => { unsafe { SetCursor(0) }; 1 }
         0x113 => {
             static LAST: AtomicU64 = AtomicU64::new(0);
             let n = crate::video::shown();

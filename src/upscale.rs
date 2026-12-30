@@ -177,8 +177,10 @@ pub fn program(flow: bool) -> Vec<u32> {
     let spot = was * to;
     let edge = (to - 1.0).to_whole();
     let mut off_far: Option<V> = None;
-    for (x, y) in [(0.0, 0.0), (-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0)] {
-        let f = p.fetch(p.given(15 + MANY as u32), (spot + p.two(x, y)).to_whole().max(p.all(&[zero, zero])).min(edge)).at(0);
+    // two points around it; one when the new picture has no more points than the old: that is as far
+    let reach = ratio.less(p.num(1.001)).choose(p.num(1.0), p.num(2.0));
+    for (x, y) in [(0.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let f = p.fetch(p.given(15 + MANY as u32), (spot + p.two(x, y) * reach).to_whole().max(p.all(&[zero, zero])).min(edge)).at(0);
         let (a, b) = ((f - w).abs() / w, (f - away).abs() / away);
         put(&mut off_far, a.min(a.mix(b, alone)), |a, b| a.min(b));
     }

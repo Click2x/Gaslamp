@@ -96,12 +96,12 @@ struct Up {
 /// A picture in between, and the place of the title's that follows it.
 struct Ours { at: u64, pic: usize, /** made, and not given to the window yet */ waits: bool, /** the window has it */ given: bool }
 /// Menus are drawn onto a picture of their own; the scene below stays as it is. Newest last in each pair.
-struct Layer { /** the menus draw with red and blue the other way round than we write the picture */ turned: Option<bool>, /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** the small map of the motion, and what is around each of its fields */ map: [usize; 2], /** the programs that make it */ maps: [u64; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64 }
+struct Layer { /** the menus draw with red and blue the other way round than we write the picture */ turned: Option<bool>, /** the picture of the title that waits for scene and layer to be put together */ open: Option<usize>, pic: usize, /** what the scene's colours are multiplied with first */ tint: usize, scenes: [usize; 2], flows: [usize; 2], /** the motion for the picture in between, without single wrong points */ calm: usize, /** the small map of the motion, and what is around each of its fields */ map: [usize; 2], /** the programs that make it */ maps: [u64; 2], /** between the last two scenes there is something */ good: bool, over: u64, halfway: u64, steady: u64, /** what of the corners shows, and whether that is worked out for this picture already */ hud: crate::hud::Hud, told: bool }
 /// What a program uses, as found when it was read; shared, so that a draw takes it along with one look.
 struct Facts { needs: Vec<Need>, /** where a need's words begin, if they stand one after the other */ runs: Vec<Option<u32>>, fixed: Vec<gcn::Fixed>, /** which of the needs it writes */ writes: Vec<usize>, /** which of the needs are only read at the number of the corner */ corners: Vec<bool>, /** where each lamp's place and colour are among the fixed words */ lamps: Vec<(usize, usize)> }
 struct Code { /** its name for `kept` */ sum: crate::kept::Id, /** a pixel program that lights with lamps */ lamps: bool, ins: Arc<Vec<gcn::Ins>>, which: Arc<Vec<[usize; 2]>>, /** translations that a thread beside works on */ coming: HashMap<Ask, std::sync::mpsc::Receiver<Res<shade::Shader>>>, facts: Arc<Facts>, words: Vec<(u64, Vec<u32>)>, number: usize, made: HashMap<Ask, Option<u64>>, /** in which picture it was last compared with memory */ seen: u64, /** something in it is not written yet, whatever it is asked with */ hopeless: bool, /** which of the title's programs it is that ours lean on */ known: Known, /** what goes from vertex to pixel: the places it writes, or those it reads */ passes: u32 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften, /** pulls the colours apart at the sides */ Fringe }
+enum Known { Other, /** works out where each point was one picture ago */ Moves, /** the shade in corners */ Shade, /** the same, with that of the picture before mixed in */ ShadeMixed, /** the first light, with a place for reflections */ First, /** puts the scene together */ Whole, /** smears what moves fast */ Smear, /** softens edges of the finished scene */ Soften, /** pulls the colours apart at the sides */ Fringe }
 struct Bound { module: u64, code: usize, own: u64, pictures: Vec<usize>, known: Known, /** its lamps send rays */ lamps: bool, /** the places that go from corners to points */ passes: u32 }
 
 /// Memory that waiting work writes, to be found quickly: small pieces by stretches of 256 bytes, others by pages of 4 KB, each with
@@ -170,7 +170,7 @@ fn woven(h: u64, x: u64) -> u64 { let v = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_
 const EVERYONES: (u32, u32) = (16, 54);
 /// A block of the title's memory of 64 KB, for the mirror on the card.
 #[derive(Clone, Copy, Default)]
-struct Block { sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool, /** it changed before where the few places do not see it */ sly: bool }
+struct Block { /** where it stood in `asked_for` */ turn: u32, sum: u64, few: u64, /** the picture it was last looked at in, and the one in which all of it was */ looked: u64, whole: u64, /** so often in a row unchanged */ calm: u16, /** not looked at again for so many pictures, as it changed so often */ rest: u16, changed: u8, /** the card has it */ there: bool, /** it changed before where the few places do not see it */ sly: bool }
 const BLOCK: u64 = 1 << 16;
 /// The layer for menus. Finer than the title's own target, as its colours are multiplied once more; and it may go below nothing, as some
 /// effects take light away that is only there once the scene is.
@@ -199,7 +199,7 @@ pub struct State {
     /// only for BB_SURE: what the blocks of the mirror held when they were copied
     shadow: HashMap<u64, Vec<u8>>,
     /// threads that look at still blocks ahead of us, and the blocks asked for in this picture
-    scout: crate::scout::Scout, asked_for: Vec<u32>,
+    scout: crate::scout::Scout, asked_before: Vec<u32>, asked_for: Vec<u32>,
     gone: Vec<(usize, u64)>,
     /// drawn pictures in the PC's memory, those of the card that go there next, and their room once it is not needed
     /** for rays: what names the solid object just bound */ stand: Option<u64>, /** and the sum of what the title says of the camera it is drawn for, 0 if not known */ eye: u64, laid: Vec<Laid>, to_lay: Vec<usize>, laid_old: Vec<(gfx::Piece, u64)>,
@@ -215,7 +215,7 @@ pub struct State {
     brought: Vec<(u64, u64, Brings)>,
     /// where textures are put in rows
     in_rows: Vec<u8>, /** the most of our own numbers one stretch of work had */ fullest: u64,
-    pending: Waiting, /** and what the picture before writes, while the card is still at it */ pending_old: Waiting, signs_old: HashMap<u64, u32>, /** what small copies of the card bring, by pages of 4 KB: place, words, picture. While the card has not done them yet, memory does not show it */ told: HashMap<u64, Vec<(u64, Arc<[u32]>, u64)>>, /** for BB_LATE: place, how much, the line of this file, picture */ wrote_by: Vec<(u64, u64, u32, u64)>, looked: Vec<(u64, u64, u64, u64)>, /** what the line that is being written writes, and which one that is */ fresh: (Waiting, u64),
+    pending: Waiting, /** and what the picture before writes, while the card is still at it */ pending_old: Waiting, signs_old: Signs, /** what small copies of the card bring, by pages of 4 KB: place, words, picture. While the card has not done them yet, memory does not show it */ told: HashMap<u64, Vec<(u64, Arc<[u32]>, u64)>>, /** for BB_LATE: place, how much, the line of this file, picture */ wrote_by: Vec<(u64, u64, u32, u64)>, looked: Vec<(u64, u64, u64, u64)>, /** what the line that is being written writes, and which one that is */ fresh: (Waiting, u64),
     /// BB_RACE=1, a test: what the card reads straight from the title's memory, and a sum of it as it was: of this picture and of the one before
     reads: HashMap<(u64, u64, u64), u64>,
     /// fills of memory that were put off: from, how much, with which two words in turn
@@ -232,7 +232,11 @@ pub struct State {
     /// work since the last time some was handed over
     since: u32,
     /// words the card will write as signs, in the order of its work
-    signs: HashMap<u64, u32>,
+    signs: Signs,
+    /// the copies in the title's memory since the card's last stop
+    row: Vec<BufferCopy>,
+    /// small copies put off: to where, and what (`due_now`). No two of them lie over each other
+    due: Vec<(u64, Arc<[u32]>)>, /** how often a place was copied to: the picture, times in it, times in the one before */ often: HashMap<(u64, u64), (u64, u32, u32)>,
     /// signs that are written at the next break: place in the title's memory, and the word
     later: std::collections::BTreeMap<u64, u32>,
     /// our own stretch into the window: for which sizes and form, for how many pictures that has held, picture and program
@@ -245,7 +249,7 @@ pub struct State {
     stretches: (((u32, u32), (u32, u32), u32), u32, Option<(usize, u64)>),
     up: Up,
     /// for rays: what they search, the camera of the picture, and how many corners each list of numbers names
-    lights: crate::fog::Lamps, fog: Option<crate::fog::Fog>,
+    lights: crate::fog::Lamps, fog: Option<crate::fog::Fog>, /** the scene that lit air still has to go into */ airless: Option<usize>,
     rays: crate::rays::Rays, camera: Option<crate::rays::Camera>, /** the depth of this picture's scene */ behind: Option<(usize, u64)>, counted: HashMap<(u64, u32), u32>,
     /// for BB_STEPS: the number of the step and the targets it draws into
     step: (u32, Vec<u32>),
@@ -265,7 +269,7 @@ pub fn work(r: &Regs, w: Work, _name: Option<String>) { let _t = took(match w { 
     if slow { s.finish()?; }
     let began = std::time::Instant::now();
     s.since += if matches!(w, Work::Dispatch { .. }) { 8 } else { 1 };
-    if s.since > 60 { s.since = 0; s.close(); s.g.send()?; count("handed over in between"); }
+    if s.since > if crate::looks::looks().pace == 60 { 240 } else { 60 } { s.since = 0; s.close(); s.g.send()?; count("handed over in between"); }
     if CARD_ON.load(Ordering::Relaxed) {
         s.next()?; s.g.begin()?;
         let f = s.frame;
@@ -346,6 +350,32 @@ fn steps_at() -> Option<&'static Press> { static N: std::sync::OnceLock<Option<P
 pub fn finish() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if let Err(e) = s.finish() { s.say(&e); } } }
 /// The same, and counts for the report why it was needed, if there was anything to wait for.
 pub fn finish_for(why: &'static str) { if STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open)) { count(why); let _t = took(why); finish(); return; } finish(); }
+/// The words the card will write as signs, by their place. Each of the 500 small copies of a picture asks for its words whether one of them
+/// is a sign, and almost never one is: which pages of 4 KB have any is known, and most questions end there.
+#[derive(Default)]
+struct Signs { all: HashMap<u64, u32>, pages: HashMap<u64, ()> }
+impl Signs {
+    fn insert(&mut self, a: u64, w: u32) { self.pages.insert(a >> 12, ()); self.all.insert(a, w); }
+    fn get(&self, a: &u64) -> Option<&u32> { self.all.get(a) }
+    fn clear(&mut self) { self.all.clear(); self.pages.clear(); }
+    /// Whether a page of this stretch may have one.
+    fn near(&self, a: u64, n: u64) -> bool { n > 0 && !self.all.is_empty() && (n >> 12 > self.pages.len() as u64 || (a >> 12..=(a + n - 1) >> 12).any(|p| self.pages.contains_key(&p))) }
+    fn within(&self, a: u64, n: u64) -> bool { self.near(a, n) && if n / 4 > self.all.len() as u64 { self.all.keys().any(|k| *k >= a && *k < a + n) } else { (a.next_multiple_of(4)..a + n).step_by(4).any(|k| self.all.contains_key(&k)) } }
+    fn forget(&mut self, a: u64, n: u64) {
+        if !self.near(a, n) { return; }
+        if n / 4 > self.all.len() as u64 { self.all.retain(|s, _| *s < a || *s >= a + n); return; }
+        for k in (a.next_multiple_of(4)..a + n).step_by(4) { self.all.remove(&k); }
+    }
+}
+#[test]
+fn signs_are_forgotten() {
+    let all = || { let mut s = Signs::default(); for k in 0..10u64 { s.insert(0x100 + 4 * k, k as u32); } s.insert(0x5000, 10); s };
+    let left = |a, n| { let mut m = all(); let had = m.within(a, n); m.forget(a, n); assert!(!m.within(a, n)); let mut v: Vec<u32> = m.all.into_values().collect(); v.sort_unstable(); assert_eq!(had, v.len() < 11); v };
+    assert_eq!(left(0x104, 8), [0, 3, 4, 5, 6, 7, 8, 9, 10]); assert_eq!(left(0x102, 3), [0, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(left(0x104, 0x1000), [0, 10]); assert_eq!(left(0x80, 0x80), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(left(0x2000, 0x100), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]); assert_eq!(left(0x4ffe, 0x10), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]); assert_eq!(left(0, 1 << 40), []);
+    assert!(!all().within(0x104, 0));
+}
 /// Words to be written when all work so far is done. While work waits to be sent, the card writes them itself, in order, and
 /// nobody has to stop for it. `false`: nothing waits, or it cannot be done so; the caller finishes and writes.
 pub fn sign(at: u64, words: &[u32]) -> bool {
@@ -354,6 +384,7 @@ pub fn sign(at: u64, words: &[u32]) -> bool {
     if !s.g.open || at % 4 != 0 || words.is_empty() || words.len() > 64 { return false; }
     let n = 4 * words.len() as u64;
     let Some(place) = s.there(at, n) else { return false };
+    if let Err(e) = s.due_now(at, n) { s.say(&e); }
     // drawing need not stop for it: they are written together at the next break
     for (k, w) in words.iter().enumerate() { s.later.insert(place + 4 * k as u64, *w); s.signs.insert(at + 4 * k as u64, *w); }
     s.writes(at, n);
@@ -378,6 +409,7 @@ pub fn measured(r: &Regs, at: u64) -> bool {
         // the title's small programs for memory are done in another way, and that needs the size
         if [(12, 0x80fc_c2ca_35a7_6c37), (19, 0xa0ab_731e_a857_a3ac), (13, SISTER), (26, 0x7692_4985_57c1_5fea)].iter().any(|(n, h)| s.sum(a, *n) == *h) || stepping() { return Ok(()); }
         done = true;
+        s.due_now(at, 12)?;
         count("compute work whose size the card made");
         s.since += 8;
         s.compute(r, [1; 3], Some(p))
@@ -404,7 +436,7 @@ pub fn counted(r: &Regs, at: u64) -> bool {
 /// How many corners a third program makes of each point, or 0: from points, into strips, up to 64 corners.
 fn points_as_strips(r: &Regs) -> u32 { let c = &r.context; if c[0x2d5] & 0x7f == 0x30 && r.user[0x242] == 1 && c[0x29b] & 63 == 2 && (3..=64).contains(&c[0x2ce]) { c[0x2ce] } else { 0 } }
 /// Whether waiting work may still write there.
-pub fn writing(at: u64, n: u64) -> bool { STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open && (s.busy(at, n) || s.signs.keys().any(|k| *k >= at && *k < at + n) || s.g.behind() && s.signs_old.keys().any(|k| *k >= at && *k < at + n)))) }
+pub fn writing(at: u64, n: u64) -> bool { STATE.lock().unwrap().as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.g.open && (s.busy(at, n) || s.signs.within(at, n) || s.g.behind() && s.signs_old.within(at, n)))) }
 /// For a look: what waiting work writes there.
 pub fn writer(at: u64) -> String { STATE.lock().unwrap().as_ref().and_then(|s| s.as_ref().ok()).map_or(String::new(), |s| format!("{:x?} of {}", s.pending.each().filter(|p| p.0 <= at && at < p.0 + p.1).collect::<Vec<_>>(), s.pending.each().count())) }
 /// Five words that waiting work writes, if they are known before it is done.
@@ -430,7 +462,7 @@ pub fn turn_over() -> bool {
     done
 }
 /// All that is written so far goes to the card; nobody waits.
-pub fn flush() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.g.open && (s.since > 0 || !s.later.is_empty()) { s.close(); s.since = 0; if let Err(e) = s.g.send() { s.say(&e); } } } }
+pub fn flush() { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { if s.g.open && (s.since > 0 || !s.later.is_empty() || !s.due.is_empty()) { if let Err(e) = s.due_now(0, u64::MAX) { s.say(&e); } s.close(); s.since = 0; if let Err(e) = s.g.send() { s.say(&e); } } } }
 /// The bookkeeping for a picture that was just shown.
 pub fn show(p: Picture, n: u64) { if let Some(Ok(s)) = &mut *STATE.lock().unwrap() { for (k, p) in s.kept.done() { s.pipes.entry(k).or_insert(crate::ahead::Pipe::Ready(p)); } if let Err(e) = s.spare() { s.say(&e); } if let Err(e) = s.lay_aside() { s.say(&e); } if let Err(e) = s.shoot(p.at, n) { s.say(&e); } } }
 
@@ -516,7 +548,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { brought: vec![], in_rows: vec![], fullest: 0, late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: HashMap::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { brought: vec![], in_rows: vec![], fullest: 0, late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: Signs::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], asked_before: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), airless: None, lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: Signs::default(), row: vec![], due: vec![], often: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -544,11 +576,11 @@ impl State {
     /// Ends a stretch of draws, and writes the signs that waited for that.
     fn close(&mut self) {
         let inside = self.inside.take().is_some();
-        if inside { unsafe { (self.g.c.cmd_end_rendering)(self.g.commands) }; }
-        if inside || !self.later.is_empty() { self.g.barrier(); }
+        if inside { unsafe { (self.g.c.cmd_end_rendering)(self.g.commands()) }; }
+        if inside || !self.later.is_empty() || self.g.owes.get() { self.g.barrier(); }
         if self.later.is_empty() { return; }
         let mut run: (u64, Vec<u32>) = (0, vec![]);
-        let write = |run: &(u64, Vec<u32>)| if !run.1.is_empty() { unsafe { (self.g.c.cmd_update_buffer)(self.g.commands, self.g.title.buffer, run.0, 4 * run.1.len() as u64, run.1.as_ptr() as *const _) } };
+        let write = |run: &(u64, Vec<u32>)| if !run.1.is_empty() { unsafe { (self.g.c.cmd_update_buffer)(self.g.commands(), self.g.title.buffer, run.0, 4 * run.1.len() as u64, run.1.as_ptr() as *const _) } };
         for (at, w) in std::mem::take(&mut self.later) {
             if run.0 + 4 * run.1.len() as u64 != at || run.1.len() == 16384 { write(&run); run = (at, vec![]); }
             run.1.push(w);
@@ -556,25 +588,28 @@ impl State {
         write(&run);
         self.g.barrier();
     }
-    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.close(); let _t = took("waiting for the card"); self.g.end()?; self.waited = true; self.since = 0; self.pending.clear(); self.signs.clear(); self.pending_old.clear(); self.signs_old.clear(); self.told.clear(); self.brought.clear(); self.reads.clear(); self.sweep(); Ok(()) }
+    fn finish(&mut self) -> Res<()> { if !self.g.open { return Ok(()); } if stepping() { println!("STEP  waits for the card"); show_here_once(); } self.due_now(0, u64::MAX)?; self.close(); let _t = took("waiting for the card"); self.g.end()?; self.waited = true; self.since = 0; self.pending.clear(); self.signs.clear(); self.pending_old.clear(); self.signs_old.clear(); self.told.clear(); self.brought.clear(); self.reads.clear(); self.sweep(); Ok(()) }
     /// The end of a picture without a wait for the card. Nothing, if it has to be waited for: while something looks at single pieces of work.
     fn turn_over(&mut self) -> Res<bool> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if racing() && std::env::var_os("BB_WAIT").is_some() && self.g.open { self.close(); self.look_soon(); self.finish()?; self.look_now(); return Ok(false); }
         if *OFF.get_or_init(|| ["BB_WAIT", "BB_AGAIN", "BB_CARD", "BB_SLOW", "BB_STEPS"].iter().any(|v| std::env::var_os(v).is_some())) || !self.g.open { return Ok(false); }
+        self.due_now(0, u64::MAX)?;
         self.close();
         let before = std::time::Instant::now();
         { let _t = took("waiting for the picture before"); self.g.wait_sent()?; }
         // the card does not keep up: for three seconds it gets less to do where that is seen least
         // A wait alone says little, there is one in any picture that takes the card 25 ms; it counts when the whole picture came late
-        let late = self.late.2.replace(std::time::Instant::now()).is_some_and(|l| l.elapsed().as_secs_f32() > 0.035);
+        // (at 60 a second each picture has half the time, and three seconds are twice as many)
+        let (due, many) = if crate::looks::looks().pace >= 60 { (0.0185, 2) } else { (0.035, 1) };
+        let late = self.late.2.replace(std::time::Instant::now()).is_some_and(|l| l.elapsed().as_secs_f32() > due);
         self.late.0 = self.late.0 * 0.8 + if late { before.elapsed().as_secs_f32() * 200.0 } else { 0.0 };
         if self.late.0 > 3.0 {
             // still late although it was spared something: more
-            if self.late.1 > self.frame { if self.late.1 < self.frame + 86 { self.late.3 = self.frame + 90; } }
+            if self.late.1 > self.frame { if self.late.1 < self.frame + 86 * many { self.late.3 = self.frame + 90 * many; } }
             // the first second all at once: what is late already must be caught up with
-            else if self.late.1 <= self.frame { self.late.3 = self.frame + 30; }
-            (self.late.0, self.late.1) = (0.0, self.frame + 90);
+            else if self.late.1 <= self.frame { self.late.3 = self.frame + 30 * many; }
+            (self.late.0, self.late.1) = (0.0, self.frame + 90 * many);
         }
         self.look_now(); self.look_soon(); self.g.turn_over()?;
         std::mem::swap(&mut self.pending, &mut self.pending_old); self.pending.clear();
@@ -601,7 +636,7 @@ impl State {
         for ((a, n, place), sum) in all {
             let (from, n) = (place & !3, n & !3);
             let Some(to) = self.g.room(n) else { count("no room to look at all the card read"); break };
-            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.own.buffer, 1, &BufferCopy { src_offset: from, dst_offset: to, size: n }) };
+            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.title.buffer, self.g.own.buffer, 1, &BufferCopy { src_offset: from, dst_offset: to, size: n }) };
             self.looked.push((a, n, self.g.own.seen + to, sum));
         }
     }
@@ -712,7 +747,37 @@ impl State {
         Ok(())
     }
     /// Fills that were put off, now that someone wants to read or change a part of that memory.
-    fn settle(&mut self, a: u64, n: u64) -> Res<()> {
+    fn settle(&mut self, a: u64, n: u64) -> Res<()> { self.due_now(a, n)?; self.fill_now(a, n) }
+    /// Copies that were put off, now that the card itself is to find them in the title's memory.
+    ///
+    /// Before most draws the title has the card copy a small table to one of a few places, the same ones up to 46 times in a picture. Each
+    /// copy ended the drawing and stopped the card twice, 500 times in a picture. But what is copied is known here (`told`), and a draw is
+    /// handed it with its own numbers. So a copy waits, and is forgotten when the next one to the same place comes.
+    fn due_now(&mut self, a: u64, n: u64) -> Res<()> {
+        if self.due.is_empty() || n == 0 || n < 1 << 40 && !self.pending.has(a, n) { return Ok(()); }
+        let end = a.saturating_add(n);
+        if !self.due.iter().any(|(to, w)| a < to + 4 * w.len() as u64 && *to < end) { return Ok(()); }
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due).into_iter().partition(|(to, w)| a < to + 4 * w.len() as u64 && *to < end);
+        self.due = later;
+        self.close(); self.g.begin()?; self.g.barrier();
+        for (to, w) in now {
+            let bytes = 4 * w.len() as u64;
+            let Some(place) = self.there(to, bytes) else { continue };
+            unsafe { (self.g.c.cmd_update_buffer)(self.g.commands(), self.g.title.buffer, place, bytes, w.as_ptr() as *const _) };
+            count("copies put off, then done");
+        }
+        self.g.barrier();
+        Ok(())
+    }
+    /// Whether the title copies to this place again and again: only such copies are put off.
+    fn usual(&mut self, to: u64, n: u64) -> bool {
+        if self.often.len() > 20000 { self.often.clear(); }
+        let e = self.often.entry((to, n)).or_insert((self.frame, 0, 0));
+        if e.0 != self.frame { *e = (self.frame, 0, if e.0 + 1 == self.frame { e.1 } else { 0 }); }
+        e.1 += 1;
+        e.1 >= 2 || e.2 >= 2
+    }
+    fn fill_now(&mut self, a: u64, n: u64) -> Res<()> {
         while let Some(i) = self.owed.iter().position(|o| a < o.0 + o.1 && o.0 < a + n) {
             let (to, n, word) = self.owed.swap_remove(i);
             let Some(place) = self.there(to, n) else { continue };
@@ -730,13 +795,13 @@ impl State {
     /// Fills the title's memory on the card's side. Two words in turn have no command of their own: the card copies a small piece again and
     /// again. Written word by word by a program, 5 MB took 22 ms of every picture in the upper ward.
     fn pour(&mut self, place: u64, n: u64, word: [u32; 2]) -> Res<()> {
-        if word[0] == word[1] { unsafe { (self.g.c.cmd_fill_buffer)(self.g.commands, self.g.title.buffer, place, n, word[0]) }; return Ok(()); }
+        if word[0] == word[1] { unsafe { (self.g.c.cmd_fill_buffer)(self.g.commands(), self.g.title.buffer, place, n, word[0]) }; return Ok(()); }
         const PIECE: u64 = 64 << 10;
         let from = match self.g.room_near(PIECE) { Some(p) => p, None => { self.finish()?; self.g.begin()?; self.g.barrier(); self.g.room_near(PIECE).ok_or("no room for a fill")? } };
         let two = word[0] as u64 | (word[1] as u64) << 32;
         unsafe { std::slice::from_raw_parts_mut((self.g.near.seen + from) as *mut u64, PIECE as usize / 8) }.fill(two);
         let c: Vec<BufferCopy> = (0..n.div_ceil(PIECE)).map(|k| BufferCopy { src_offset: from, dst_offset: place + k * PIECE, size: (n - k * PIECE).min(PIECE) }).collect();
-        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.near.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
+        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.near.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
         count("fills with two words");
         Ok(())
     }
@@ -745,7 +810,16 @@ impl State {
         if a & 3 != 0 { return None; }
         let had = self.copies.get(&(a, n)).copied();
         if let Some((p, w)) = had { if w == self.wrote { return Some(p); } }
-        if self.busy(a, n) { return None; }
+        if self.busy(a, n) {
+            // known all the same, if a copy brings it: then the draw gets it from us
+            if n % 4 != 0 || n > 64 << 10 || self.told(a, n as usize / 4).is_none() { return None; }
+            let p = self.g.room_table(n + 32)?;
+            let t = self.told(a, n as usize / 4)?;
+            unsafe { let to = (self.g.near.seen + p) as *mut u8; std::ptr::copy_nonoverlapping(t.as_ptr() as *const u8, to, n as usize); std::ptr::write_bytes(to.add(n as usize), 0, 32); }
+            count("tables handed on before they are copied");
+            self.copies.insert((a, n), (p as u32, self.wrote));
+            return Some(p as u32);
+        }
         if let Some((p, _)) = had { self.copies.insert((a, n), (p, self.wrote)); return Some(p); }
         let from = self.part(a, n)?;
         let p = self.g.room_table(n + 32)?;
@@ -757,19 +831,21 @@ impl State {
     /// Nothing for a large one, or when the card writes it.
     fn mine(&mut self, a: u64, n: u64) -> Option<u64> {
         let p = if n <= 64 << 10 { self.near(a, n) } else { None };
+        if p.is_none() { if let Err(e) = self.due_now(a, n) { self.say(&e); } }
         if let (None, Some(place)) = (p, self.there(a, n)) { self.read(a, place, n); }
         p.map(|p| p as u64)
     }
     /// The same for a table that the card itself wrote a moment ago, such as the title's grid of light: the card copies it, in its turn.
     /// Read from the title's memory by every point of the screen it cost up to 81 ms in a picture, now next to nothing.
     fn carried(&mut self, a: u64, n: u64) -> Res<Option<u32>> {
+        self.due_now(a, n)?;
         if (a | n) & 3 != 0 { return Ok(None); }
         let Some(from) = self.there(a, n) else { return Ok(None) };
         let Some(p) = self.g.room_table(n + 32) else { return Ok(None) };
         self.close(); self.g.begin()?;
         unsafe { std::ptr::write_bytes((self.g.near.seen + p + n) as *mut u8, 0, 32); }
         self.g.barrier();
-        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.near.buffer, 1, &BufferCopy { src_offset: from, dst_offset: p, size: n }) };
+        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.title.buffer, self.g.near.buffer, 1, &BufferCopy { src_offset: from, dst_offset: p, size: n }) };
         self.g.barrier();
         count("tables the card copies for itself");
         self.copies.insert((a, n), (p as u32, self.wrote));
@@ -782,9 +858,10 @@ impl State {
         let changes = arena::CHANGES.load(Ordering::Acquire);
         // a list not used a moment ago may be new in a stretch that was still for long: the title loads into it while it plays. Then a few
         // places are not enough; what is old there would be drawn as a shape across the whole picture
-        let sure = self.still.get(&(a, n)).is_none_or(|s| s.0 + 2 < self.frame);
-        let place = match self.still.get(&(a, n)) {
-            Some((frame, c, turn, p)) if *c == changes => { if *frame == self.frame && *turn == self.turn { return Some((p >> 1, p & 1 == 1)); } p >> 1 }
+        let known = self.still.get(&(a, n)).copied();
+        let sure = known.is_none_or(|s| s.0 + 2 < self.frame);
+        let place = match known {
+            Some((frame, c, turn, p)) if c == changes => { if frame == self.frame && turn == self.turn { return Some((p >> 1, p & 1 == 1)); } p >> 1 }
             _ => self.there(a, n)?,
         };
         let mut all = !self.blocks.is_empty() && !self.busy(a, n);
@@ -792,9 +869,12 @@ impl State {
             let (first, last) = (place / BLOCK, (place + n - 1) / BLOCK);
             let mut new: Vec<(u64, u64)> = vec![];
             if self.stamp.1 != self.frame {
+                // lists not used for two pictures are new again anyway (`sure`): forgotten, or a walk through the town gathers them without end
+                if self.frame % 128 == 0 && self.still.len() > 4096 { let f = self.frame; self.still.retain(|_, s| s.0 + 2 >= f); }
                 self.stamp = (self.stamp.0 + 1, self.frame);
                 let (blocks, next) = (&self.blocks, self.frame + 1);
-                let list = std::mem::take(&mut self.asked_for).into_iter().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 8 == 0)).collect();
+                std::mem::swap(&mut self.asked_for, &mut self.asked_before); self.asked_for.clear();
+                let list = self.asked_before.iter().copied().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 8 == 0)).collect();
                 self.scout.go(next, list);
             }
             let now = self.stamp.0;
@@ -804,7 +884,7 @@ impl State {
             while b <= last {
                 if let Some(end) = known(self, b) { b = end; continue; }
                 // the places of the block after the next are asked for now: one look waits for memory eight times, and there are thousands
-                if b + 2 <= last { ahead(self.g.title.seen + (b + 2) * BLOCK); }
+                if b + 2 <= last && sure { ahead(self.g.title.seen + (b + 2) * BLOCK); }
                 match self.block(b, sure) { None => all = false, Some(false) => {} Some(true) => match new.last_mut() { Some(x) if x.1 == b => x.1 += 1, _ => new.push((b, b + 1)) } }
                 b += 1;
             }
@@ -820,7 +900,7 @@ impl State {
                 for (from, to) in new {
                     if test_sure() { for b in from..to { let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) }; self.shadow.insert(b, m.to_vec()); } }
                     let c = BufferCopy { src_offset: from * BLOCK, dst_offset: from * BLOCK, size: (to - from) * BLOCK };
-                    unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.still.buffer, 1, &c) };
+                    unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.title.buffer, self.g.still.buffer, 1, &c) };
                     crate::gpu::add("blocks copied to the mirror", to - from);
                 }
                 self.g.barrier();
@@ -857,6 +937,9 @@ impl State {
         let quiet = x.calm > 16;
         x.looked = frame;
         if x.rest > 0 { x.rest -= 1; return None; }
+        // the picture before asked in much the same order: what comes after the next one is on its way while this one is looked at
+        for k in 2..4 { if let Some(next) = self.asked_before.get(x.turn as usize + k) { ahead(self.g.title.seen + *next as u64 * BLOCK); } }
+        x.turn = self.asked_for.len() as u32;
         self.asked_for.push(b as u32);
         let m = unsafe { std::slice::from_raw_parts((self.g.title.seen + b * BLOCK) as *const u8, BLOCK as usize) };
         let few = spots(m);
@@ -910,7 +993,7 @@ impl State {
         let piece = self.g.aside(size)?;
         self.g.begin()?; self.g.barrier();
         let x = &self.pics[p];
-        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, piece.buffer, 1, &plain_copy(x.width, x.height)) };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands(), x.image, IMAGE_LAYOUT_GENERAL, piece.buffer, 1, &plain_copy(x.width, x.height)) };
         self.g.barrier();
         self.laid.push(Laid { at: x.at, bytes: x.bytes, width: x.width, height: x.height, format: x.format, order: x.order, pitch: x.pitch, targeted: x.targeted, filled: x.filled, used: x.used, piece, size });
         self.replaced(p);
@@ -927,7 +1010,7 @@ impl State {
         let p = self.pics.iter().rposition(|x| x.at == a && x.format == form).ok_or("it did not come back")?;
         let again = self.g.aside(size)?;
         self.g.begin()?; self.g.barrier();
-        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, again.buffer, 1, &plain_copy(w, h)) };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands(), self.pics[p].image, IMAGE_LAYOUT_GENERAL, again.buffer, 1, &plain_copy(w, h)) };
         self.g.barrier();
         self.finish()?; // what was laid aside is only given back some pictures later
         let of = |p: gfx::Piece| unsafe { std::slice::from_raw_parts(p.seen as *const u8, size as usize) };
@@ -944,7 +1027,7 @@ impl State {
             let p = self.new_pic(at_, w, h, 1, 1, 1, form, order, pitch, bytes, 0)?;
             let l = self.laid.remove(k);
             self.g.begin()?; self.g.barrier();
-            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, l.piece.buffer, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &plain_copy(l.width, l.height)) };
+            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands(), l.piece.buffer, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &plain_copy(l.width, l.height)) };
             self.g.barrier();
             let x = &mut self.pics[p];
             (x.drawn, x.stale, x.targeted, x.filled, x.stays) = (true, false, l.targeted, l.filled, true);
@@ -1026,7 +1109,7 @@ impl State {
         let runs = needs.iter().map(|n: &Need| match &n.from[0] { From::Memory(b, off) if n.from.iter().enumerate().all(|(i, f)| matches!(f, From::Memory(c, o) if c == b && *o == off + 4 * i as u32)) => Some(*off), _ => None }).collect();
         let number = self.codes.len() + self.pipes.len() * 1000;
         let lit = if stage == Stage::Pixel { gcn::lamps_given(&ins, &which, &fixed) } else { vec![] };
-        let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR => Known::Smear, crate::looks::SOFTEN => Known::Soften, crate::looks::FRINGE => Known::Fringe, _ => Known::Other };
+        let known = match words[0].1.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) { crate::upscale::MOVES => Known::Moves, crate::rays::SHADE => Known::Shade, crate::rays::SHADE_MIXED => Known::ShadeMixed, crate::rays::FIRST => Known::First, crate::rays::WHOLE => Known::Whole, crate::looks::SMEAR | crate::looks::SMEAR_TOO => Known::Smear, crate::looks::SOFTEN => Known::Soften, crate::looks::FRINGE | crate::looks::FRINGE_TOO => Known::Fringe, _ => Known::Other };
         let passes = shade::passes(&ins, stage);
         let corners = if stage == Stage::Vertex && name == a { gcn::by_corner(&ins, &which, needs.len()) } else { vec![false; needs.len()] };
         self.codes.insert(key, Code { sum: crate::kept::code(&words), passes, known, lamps: stage == Stage::Pixel && !gcn::lamps(&ins).is_empty(), ins: Arc::new(ins), which: Arc::new(which), coming: HashMap::default(), facts: Arc::new(Facts { corners, needs, runs, fixed, writes, lamps: lit }), words, number, made: HashMap::default(), seen: self.frame, hopeless: false });
@@ -1065,7 +1148,12 @@ impl State {
             } else { for (w, f) in d.iter_mut().zip(&n.from) { match get(f) { Some(v) => *w = v, None => break } known += 1; } }
             if known < n.from.len() { if n.kind != Use::Buffer && known >= 4 { d[4..].fill(0); } else { return Err(format!("a {:?} whose description cannot be found before the program runs", n.kind)); } }
             match n.kind {
-                Use::Buffer => { let mut mirrored = None; if !self.owed.is_empty() { self.settle((d[1] as u64 & 0xff) << 32 | d[0] as u64, (d[2] as u64 * (d[1] >> 16 & 0x3fff).max(1) as u64).max(1))?; } ask.forms.push(d[3] & 0x7_ffff | (d[3] >> 19 & 15) << 19 | (d[1] >> 31) << 31);
+                Use::Buffer => { let mut mirrored = None; {
+                        let (at, size) = ((d[1] as u64 & 0xff) << 32 | d[0] as u64, (d[2] as u64 * (d[1] >> 16 & 0x3fff).max(1) as u64).max(1));
+                        if !self.owed.is_empty() { self.fill_now(at, size)?; }
+                        // a copy that was put off: `near` hands on what it brings. Else the card needs it in its place
+                        if !self.due.is_empty() && !((at | size) & 3 == 0 && size <= 64 << 10 && !writes.contains(&k) && self.busy(at, size) && self.told(at, size as usize / 4).is_some()) { self.due_now(at, size)?; }
+                    } ask.forms.push(d[3] & 0x7_ffff | (d[3] >> 19 & 15) << 19 | (d[1] >> 31) << 31);
                     // tables that every point reads, such as lights: once over the slow way, not millions of times
                     let size = d[2] as u64 * match d[1] >> 16 & 0x3fff { 0 => 1, s => s as u64 };
                     if ask.stage == Stage::Pixel && (1..=128 << 10).contains(&size) && !writes.contains(&k) {
@@ -1111,6 +1199,7 @@ impl State {
                     if t.at == 0 { ask.forms.push(9); own[16 + k] = self.empty()?; continue; }
                     let known = self.pics.len();
                     let (p, slot, kind) = self.picture(&t, n.kind == Use::Store)?;
+                    if self.airless == Some(p) { count("lit air before something reads the scene"); self.air(p)?; }
                     if steps { let x = &self.pics[p]; println!("STEP    {:?} reads {k}: {:x} {}x{} form {}/{} type {} order {:?} parts {:o} levels {}..{} -> picture {p}{} form {} {}{}", ask.stage, t.at, t.width, t.height, t.data, t.number, t.ty, tile::order(t.mode), t.choice, t.base, t.all_levels, if p >= known { " (new)" } else { "" }, x.format, if x.drawn { "drawn" } else { "from memory" }, if x.sum == 1 { ", empty" } else { "" }); }
                     ask.forms.push(t.ty | kind << 4 | self.pics[p].big as u32 * shade::BIG);
                     own[16 + k] = slot;
@@ -1130,7 +1219,7 @@ impl State {
             let (Some(lo), Some(hi)) = (get(&f.base.0), get(&f.base.1)) else { return Err("a load whose place cannot be found".into()) };
             let at = (((hi & f.base.2) as u64) << 32 | lo as u64 & !3).wrapping_add(f.off as u64) & 0xff_ffff_ffff;
             own.resize(from + (f.slot + f.words) as usize, 0);
-            late |= !self.soon(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]);
+            if !self.soon(at, &mut own[from + f.slot as usize..from + (f.slot + f.words) as usize]) { late = true; self.due_now(at, 4 * f.words as u64)?; }
         }
         // BB_GIVEN=program: what one program is given, each time that changes
         static GIVEN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1154,7 +1243,7 @@ impl State {
         if self.flat && ask.stage != Stage::Compute && menus_told() { println!("MENU    {:?} is given {}", ask.stage, fixed.iter().map(|f| format!("{:x}:{:?}", f.off / 4, (0..f.words.min(24)).map(|k| fl(own[from + (f.slot + k) as usize])).collect::<Vec<_>>())).collect::<Vec<_>>().join(" ")); }
         // When only the program itself wants them, the card copies them to it in its turn, and nobody stops. Not when we look at them as well
         let mut turned: Vec<(u64, u64, u64, u64)> = vec![];
-        if late && !lamps && !follow && !stepping() && !matches!(self.codes[&key].known, Known::Moves | Known::Shade | Known::Smear | Known::Soften | Known::Fringe) {
+        if late && !lamps && !follow && !stepping() && !matches!(self.codes[&key].known, Known::Moves | Known::Shade | Known::ShadeMixed | Known::Smear | Known::Soften | Known::Fringe) {
             let early = std::cell::Cell::new(true);
             for f in fixed {
                 let get = |f: &From| gcn::value(f, user, &|a| { if self.busy(a, 4) { early.set(false); } self.word(a) }).unwrap_or(0);
@@ -1210,9 +1299,9 @@ impl State {
         if let Some((k, v)) = other { for f in fixed.iter().filter(|f| f.base.2 == 0xffff && f.off / 4 == k) { own[from + f.slot as usize..from + (f.slot + f.words) as usize].fill(v.to_bits()); count("programs that take sharpness away, made to do nothing"); } }
         if c.known == Known::Fringe && !crate::looks::looks().fringe {
             let place = crate::looks::FRINGES.map(|o| fixed.iter().find(|f| f.base.2 == 0xffff && f.off / 4 == o && f.words == 16).map(|f| from + f.slot as usize));
-            if let [Some(red), Some(green), Some(blue)] = place {
+            if let Some(red) = place[0] {
                 let get = |own: &[u32], p: usize| -> [u32; 16] { own[p..p + 16].try_into().unwrap() };
-                for p in [green, blue] { if let Some(m) = crate::looks::together(get(&own, red), get(&own, p)) { own[p..p + 16].copy_from_slice(&m); count("colours kept together"); } }
+                for p in place[1..].iter().flatten().copied() { if let Some(m) = crate::looks::together(get(&own, red), get(&own, p)) { own[p..p + 16].copy_from_slice(&m); count("colours kept together"); } }
             }
         }
         let module = if let Some(m) = c.made.get(&ask) { *m } else {
@@ -1244,7 +1333,7 @@ impl State {
         if known == Known::Moves && crate::looks::looks().upscale > 0 && pictures.len() == 2 && own.len() >= from + crate::upscale::FROM + crate::upscale::MANY {
             self.up.moved = Some((pictures[0], pictures[1], crate::upscale::back(std::array::from_fn(|k| loaded(crate::upscale::FROM + k))), self.frame));
         }
-        if known == Known::Shade && (self.g.rays || crate::looks::looks().upscale > 0) { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.up.eye = crate::rays::Camera::from(&all); self.camera = self.up.eye.filter(|_| self.g.rays); if self.up.eye.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
+        if matches!(known, Known::Shade | Known::ShadeMixed) && (self.g.rays || crate::looks::looks().upscale > 0) { let all: Vec<f32> = own[from..].iter().map(|w| fl(*w)).collect(); self.up.eye = crate::rays::Camera::from(&all, if known == Known::Shade { crate::rays::TURN } else { crate::rays::TURN_MIXED }); self.camera = self.up.eye.filter(|_| self.g.rays); if let Some(e) = self.up.eye { crate::hud::sees(e.turn); } if self.up.eye.is_none() && self.said.insert("camera".into()) { println!("NOTE  rays: the camera's numbers are not where they should be: {all:?}"); } }
         if lamps && crate::looks::looks().fog > 0 { for (at, color) in lit { let l = crate::fog::Lamp { place: [loaded(*at), loaded(at + 1), loaded(at + 2)], reach: loaded(at + 3), color: [loaded(*color), loaded(color + 1), loaded(color + 2)], none: 0.0 }; self.lights.add(l); } }
         self.g.begin()?;
         if discs > 0 { for t in &mut turned { t.1 += 64; } own.splice(16..16, (0..16).map(|k| user.get(k).copied().unwrap_or(0))); }
@@ -1332,7 +1421,7 @@ impl State {
     fn clear(&mut self, p: usize, color: [f32; 4]) {
         self.close();
         let r = gfx::whole(IMAGE_ASPECT_COLOR_BIT);
-        unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: color }, 1, &r) };
+        unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands(), self.pics[p].image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: color }, 1, &r) };
         self.g.barrier();
     }
     /// A view: form, type as the title says it, order of the parts, first level, first layer. Gives the view and its number.
@@ -1395,9 +1484,11 @@ impl State {
     fn finer(&mut self, p: usize) -> Res<Option<usize>> {
         let x = &self.pics[p];
         let (sum, form, was, drawn) = (x.sum, x.format, x.fine, x.drawn);
-        if let Some((s, q)) = was { if s == sum { return Ok(Some(q)); } self.pics[p].fine = None; self.gone.push((q, self.frame)); }
-        if sum == 0 || drawn || !crate::finer::known(sum) { return Ok(None); }
-        let Some(f) = crate::finer::read(sum) else { return Ok(None) };
+        // a button in the hints may be drawn by us, in several ways
+        let way = crate::icons::way(sum);
+        if let Some((s, q)) = was { if s == sum.wrapping_add(way) { return Ok(Some(q)); } self.pics[p].fine = None; self.gone.push((q, self.frame)); }
+        if sum == 0 || drawn || way == 0 && !crate::finer::known(sum) { return Ok(None); }
+        let Some(f) = crate::icons::fine(sum).or_else(|| crate::finer::read(sum)) else { return Ok(None) };
         self.close(); self.g.begin()?;
         let Some(place) = self.g.room(f.points.len() as u64) else { return Ok(None) }; // another time
         let q = self.new_pic(OURS, f.width, f.height, 1, 1, f.levels, if srgb(form) { FORMAT_R8G8B8A8_SRGB } else { FORMAT_R8G8B8A8_UNORM }, None, f.width, 0, 0)?;
@@ -1407,12 +1498,12 @@ impl State {
         let mut at_ = place;
         for l in 0..f.levels {
             let c = BufferImageCopy { buffer_offset: at_, image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, mip_level: l, base_array_layer: 0, layer_count: 1 }, image_offset: Default::default(), image_extent: Extent3D { width: (f.width >> l).max(1), height: (f.height >> l).max(1), depth: 1 }, ..Default::default() };
-            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, self.g.own.buffer, self.pics[q].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands(), self.g.own.buffer, self.pics[q].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
             at_ += crate::finer::size(f.width, f.height, l) as u64;
         }
         self.g.barrier();
         count("finer pictures shown");
-        self.pics[p].fine = Some((sum, q));
+        self.pics[p].fine = Some((sum.wrapping_add(way), q));
         Ok(Some(q))
     }
     /// More levels for a picture that has room for them. The program at hand writes them, so nothing is taken from memory: that would
@@ -1428,7 +1519,7 @@ impl State {
         // where the program writes nothing there is at least nothing left of somebody else
         self.close(); self.g.begin()?;
         let r = ImageSubresourceRange { aspect_mask: IMAGE_ASPECT_COLOR_BIT, base_mip_level: old, level_count: levels - old, base_array_layer: 0, layer_count: !0 };
-        unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [0.0; 4] }, 1, &r) };
+        unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands(), image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [0.0; 4] }, 1, &r) };
         self.g.barrier();
         count("levels added in place");
         Ok(())
@@ -1494,7 +1585,7 @@ impl State {
             if x.big != y.big { self.stretched(from, to, size); break; }
             let size = points(size.0, size.1, x.big);
             let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width: (size.0 >> n).max(1), height: (size.1 >> n).max(1), depth: (x.depth >> n).max(1) }, ..Default::default() };
-            unsafe { (self.g.c.cmd_copy_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+            unsafe { (self.g.c.cmd_copy_image)(self.g.commands(), x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &c) };
         }
         self.g.barrier();
         let x = &mut self.pics[to];
@@ -1510,7 +1601,7 @@ impl State {
         let b = ImageBlit { src_subresource: part, src_offsets: all(x.big), dst_subresource: part, dst_offsets: all(y.big) };
         // whole numbers and depth cannot be mixed
         let mixes = !matches!(x.format, FORMAT_D32_SFLOAT | FORMAT_D32_SFLOAT_S8_UINT | FORMAT_R8_UINT | FORMAT_R8_SINT | FORMAT_R16_UINT | FORMAT_R16_SINT | FORMAT_R8G8_UINT | FORMAT_R8G8_SINT | FORMAT_R32_UINT | FORMAT_R32_SINT | FORMAT_R16G16_UINT | FORMAT_R16G16_SINT | FORMAT_A2B10G10R10_UINT_PACK32 | FORMAT_R8G8B8A8_UINT | FORMAT_R8G8B8A8_SINT | FORMAT_R32G32_UINT | FORMAT_R32G32_SINT | FORMAT_R16G16B16A16_UINT | FORMAT_R16G16B16A16_SINT | FORMAT_R32G32B32A32_UINT | FORMAT_R32G32B32A32_SINT);
-        unsafe { (self.g.c.cmd_blit_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &b, if mixes { FILTER_LINEAR } else { FILTER_NEAREST }) };
+        unsafe { (self.g.c.cmd_blit_image)(self.g.commands(), x.image, IMAGE_LAYOUT_GENERAL, y.image, IMAGE_LAYOUT_GENERAL, 1, &b, if mixes { FILTER_LINEAR } else { FILTER_NEAREST }) };
     }
 
     /// Makes a picture anew with more layers or levels and takes along what programs have put into the old one.
@@ -1531,7 +1622,7 @@ impl State {
             for n in 0..was.1 {
                 let part = ImageSubresourceLayers { aspect_mask: gfx::aspect(form), mip_level: n, base_array_layer: 0, layer_count: was.0 };
                 let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width: (w >> n).max(1), height: (h >> n).max(1), depth: (d >> n).max(1) }, ..Default::default() };
-                unsafe { (self.g.c.cmd_copy_image)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+                unsafe { (self.g.c.cmd_copy_image)(self.g.commands(), image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
             }
             self.g.barrier();
             let x = &mut self.pics[p];
@@ -1571,7 +1662,7 @@ impl State {
         // two words that differ say nothing about a picture whose points are smaller than both together
         if self.pics[p].filled.is_some_and(|w| w[0] != w[1]) && size_of_form(self.pics[p].format) < 8 { self.pics[p].filled = None; }
         let filled = self.pics[p].filled;
-        if filled.is_none() && !self.owed.is_empty() { self.settle(a, b - a)?; }
+        if filled.is_none() && !(self.owed.is_empty() && self.due.is_empty()) { self.settle(a, b - a)?; }
         if stepping() && filled.is_none() { if let Some((q, n)) = self.pending.each().find(|(p, n)| a < p + n && *p < b) { let x = &self.pics[p]; println!("WHY   {a:x}..{b:x} {}x{}x{} levels {} form {} drawn {} stale {} targeted {} written {q:x}+{n:x}", x.width, x.height, x.layers, x.levels, x.format, x.drawn, x.stale, x.targeted); } }
         let mut brought = None;
         if filled.is_none() && b > a && self.busy(a, b - a) {
@@ -1653,7 +1744,7 @@ impl State {
             let place = match self.g.room(data.len() as u64) { Some(p) => p, None => return Err("a picture is too large".into()) };
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.g.own.seen + place) as *mut u8, data.len()) };
             let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, mip_level: n as u32, base_array_layer: if depth > 1 { 0 } else { k }, layer_count: 1 }, image_offset: Offset3D { x: 0, y: 0, z: if depth > 1 { k as i32 } else { 0 } }, image_extent: Extent3D { width: (width >> n).max(1), height: (height >> n).max(1), depth: 1 }, ..Default::default() };
-            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands, self.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands(), self.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
         } }
         self.in_rows = table;
         self.g.barrier();
@@ -1712,21 +1803,48 @@ impl State {
         let ends = |k: fn(&BufferCopy) -> u64| (c.iter().map(k).min().unwrap(), c.iter().map(|x| k(x) + x.size).max().unwrap());
         let (f, t) = (ends(|x| x.src_offset), ends(|x| x.dst_offset));
         if f.0 < t.1 && t.0 < f.1 && c.iter().any(|x| c.iter().any(|y| x.src_offset < y.dst_offset + y.size && y.dst_offset < x.src_offset + x.size)) { return Ok(false); }
-        if !self.owed.is_empty() { for (from, to, n) in parts { self.settle(*from, *n)?; self.settle(*to, *n)?; } }
+        if !self.owed.is_empty() { for (from, to, n) in parts { self.fill_now(*from, *n)?; self.fill_now(*to, *n)?; } }
         let mut brings: Vec<(u64, Arc<[u32]>)> = vec![];
-        for (from, to, n) in parts { if *n <= 64 << 10 && *n > 0 { let mut w = vec![0u32; *n as usize / 4]; if self.soon(*from, &mut w) { brings.push((*to, w.into())); } } }
-        self.close(); self.g.begin()?; self.g.barrier();
-        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
-        self.g.barrier();
+        // those that come to the same places again and again are put off, if it is known what they bring (`due_now`)
+        let single = parts.len() <= 64 && !racing() && parts.iter().enumerate().all(|(k, x)| parts[..k].iter().all(|y| x.1 + x.2 <= y.1 || y.1 + y.2 <= x.1));
+        let mut waits = vec![];
+        c.clear();
+        for (from, to, n) in parts {
+            let mut known = false;
+            if *n <= 64 << 10 && *n > 0 { let mut w = vec![0u32; *n as usize / 4]; if self.soon(*from, &mut w) { brings.push((*to, w.into())); known = true; } }
+            if known && single && *n <= 16 << 10 && self.usual(*to, *n) { waits.push(brings.last().unwrap().clone()); }
+            else { self.due_now(*from, *n)?; self.due_now(*to, *n)?; c.push(BufferCopy { src_offset: self.there(*from, *n).unwrap(), dst_offset: self.there(*to, *n).unwrap(), size: *n }); }
+        }
+        if !c.is_empty() {
+        // The title sends hundreds of small ones in a row. Those that have nothing to do with each other need not wait for each other: the
+        // card stops once before the first, and once after the last (`Gfx::owes`)
+        let apart = |a: (u64, u64), b: (u64, u64)| a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0;
+        let joins = self.g.open && self.g.owes.get() && self.row.len() + c.len() <= 64 && c.iter().all(|x| {
+            let (from, to) = ((x.src_offset, x.size), (x.dst_offset, x.size));
+            self.row.iter().all(|r| apart(from, (r.dst_offset, r.size)) && apart(to, (r.dst_offset, r.size)) && apart(to, (r.src_offset, r.size)))
+                && [from, to].iter().all(|p| self.later.range(p.0.saturating_sub(3)..p.0 + p.1).next().is_none())
+        });
+        if joins { count("copies that need no stop of their own"); } else {
+            let stopped = self.inside.is_some() || !self.later.is_empty() || self.g.owes.get();
+            self.close(); self.g.begin()?; if !stopped { self.g.barrier(); }
+            self.row.clear();
+        }
+        unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.title.buffer, self.g.title.buffer, c.len() as u32, c.as_ptr()) };
+        self.g.owes.set(true); self.row.extend_from_slice(&c);
+        }
+        for (to, w) in waits {
+            self.g.begin()?;
+            if let Some(k) = self.due.iter().position(|d| d.0 == to && d.1.len() == w.len()) { self.due.swap_remove(k); count("copies nobody needed in their place"); } else { self.due_now(to, 4 * w.len() as u64)?; }
+            self.due.push((to, w));
+        }
         for (_, to, n) in parts {
             self.writes(*to, *n);
-            if !self.signs.is_empty() { self.signs.retain(|s, _| *s < *to || *s >= *to + *n); }
-            self.signs_old.retain(|s, _| *s < *to || *s >= *to + *n);
+            self.signs.forget(*to, *n); self.signs_old.forget(*to, *n);
             self.touched(*to, *n);
         }
         for (to, w) in brings { for page in to >> 12..=(to + 4 * w.len() as u64 - 1) >> 12 { self.told.entry(page).or_default().push((to, w.clone(), self.frame)); } }
         self.brought.extend(parts.iter().filter(|p| p.2 >= 4096).map(|(from, to, n)| (*to, *n, Brings::From(*from))));
-        crate::gpu::add("pieces of memory copied by the card", c.len() as u64);
+        crate::gpu::add("pieces of memory copied by the card", parts.len() as u64);
         Ok(true)
     }
     /// Another small program of the title copies memory word by word. When a picture lies there that was drawn, only the card
@@ -1797,13 +1915,14 @@ impl State {
         if stepping() { println!("FILL  {to:x}+{n:x} word {word:x?} one {one:?}: {:?}", self.pics.iter().filter(|p| p.at < to + n && to < p.at + p.bytes).map(|p| (format!("{:x}", p.at), p.width, p.height, p.pitch, p.layers, p.format, p.targeted, p.drawn, p.stale)).collect::<Vec<_>>()); }
         self.touched(to, n);
         self.owed.retain(|o| o.0 < to || o.0 + o.1 > to + n);
+        self.due.retain(|(o, w)| *o < to || o + 4 * w.len() as u64 > to + n);
         self.settle(to, n)?;
         if let Some(k) = one {
             let p = &mut self.pics[k]; (p.drawn, p.stale) = (true, false);
             let r = ImageSubresourceRange { aspect_mask: IMAGE_ASPECT_COLOR_BIT, level_count: 1, base_array_layer: ((to - p.at) / n) as u32, layer_count: 1, ..Default::default() };
             let image = p.image;
             self.close(); self.g.begin()?; self.g.barrier();
-            unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [from_half(word[0] as u16), from_half((word[0] >> 16) as u16), from_half(word[1] as u16), from_half((word[1] >> 16) as u16)] }, 1, &r) };
+            unsafe { (self.g.c.cmd_clear_color_image)(self.g.commands(), image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [from_half(word[0] as u16), from_half((word[0] >> 16) as u16), from_half(word[1] as u16), from_half((word[1] >> 16) as u16)] }, 1, &r) };
             self.g.barrier();
             self.owed.push((to, n, word)); count("single layers cleared");
             return Ok(true);
@@ -1832,6 +1951,8 @@ impl State {
         self.can_wait = false;
         let (b, key) = self.bind(a & 0xff_ffff_ffff, user, ask)?;
         if let Some(q) = self.open().filter(|q| b.pictures.contains(q)) { self.whole(q)?; return self.compute(r, groups, size_at); }
+        // one that writes somewhere we cannot tell: all that was put off comes first
+        if !self.due.is_empty() { let f = &self.codes[&key].facts; if f.writes.iter().any(|w| f.needs[*w].from.iter().any(|f| gcn::value(f, user, &|a| self.word(a)).is_none())) { self.due_now(0, u64::MAX)?; } }
         // The title's particles stand in two lists: large programs add new ones to the next list, or take each from this list, move it and put it
         // into the next if it lives on. One of them keeps the driver busy for 8 seconds the first time. Left out until then, particles only stand
         // still or come late: what is not taken stays in its list. The small program that sets the lists up always runs, and so does all else.
@@ -1852,9 +1973,9 @@ impl State {
         let pipe = match one.ready()? { Some(p) => p, None if particles => { count("compute left out: its program is still being made"); return Ok(()) } None => { let _t = took("making compute programs"); one.get(false, self.frame, &mut self.patience)?.unwrap() } };
         let (g, push) = (&self.g, [self.g.table.card, self.g.title.card, b.own, 0u64]);
         unsafe {
-            (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
-            (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
-            match size_at { Some(p) => (g.c.cmd_dispatch_indirect)(g.commands, g.title.buffer, p), None => (g.c.cmd_dispatch)(g.commands, groups[0], groups[1], groups[2]) }
+            (g.c.cmd_bind_pipeline)(g.commands(), PIPELINE_BIND_POINT_COMPUTE, pipe);
+            (g.c.cmd_push_constants)(g.commands(), g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+            match size_at { Some(p) => (g.c.cmd_dispatch_indirect)(g.commands(), g.title.buffer, p), None => (g.c.cmd_dispatch)(g.commands(), groups[0], groups[1], groups[2]) }
         }
         self.g.barrier();
         // the memory it writes
@@ -1867,8 +1988,7 @@ impl State {
         for (a, n) in out {
             if growing() && n >= 1 << 20 { println!("LARGE  picture {}: compute {:x} groups {groups:?} at {size_at:x?} may write {a:x}+{n:x}", self.frame, r.sh[0x20c]); }
             self.writes(a, n);
-            if !self.signs.is_empty() { self.signs.retain(|s, _| *s < a || *s >= a + n); }
-            self.signs_old.retain(|s, _| *s < a || *s >= a + n);
+            self.signs.forget(a, n); self.signs_old.forget(a, n);
             // so large a place is only "somewhere behind this address": nothing that was drawn is given up for that
             if n > 64 << 20 { note("a program that may write more than 64 MB: drawn pictures there are kept as they are"); } else { self.touched(a, n); }
         }
@@ -1928,22 +2048,23 @@ impl State {
         // mixed between points, nothing beyond the edge
         let sampler = self.sampler([0o222, 0, 1 << 20 | 1 << 22, 0])?;
         let (mut out, mut flow) = (q, 0);
-        if crate::looks::looks().frames > 30 { let jumped = crate::between::jumped(&title); if jumped { count("between: the camera jumped"); } (out, flow) = self.layer(q, !fresh && !jumped && self.ease() & 8 == 0)?; }
+        if crate::looks::looks().frames > 30 || crate::hud::wanted() { let jumped = crate::between::jumped(&title); if jumped { count("between: the camera jumped"); } (out, flow) = self.layer(q, !fresh && !jumped && self.ease() & 8 == 0)?; }
         let given = crate::upscale::Given { color: look(self, p, false)?, depth: look(self, depth, false)?, moved: look(self, moved, false)?, before: look(self, old, false)?, keep: look(self, new, true)?, out: look(self, out, true)?, flow: if flow > 0 { look(self, flow, true)? } else { 0 }, far_before: look(self, far_old, false)?, far_now: look(self, far_new, true)?, sampler,
             fresh: fresh as u32 as f32, shift: if self.up.steady { crate::upscale::shift(self.up.n) } else { [0.0; 2] }, from: whole(crate::looks::screen(MORE)), to: whole([w, h]), title };
         self.close();
         self.next()?;
         self.g.begin()?;
         let n = std::mem::size_of_val(&given) as u64;
+        if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "our upscaling".into()); }
         let place = self.g.room_near(n).ok_or("no room for our own numbers")?;
         unsafe {
             std::ptr::copy_nonoverlapping(&given as *const _ as *const u8, (self.g.near.seen + place) as *mut u8, n as usize);
             self.g.barrier();
             let g = &self.g;
             let push = [g.near.card + place, 0u64, 0, 0];
-            (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
-            (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
-            (g.c.cmd_dispatch)(g.commands, w.div_ceil(8), h.div_ceil(8), 1);
+            (g.c.cmd_bind_pipeline)(g.commands(), PIPELINE_BIND_POINT_COMPUTE, pipe);
+            (g.c.cmd_push_constants)(g.commands(), g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+            (g.c.cmd_dispatch)(g.commands(), w.div_ceil(8), h.div_ceil(8), 1);
         }
         self.g.barrier();
         count("pictures upscaled");
@@ -1976,20 +2097,24 @@ impl State {
         let (w, h) = { let x = &self.pics[q]; (x.width, x.height) };
         if self.open().is_some_and(|o| o != q) { self.lay(false)?; } // nobody asked for the last one yet
         let new = !self.up.layer.as_ref().is_some_and(|l| (self.pics[l.pic].width, self.pics[l.pic].height) == (w, h));
+        // without pictures in between only the scene, the layer and its tint are needed
+        let ours = crate::looks::looks().frames > 30;
         if new {
             let mut pic = |f: u32| self.new_pic(OURS, w, h, 1, 1, 1, f, None, w, 0, MOST);
-            let (a, calm, tint, scenes, flows) = (pic(LAYER)?, pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(TINT)?, [pic(FORMAT_R8G8B8A8_UNORM)?, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]);
+            let (a, tint, scene) = (pic(LAYER)?, pic(TINT)?, pic(FORMAT_R8G8B8A8_UNORM)?);
+            let (calm, scenes, flows) = if ours { (pic(FORMAT_R16G16B16A16_SFLOAT)?, [scene, pic(FORMAT_R8G8B8A8_UNORM)?], [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?]) } else { (0, [scene; 2], [0; 2]) };
             let mut pic = |f: u32| self.new_pic(OURS, w.div_ceil(crate::between::FIELD), h.div_ceil(crate::between::FIELD), 1, 1, 1, f, None, w.div_ceil(crate::between::FIELD), 0, MOST);
-            let map = [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?];
-            let maps = [crate::rays::pipe(&self.g, &crate::between::fields())?, crate::rays::pipe(&self.g, &crate::between::around())?];
-            let (over, halfway, steady) = (crate::rays::pipe(&self.g, &crate::between::over())?, crate::rays::pipe(&self.g, &crate::between::halfway())?, crate::rays::pipe(&self.g, &crate::between::steady())?);
-            if let Some(l) = self.up.layer.take() { for k in [l.pic, l.tint, l.calm].into_iter().chain(l.scenes).chain(l.flows).chain(l.map) { self.gone.push((k, self.frame)); } }
-            self.up.layer = Some(Layer { turned: None, open: None, pic: a, tint, scenes, flows, calm, map, maps, good: false, over, halfway, steady });
-            println!("      pictures in between: the layer for menus is ready");
+            let map = if ours { [pic(FORMAT_R16G16B16A16_SFLOAT)?, pic(FORMAT_R16G16B16A16_SFLOAT)?] } else { [0; 2] };
+            let over = crate::rays::pipe(&self.g, &crate::between::over())?;
+            let maps = if ours { [crate::rays::pipe(&self.g, &crate::between::fields())?, crate::rays::pipe(&self.g, &crate::between::around())?] } else { [0; 2] };
+            let (halfway, steady) = if ours { (crate::rays::pipe(&self.g, &crate::between::halfway())?, crate::rays::pipe(&self.g, &crate::between::steady())?) } else { (0, 0) };
+            if let Some(l) = self.up.layer.take() { let mut all: Vec<usize> = [l.pic, l.tint, l.calm].into_iter().chain(l.scenes).chain(l.flows).chain(l.map).filter(|k| *k > 0).collect(); all.sort(); all.dedup(); for k in all { self.gone.push((k, self.frame)); } }
+            self.up.layer = Some(Layer { turned: None, open: None, pic: a, tint, scenes, flows, calm, map, maps, good: false, over, halfway, steady, hud: crate::hud::given((w, h)), told: false });
+            println!("      the layer for menus is ready{}", if ours { ", with pictures in between" } else { "" });
         }
         let l = self.up.layer.as_mut().unwrap();
         l.scenes.swap(0, 1); l.flows.swap(0, 1);
-        (l.open, l.good, l.turned) = (Some(q), good && !new, None);
+        (l.open, l.good, l.turned, l.told) = (Some(q), good && !new && ours, None, false);
         let (a, tint, out) = (l.pic, l.tint, (l.scenes[1], l.flows[1]));
         self.g.begin()?;
         self.clear(a, [0.0, 0.0, 0.0, 1.0]);
@@ -2006,6 +2131,11 @@ impl State {
         let Some(q) = l.open else { return Ok(()) };
         let (pic, tint, scenes, flows, calm, steady, pipe) = (l.pic, l.tint, l.scenes, l.flows, l.calm, l.steady, if between { l.halfway } else { l.over });
         let (map, maps) = (l.map, l.maps);
+        // once a picture, so that ours in between has the same
+        if !l.told { l.hud = crate::hud::given((crate::looks::screen(MOST)[0], crate::looks::screen(MOST)[1])); }
+        l.told = between;
+        let mut hud = if between { l.hud.halfway() } else { l.hud };
+        hud.compass.swapped = (l.turned == Some(true)) as u32 as f32;
         // the layer holds what the menus' programs gave; the picture may keep red and blue the other way round
         let parts = if l.turned == Some(true) { 0xf2e } else { 0xfac };
         self.close();
@@ -2025,10 +2155,10 @@ impl State {
             let given = crate::between::Steady { flow: self.look(flows[1], false)?, out: self.look(calm, true)?, size: [w as f32, h as f32], around };
             crate::rays::run(&mut self.g, steady, &given, (w, h))?;
             if CARD_ON.load(Ordering::Relaxed) { self.g.mark(|| "between: the scene halfway".into()); }
-            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(calm, false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint, around };
+            let given = crate::between::Halfway { now, layer, out, before: self.look(scenes[0], false)?, flow: self.look(calm, false)?, flow_before: self.look(flows[0], false)?, sampler, size: [w as f32, h as f32], tint, around, hud };
             crate::rays::run(&mut self.g, pipe, &given, (w, h))?;
         } else {
-            crate::rays::run(&mut self.g, pipe, &crate::between::Over { now, layer, out, tint }, (w, h))?;
+            crate::rays::run(&mut self.g, pipe, &crate::between::Over { now, layer, out, tint, hud }, (w, h))?;
             self.up.layer.as_mut().unwrap().open = None;
         }
         Ok(())
@@ -2046,7 +2176,7 @@ impl State {
         let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
         let (width, height) = points(w, h, big);
         let c = ImageCopy { src_subresource: part, dst_subresource: part, extent: Extent3D { width, height, depth: 1 }, ..Default::default() };
-        unsafe { (self.g.c.cmd_copy_image)(self.g.commands, self.pics[t].image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+        unsafe { (self.g.c.cmd_copy_image)(self.g.commands(), self.pics[t].image, IMAGE_LAYOUT_GENERAL, self.pics[p].image, IMAGE_LAYOUT_GENERAL, 1, &c) };
         self.g.barrier();
         self.up.between.push(Ours { at: a, pic: p, waits: true, given: false });
         count("pictures in between made");
@@ -2115,7 +2245,7 @@ impl State {
             let v = ClearDepthStencilValue { depth: fl(r.context[0xb]).clamp(0.0, 1.0), stencil: r.context[0xa] & 255 };
             let parts = gfx::aspect(self.pics[p].format);
             let a = if r.context[0] & 1 == 1 && self.pics[p].layers > 1 { ImageSubresourceRange { aspect_mask: parts, level_count: 1, base_array_layer: layer, layer_count: 1, ..Default::default() } } else { gfx::whole(parts) };
-            unsafe { (self.g.c.cmd_clear_depth_stencil_image)(self.g.commands, self.pics[p].image, IMAGE_LAYOUT_GENERAL, &v, 1, &a) };
+            unsafe { (self.g.c.cmd_clear_depth_stencil_image)(self.g.commands(), self.pics[p].image, IMAGE_LAYOUT_GENERAL, &v, 1, &a) };
             self.g.barrier();
         }
         Ok(Some((p, s & 1 != 0, layer)))
@@ -2163,6 +2293,10 @@ impl State {
         (self.covers, self.bare) = (false, false);
         if self.flat && menus_told() { println!("MENU  picture {}: {count_} from {first} by list {indexed}, pixel {:x} vertex {:x} blend {:x} view {:?}", crate::video::shown(), r.sh[8], r.sh[main], c[0x1e0], (0x10f..0x115).map(|k| fl(c[k])).collect::<Vec<_>>()); }
         if crate::looks::looks().upscale > 0 { self.level(&mut colors, &mut depth, (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5))?; }
+        // The title paints its sky and the clouds over the scene once that is put together. Lit air that went in before was painted over there, and a
+        // far tower before the sky stood out as a pale shape. So the air waits for them: they write how deep they are. Smoke and sparks do not, they
+        // go over it
+        if let Some(q) = self.airless.filter(|q| dc & 4 == 0 && c[0x1e0] >> 30 & 1 == 1 && colors[0].is_some_and(|x| x.0 == *q)) { self.air(q)?; }
         // menus go onto a layer of their own, and the scene below stays free of them
         let mut mixed = None;
         if let Some(q) = self.open().filter(|q| colors.iter().flatten().any(|x| x.0 == *q)) {
@@ -2287,7 +2421,7 @@ impl State {
         let Some(pipe) = pipe else { self.key = key; left_out(); return Ok(()) };
         self.key = key;
 
-        let still_index = if indexed && prim != 0x13 && !discs { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
+        let still_index = if indexed && prim != 0x13 && !discs { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.due_now(a & !3, count_ as u64 * w + 4)?; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
 
         let mut corners = (0u64, 0u32);
         // only lists that stay as they are: one that changes could name corners there is no room for
@@ -2314,12 +2448,12 @@ impl State {
         let (mut width, mut height) = (16384, 16384);
         // the count goes into a draw command of our own, beside the corners of one point. No copy is allowed while targets are open
         let own_size = match self.sized.take() { None => None, Some(at) => {
-            self.close(); self.g.begin()?;
+            self.due_now(at, 4)?; self.close(); self.g.begin()?;
             let (from, to) = (self.there(at, 4).ok_or("a count that is not in one piece")?, self.g.room_near(16).ok_or("no room for a count")?);
             unsafe { ((self.g.near.seen + to) as *mut [u32; 4]).write_volatile([shade::corners(kind), 0, 0, 0]); }
             self.g.barrier();
             let c = BufferCopy { src_offset: from, dst_offset: to + 4, size: 4 };
-            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands, self.g.title.buffer, self.g.near.buffer, 1, &c) };
+            unsafe { (self.g.c.cmd_copy_buffer)(self.g.commands(), self.g.title.buffer, self.g.near.buffer, 1, &c) };
             self.g.barrier();
             count("draws whose number of points the card took itself");
             Some(to)
@@ -2331,7 +2465,7 @@ impl State {
             let d = match depth { Some((p, _, l)) => { let f = self.pics[p].format; let v = self.target_view(p, f, l)?; RenderingAttachmentInfo { image_view: v, image_layout: IMAGE_LAYOUT_GENERAL, load_op: ATTACHMENT_LOAD_OP_LOAD, store_op: ATTACHMENT_STORE_OP_STORE, ..Default::default() } } None => Default::default() };
             let i = RenderingInfo { render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: { let (width, height) = points(width, height, big); Extent2D { width, height } } }, layer_count: 1, color_attachment_count: a.len() as u32, p_color_attachments: at(&a[..]), p_depth_attachment: if depth.is_some() { at(&d) } else { 0 }, p_stencil_attachment: if deep == FORMAT_D32_SFLOAT_S8_UINT { at(&d) } else { 0 }, ..Default::default() };
             self.g.barrier();
-            unsafe { (self.g.c.cmd_begin_rendering)(self.g.commands, &i) };
+            unsafe { (self.g.c.cmd_begin_rendering)(self.g.commands(), &i) };
             self.inside = Some(now);
         }
         for x in colors.iter().flatten().map(|x| x.0).chain(depth.map(|d| d.0)) { self.pics[x].fresh = self.stretch; }
@@ -2404,7 +2538,7 @@ impl State {
         if between.is_some() { count("draws between two depths"); }
         let cut = Rect2D { offset: Offset2D { x: x0, y: y0 }, extent: Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
         unsafe {
-            let b = g.commands;
+            let b = g.commands();
             // only what changed since the last draw of this line of commands
             let v4 = [view.x, view.y, view.width, view.height, view.min_depth, view.max_depth].map(f32::to_bits);
             let c4 = [cut.offset.x as u32, cut.offset.y as u32, cut.extent.width, cut.extent.height];
@@ -2444,8 +2578,8 @@ impl State {
             }
         }
         count("drawn"); if discs { crate::gpu::add(if kind == 1 { "soft discs drawn" } else { "points drawn as strips" }, count_ as u64); }
-        if let (Some(p), Some((to, _))) = (&p, colors[0]) { if p.known == Known::Shade && self.g.rays && p.pictures.len() >= 2 { let (depth, face) = (p.pictures[0], p.pictures[1]); self.shade(to, depth, face)?; }
-            if p.known == Known::Whole && self.g.rays && crate::looks::looks().rays >= 3 { self.keep(to)?; if crate::looks::looks().fog > 0 { self.air(to)?; } } }
+        if let (Some(p), Some((to, _))) = (&p, colors[0]) { if matches!(p.known, Known::Shade | Known::ShadeMixed) && self.g.rays && p.pictures.len() >= 2 { let (depth, face) = (p.pictures[0], p.pictures[1]); self.shade(to, depth, face)?; }
+            if p.known == Known::Whole && self.g.rays && crate::looks::looks().rays >= 3 { self.keep(to)?; if self.airless.is_some() { count("pictures whose lit air found no place"); } self.airless = (crate::looks::looks().fog > 0).then_some(to); } }
         let _ = (v.code, p.map(|p| p.code));
         Ok(())
     }
@@ -2563,6 +2697,7 @@ impl State {
     }
     /// The air that lamps light up, into the scene that was just put together.
     fn air(&mut self, color: usize) -> Res<()> {
+        self.airless = None;
         let (lamps, many) = self.lights.take();
         let (Some(camera), Some(world), Some((depth, _))) = (self.camera, self.rays.world(self.frame), self.behind.filter(|b| self.frame <= b.1 + 1)) else { return Ok(()) };
         let (w, h) = self.points(color);
@@ -2686,6 +2821,12 @@ impl State {
     /// Saves what is shown, for a look without a window: BB_SHOT=folder, BB_SHOTS="60 300" for which pictures, or any moment
     /// BB_KEYS knows, such as "NAME+30/60".
     fn shoot(&mut self, a: u64, n: u64) -> Res<()> {
+        // photo mode; the button may come before the first picture without anything over it, so that one is let by
+        if crate::dev::TAKES.load(Ordering::Relaxed) > 0 && self.find(a, |_| true).is_some() {
+            crate::dev::TAKES.fetch_sub(1, Ordering::Relaxed);
+            let (file, p) = (crate::dev::next_photo(), self.find(a, |_| true).unwrap());
+            crate::dev::kept(match self.save(p, &file) { Ok(()) => format!("Kept as {file}"), Err(e) => format!("The picture could not be kept: {e}") });
+        }
         self.odd(a, n)?;
         let folder = match &self.shot { Some((f, times)) if times.iter().any(|t| due_at(t, n)) || left_to_show() => f.clone(), _ => return Ok(()) };
         let file = format!("{folder}/{n:05}.png");
@@ -2715,11 +2856,11 @@ impl State {
         let part = ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, layer_count: 1, ..Default::default() };
         let x = &self.pics[p]; let (w, h) = points(x.width, x.height, x.big);
         let b = ImageBlit { src_subresource: part, src_offsets: [Offset3D::default(), Offset3D { x: w as i32, y: h as i32, z: 1 }], dst_subresource: part, dst_offsets: [Offset3D::default(), Offset3D { x: W as i32, y: H as i32, z: 1 }] };
-        unsafe { (self.g.c.cmd_blit_image)(self.g.commands, x.image, IMAGE_LAYOUT_GENERAL, self.pics[small].image, IMAGE_LAYOUT_GENERAL, 1, &b, FILTER_LINEAR) };
+        unsafe { (self.g.c.cmd_blit_image)(self.g.commands(), x.image, IMAGE_LAYOUT_GENERAL, self.pics[small].image, IMAGE_LAYOUT_GENERAL, 1, &b, FILTER_LINEAR) };
         self.g.barrier();
         let place = self.g.room((W * H * 4) as u64).ok_or("no room")?;
         let c = BufferImageCopy { buffer_offset: place, image_subresource: part, image_extent: Extent3D { width: W, height: H, depth: 1 }, ..Default::default() };
-        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, self.pics[small].image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands(), self.pics[small].image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
         let seen = self.g.own.seen + place;
         self.finish()?;
         let now = unsafe { std::slice::from_raw_parts(seen as *const u8, (W * H * 4) as usize) }.to_vec();
@@ -2768,7 +2909,7 @@ impl State {
         if pressed(f) { return Err(format!("a picture of the form {f} cannot be saved yet")); }
         let place = self.g.room(w as u64 * h as u64 * size as u64).ok_or("no room")?;
         let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: if deep { IMAGE_ASPECT_DEPTH_BIT } else { IMAGE_ASPECT_COLOR_BIT }, layer_count: 1, ..Default::default() }, image_extent: Extent3D { width: w, height: h, depth: 1 }, ..Default::default() };
-        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands, image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
+        unsafe { (self.g.c.cmd_copy_image_to_buffer)(self.g.commands(), image, IMAGE_LAYOUT_GENERAL, self.g.own.buffer, 1, &c) };
         self.g.end()?;
         let m = unsafe { std::slice::from_raw_parts((self.g.own.seen + place) as *const u8, w as usize * h as usize * size) };
         if file.ends_with(".raw") { return std::fs::write(file, m).map_err(|e| format!("{file}: {e}")); }

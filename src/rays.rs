@@ -12,6 +12,9 @@ const ROOM: u64 = 96 << 20;
 
 /// The title's program for the shade in corners (as `upscale::MOVES`), and where, among the words it loads, the camera's numbers stand.
 pub const SHADE: u64 = 0x0420_d7ba_85cf_8362;
+/// The same with the shade of the picture before mixed in: the Hunter's Dream and the Lecture Building have this one. It loads four more words
+/// before the camera's turn, and reads the same two pictures first.
+pub const SHADE_MIXED: u64 = 0x0348_5c76_54b9_65a8;
 /// Its first program of light: it reads, one after the other, gloss, depth, direction, mirror colour, shade, the light of the surroundings, and
 /// a picture of reflections. In the rooms seen so far that last one is a single empty point; ours goes there, and the title weighs it by its own law.
 pub const FIRST: u64 = 0x4bf9_0cb4_7d81_b9e3;
@@ -21,6 +24,7 @@ pub const SLOT: usize = 9;
 pub const WHOLE: u64 = 0x98d05afdcbce38f7;
 pub const CAMERA: usize = 8;
 pub const TURN: usize = 48;
+pub const TURN_MIXED: usize = 52;
 
 /// What the camera is: how wide it opens across and down, two numbers that make a distance of a depth, and which way it looks.
 #[derive(Clone, Copy, Default, Debug)]
@@ -34,9 +38,9 @@ impl Camera {
         (turn, std::array::from_fn(|r| f(old.place[r]) - (0..3).map(|k| turn[r][k] * f(self.place[k])).sum::<f64>()))
     }
     /// From the numbers of the program for the corners' shade.
-    pub fn from(n: &[f32]) -> Option<Camera> {
+    pub fn from(n: &[f32], turn: usize) -> Option<Camera> {
         let m = n.get(CAMERA..CAMERA + 16)?;
-        let t = n.get(TURN..TURN + 12)?;
+        let t = n.get(turn..turn + 12)?;
         let row = |k: usize| [t[4 * k], t[4 * k + 1], t[4 * k + 2]];
         let long = |r: [f32; 3]| (r.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 0.01;
         // the camera must be a plain one, or nothing is known
@@ -281,17 +285,17 @@ impl Rays {
         for j in &mut jobs { j.0.scratch_data = at_(j.2); }
         g.barrier();
         unsafe {
-            if !self.shapes.is_empty() { let r = self.ranges.as_ptr(); (g.c.cmd_build_acceleration_structures_khr)(g.commands, 1, &low, &r as *const _ as *const _); g.barrier(); }
+            if !self.shapes.is_empty() { let r = self.ranges.as_ptr(); (g.c.cmd_build_acceleration_structures_khr)(g.commands(), 1, &low, &r as *const _ as *const _); g.barrier(); }
             for k in 0..=turn {
                 let now: Vec<usize> = (0..jobs.len()).filter(|j| jobs[*j].1 == k).collect();
                 if now.is_empty() { continue; }
                 let infos: Vec<AccelerationStructureBuildGeometryInfoKHR> = now.iter().map(|j| jobs[*j].0).collect();
                 let ranges: Vec<*const AccelerationStructureBuildRangeInfoKHR> = now.iter().map(|j| &new[*j].2 as *const _).collect();
-                (g.c.cmd_build_acceleration_structures_khr)(g.commands, infos.len() as u32, infos.as_ptr(), ranges.as_ptr() as *const _);
+                (g.c.cmd_build_acceleration_structures_khr)(g.commands(), infos.len() as u32, infos.as_ptr(), ranges.as_ptr() as *const _);
                 g.barrier();
             }
             let one = AccelerationStructureBuildRangeInfoKHR { primitive_count: things.len() as u32, ..Default::default() };
-            let r = &one as *const _; (g.c.cmd_build_acceleration_structures_khr)(g.commands, 1, &top, &r as *const _ as *const _);
+            let r = &one as *const _; (g.c.cmd_build_acceleration_structures_khr)(g.commands(), 1, &top, &r as *const _ as *const _);
         }
         g.barrier();
         self.ready = Some(card2);
@@ -539,9 +543,9 @@ pub fn run<T>(g: &mut Gfx, pipe: u64, given: &T, size: (u32, u32)) -> Res<()> {
     unsafe {
         std::ptr::copy_nonoverlapping(given as *const T as *const u8, (g.near.seen + place) as *mut u8, n);
         g.barrier();
-        (g.c.cmd_bind_pipeline)(g.commands, PIPELINE_BIND_POINT_COMPUTE, pipe);
-        (g.c.cmd_push_constants)(g.commands, g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
-        (g.c.cmd_dispatch)(g.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        (g.c.cmd_bind_pipeline)(g.commands(), PIPELINE_BIND_POINT_COMPUTE, pipe);
+        (g.c.cmd_push_constants)(g.commands(), g.layout, SHADER_STAGE_ALL, 0, 32, push.as_ptr() as *const _);
+        (g.c.cmd_dispatch)(g.commands(), size.0.div_ceil(8), size.1.div_ceil(8), 1);
     }
     g.barrier();
     let _ = (at(&0), gfx::whole);

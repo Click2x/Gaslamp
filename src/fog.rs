@@ -20,6 +20,15 @@ impl Lamp {
     fn sound(&self) -> bool { self.place.iter().chain(&self.color).all(|v| v.is_finite()) && self.reach.is_finite() && self.reach > 1e-6 && self.color.iter().all(|v| *v >= 0.0) && self.weight() > 0.0 }
     /// The faint grey light the title hangs on the player, so that they are never black: no lamp anybody could see.
     fn player(&self) -> bool { self.color[0] == self.color[1] && self.color[1] == self.color[2] && self.color[0] <= 0.5 && self.place[0].abs() < 2.0 && self.place[2] < 7.0 }
+    /// How much of it hangs in the air, 0 to 1. The title's lamps reach 15 at most in the places looked at. What reaches much farther was put there
+    /// to brighten a wall or a whole scene and is seen on nothing nearby: the film at Cainhurst has one of 40 before the castle, and all of it shone.
+    /// And what is faint but reaches over a whole room colours its dark walls, without a lamp to be seen: in the air it lay like a blue veil over
+    /// everything. Real lamps are strong (8 and more) or small (the hunters' lanterns, 2 metres).
+    fn hangs(&self) -> f32 {
+        let (far, strong) = (1.0 / self.reach.sqrt(), self.color.iter().fold(0f32, |m, c| m.max(*c)));
+        let lamp = ((strong - 2.0) / 5.0).clamp(0.1, 1.0).max(((4.5 - far) / 2.0).clamp(0.0, 1.0));
+        ((24.0 - far) / 8.0).clamp(0.0, 1.0) * lamp
+    }
     /// Whether any of it can be before the camera.
     fn seen(&self) -> bool { self.place[2] + 1.0 / self.reach.sqrt() > 0.0 }
 }
@@ -27,7 +36,12 @@ impl Lamp {
 #[derive(Default)]
 pub struct Lamps { list: Vec<Lamp>, pictures: u64 }
 impl Lamps {
-    pub fn add(&mut self, l: Lamp) { if l.sound() && l.seen() && !l.player() && !self.list.contains(&l) && self.list.len() < 1024 { self.list.push(l); } }
+    pub fn add(&mut self, mut l: Lamp) {
+        if !l.sound() { return; }
+        let k = l.hangs();
+        l.color = l.color.map(|c| c * k);
+        if l.sound() && l.seen() && !l.player() && !self.list.contains(&l) && self.list.len() < 1024 { self.list.push(l); }
+    }
     /// All of them, the brightest first; the next picture begins with none.
     pub fn take(&mut self) -> ([Lamp; MANY], usize) {
         let mut l = std::mem::take(&mut self.list);
@@ -217,11 +231,20 @@ mod tests {
     }
     #[test]
     fn a_lamp_counts_once_and_the_brightest_come_first() {
-        let l = |z: f32, c: f32| Lamp { place: [0.0, 0.0, z], reach: 0.01, color: [c, c, 0.5 * c], none: 0.0 };
+        let l = |z: f32, c: f32| Lamp { place: [0.0, 0.0, z], reach: 0.01, color: [10.0 * c, 10.0 * c, 5.0 * c], none: 0.0 };
         let mut all = Lamps::default();
         for x in [l(5.0, 1.0), l(5.0, 1.0), l(6.0, 3.0), l(-20.0, 9.0), l(5.0, f32::NAN), l(5.0, 0.0)] { all.add(x); }
         let (first, n) = all.take();
         assert_eq!((n, first[0], first[1], first[2]), (2, l(6.0, 3.0), l(5.0, 1.0), Lamp::default()));
         assert_eq!(all.take().1, 0);
+        // a lamp that lights a whole scene is no lamp in the air, and between the two nothing jumps
+        for reach in [15.0f32, 20.0, 40.0] { all.add(Lamp { reach: 1.0 / (reach * reach), ..l(5.0, 1.0) }); }
+        let (two, n) = all.take();
+        assert_eq!(n, 2);
+        assert!(two[..2].iter().all(|x| (x.color[0] - if x.reach > 0.004 { 10.0 } else { 5.0 }).abs() < 0.1));
+        // measured in the title: a torch, a hunters' lantern, and the blue of a dark room
+        let much = |reach: f32, color: [f32; 3]| Lamp { place: [0.0; 3], reach: 1.0 / (reach * reach), color, none: 0.0 }.hangs();
+        assert_eq!((much(5.0, [12.0, 9.1, 6.9]), much(2.0, [3.6, 4.3, 6.4])), (1.0, 1.0));
+        assert!(much(6.0, [0.6, 1.4, 3.0]) < 0.21 && much(15.0, [0.5, 0.9, 2.0]) < 0.11);
     }
 }

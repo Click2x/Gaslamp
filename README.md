@@ -14,7 +14,7 @@ Gaslamp loads the game's program from your own copy and runs it on Windows. Ever
 | Title screen, menus, character creator, opening scene | Sound and films are new and were only tried for minutes |
 | Saving, and going on with a save | Most of each place: twelve were visited for under a minute each, and nobody has played for long |
 | Walking and looking around in twelve places, among them Central Yharnam, the Hunter's Dream, the Cathedral Ward and Cainhurst | Graphics cards other than the RTX 3090 are untested |
-| 29 to 30 pictures per second (the game's own limit is 30); also in the fight in Central Yharnam with ultra wide, ray tracing and the 60 mode all on, except for a second or two on the first visit after an update | Typing a name, mouse, vibration on PlayStation controllers |
+| 29 to 30 pictures per second (the game's own limit is 30); also in the fight in Central Yharnam with ultra wide, ray tracing and the 60 mode all on, except for a second or two on the first visit after an update | Vibration on PlayStation controllers |
 
 Some system functions are still missing or simplified, so expect it to stop in places nobody has been to.
 
@@ -28,6 +28,15 @@ Set in the launcher, in the menu over the running game (F1, or both sticks press
 - **Clearer in movement:** the console's movement blur can be switched off
 - **No colour fringes:** the console pulls red, green and blue apart towards the sides, like a cheap lens; that can be switched off too
 - **Fog in the light (off):** lamps light up the air around them, and what stands in between throws a shadow into it
+- **A quiet screen:** health, items and echoes fade away while nothing happens and come back when they matter; if you like, with the items at the bottom, or at the very edges of a wide screen
+- **A compass:** with a red mark where you fell and lost your echoes
+- **Attacks on the triggers:** if you like, the shoulder buttons and triggers of a controller change places, and so do the hints
+- **One switch for all of it:** "How it looks" in the launcher goes from the console's look to the whole remaster, at 30 or at a real 60, and back; a mix of your own is kept in `looks-mine.txt`, the one before it in `looks-mine-before.txt`
+- **A real pause:** the game stands still while our menu is open
+- **Photo mode:** F3 stops the world, hides the bars and lets you fly the camera, zoom, tilt and keep the picture at full size
+- **Mouse and keyboard:** the mouse turns the camera itself, and the hints can show keys, or the buttons of an Xbox controller, drawn sharp
+- **A wider view:** the camera can open further than on the console
+- **Straight to the title:** without the makers' names
 - **Pictures in between (experiment, off):** shows close to 60 pictures per second in most scenes, with visible faults at edges in fast camera turns
 
 ## Keys for the curious
@@ -37,6 +46,7 @@ The studio left its own test switches in the game, turned off. Here they work, w
 | Key | What it does |
 | --- | --- |
 | F2 | Numbers at the bottom of the picture: pictures per second, then everything, then off |
+| F3 | Photo mode |
 | F5 | The studio's free camera. First it flies (left stick or W A S D to move, right stick or I J K L to look, L2 and R2 down and up, L1 slow, R1 fast) and your hunter stands still; press again and it stays where it is while you play on; press again and it is off |
 | F6 | You cannot die |
 | F7 | Enemies stand still |

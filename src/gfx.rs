@@ -27,6 +27,8 @@ const LINES: usize = 160;
 struct Other { own: Piece, near: Piece, lines: Vec<u64>, fronts: Vec<u64>, fences: [u64; 2], /** how many pictures were handed over without a wait */ sent: u64 }
 /// How many of those are done; all bits set when the card is lost.
 static DONE: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+/// The same number to look at without holding anybody up: it is asked thousands of times in a picture.
+static DONE_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Does this on a thread of its own when all handed over before it is done.
 pub fn after(what: impl FnOnce() + Send + 'static) {
     type What = Box<dyn FnOnce() + Send>;
@@ -102,10 +104,10 @@ pub struct Gfx {
     /// the card can sort points out by their depth before any program runs for them
     pub bounds: bool,
     pub set: u64, pub layout: u64, pub cache: u64,
-    /** for each line another one, done before it: copies the line's draws turn out to need while it is written; and whether it is begun */ fronts: Vec<u64>, front: bool, /** what the picture before uses while the card is still at it */ other: Other, pub commands: u64, /** the lines of commands that are taken in turn, and which one is written now */ lines: [u64; LINES], turn: usize, /** goes up with each line begun: nothing that was set before holds in it */ pub line: u64, fence: u64, pub open: bool, dead: bool,
+    /** for each line another one, done before it: copies the line's draws turn out to need while it is written; and whether it is begun */ fronts: Vec<u64>, front: bool, /** what the picture before uses while the card is still at it */ other: Other, /** the line that is written now */ now: u64, /** nothing was written since the last stop of the card */ stopped: std::cell::Cell<bool>, /** the lines of commands that are taken in turn, and which one is written now */ lines: [u64; LINES], turn: usize, /** goes up with each line begun: nothing that was set before holds in it */ pub line: u64, fence: u64, pub open: bool, dead: bool,
     pub own: Piece, pub used: u64, /** the same on the card itself, if it lets us write there: for the numbers of each draw */ pub near: Piece, pub used_near: u64, /** the card's own copy of the title's memory, as far as it stays the same: shapes, for example. The same places as in `title` */ pub still: Piece, /** how that is given memory only where it is used */ pub mirror: Option<Mirror>, /** the sign that this was done, how often it was, and up to where the card was waited for since */ given: (u64, u64, u64),
     /// the title's memory: one buffer over the block; the table of its pages
-    pub title: Piece, pub table: Piece,
+    pub title: Piece, pub table: Piece, /** a copy was written whose stop is still to come: what follows must stop first (`barrier`) */ pub owes: std::cell::Cell<bool>,
     next: [u32; 3],
     /// places in the set that were given back; what all pictures take on the card, in bytes
     free: [Vec<u32>; 3], /** large pieces of the card's memory that many pictures share */ blocks: Vec<Shared>, pub held: u64,/** the most for pictures on this card */ pub many: u64, /** and that a new one did not fit into that */ pub short: bool,
@@ -210,7 +212,7 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { bounds: can.depth_bounds == 1, rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, commands: lines[0], lines, fronts, front: false, other, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), mirror: None, given: (0, 0, 0), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES, short: false };
+        let mut g = Gfx { owes: Default::default(), bounds: can.depth_bounds == 1, rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, now: lines[0], stopped: Default::default(), lines, fronts, front: false, other, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), mirror: None, given: (0, 0, 0), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES, short: false };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
         let card = (0..g.kinds.memory_heap_count as usize).filter(|k| g.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| g.kinds.memory_heaps[k].size).max().unwrap_or(0);
@@ -341,7 +343,7 @@ impl Gfx {
         self.begin()?;
         if self.other.own.buffer == 0 { self.other.own = self.buffer(OWN, true)?; self.other.near = self.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| self.buffer(NEAR, true))?; }
         self.barrier();
-        ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
+        ok((self.c.end_command_buffer)(self.now), "the end of the commands")?;
         self.open = false;
         let (b, many) = self.both()?;
         self.settle()?;
@@ -356,17 +358,18 @@ impl Gfx {
             let r = (c.wait_for_fences)(device, 1, &fence, 1, 20_000_000_000);
             if r == 0 { (c.reset_fences)(device, 1, &fence); }
             *DONE.0.lock().unwrap() = if r == 0 { n } else { u64::MAX };
+            DONE_NOW.store(if r == 0 { n } else { u64::MAX }, std::sync::atomic::Ordering::Release);
             DONE.1.notify_all();
         });
         std::mem::swap(&mut self.own, &mut self.other.own); std::mem::swap(&mut self.near, &mut self.other.near);
         for (a, b) in self.lines.iter_mut().zip(&mut self.other.lines) { std::mem::swap(a, b); }
         std::mem::swap(&mut self.fronts, &mut self.other.fronts);
-        self.turn = 0; self.commands = self.lines[0]; (self.used, self.used_near) = (0, 0);
+        self.turn = 0; self.now = self.lines[0]; (self.used, self.used_near) = (0, 0);
         self.begin()?;
         Ok(n)
     } }
     /// Whether the picture before is still at work.
-    pub fn behind(&self) -> bool { self.other.sent > 0 && *DONE.0.lock().unwrap() < self.other.sent }
+    pub fn behind(&self) -> bool { self.other.sent > 0 && DONE_NOW.load(std::sync::atomic::Ordering::Acquire) < self.other.sent }
     /// Comes back when the picture before is done.
     pub fn wait_sent(&mut self) -> Res<()> {
         let sent = self.other.sent;
@@ -377,41 +380,47 @@ impl Gfx {
     }
 
     // ---- the line of commands
+    /// Where the next command is written. Whoever asks writes something, so the next `barrier` is needed again.
+    pub fn commands(&self) -> u64 { self.stopped.set(false); self.now }
     pub fn begin(&mut self) -> Res<()> { unsafe {
         if self.dead { return Err("the card has stopped answering; nothing more is drawn".into()); }
         if self.open { return Ok(()); }
         let i = CommandBufferBeginInfo { flags: COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, ..Default::default() };
-        ok((self.c.begin_command_buffer)(self.commands, &i), "new commands")?;
-        for p in [PIPELINE_BIND_POINT_GRAPHICS, PIPELINE_BIND_POINT_COMPUTE] { (self.c.cmd_bind_descriptor_sets)(self.commands, p, self.layout, 0, 1, &self.set, 0, std::ptr::null()); }
+        ok((self.c.begin_command_buffer)(self.commands(), &i), "new commands")?;
+        self.bind();
         self.open = true; self.line += 1;
         Ok(())
     } }
+    /// Our set of everything, for the line that is being written.
+    pub fn bind(&self) { for p in [PIPELINE_BIND_POINT_GRAPHICS, PIPELINE_BIND_POINT_COMPUTE] { unsafe { (self.c.cmd_bind_descriptor_sets)(self.commands(), p, self.layout, 0, 1, &self.set, 0, std::ptr::null()) }; } }
     /// Copies from the title's memory to `near`, done before all of the line that is being written.
     pub fn before(&mut self, c: &[BufferCopy]) -> Res<()> { unsafe {
-        let line = std::mem::replace(&mut self.commands, self.fronts[self.turn]);
+        let line = std::mem::replace(&mut self.now, self.fronts[self.turn]);
         if !self.front {
-            let r = (self.c.begin_command_buffer)(self.commands, &CommandBufferBeginInfo { flags: COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, ..Default::default() });
-            if r != 0 { self.commands = line; return ok(-1, "new commands for copies"); }
+            let r = (self.c.begin_command_buffer)(self.commands(), &CommandBufferBeginInfo { flags: COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, ..Default::default() });
+            if r != 0 { self.now = line; return ok(-1, "new commands for copies"); }
             self.front = true; self.barrier();
         }
-        (self.c.cmd_copy_buffer)(self.commands, self.title.buffer, self.near.buffer, c.len() as u32, c.as_ptr());
-        self.commands = line;
+        (self.c.cmd_copy_buffer)(self.commands(), self.title.buffer, self.near.buffer, c.len() as u32, c.as_ptr());
+        self.now = line;
         Ok(())
     } }
     /// What is handed over: the line, and before it the copies it needs.
     fn both(&mut self) -> Res<([CommandBufferSubmitInfo; 2], u32)> {
         let one = |b: u64| CommandBufferSubmitInfo { command_buffer: b, ..Default::default() };
-        if !std::mem::take(&mut self.front) { return Ok(([one(self.commands), one(0)], 1)); }
-        let line = std::mem::replace(&mut self.commands, self.fronts[self.turn]);
+        if !std::mem::take(&mut self.front) { return Ok(([one(self.now), one(0)], 1)); }
+        let line = std::mem::replace(&mut self.now, self.fronts[self.turn]);
+        self.stopped.set(false); // that was said of the other line
         self.barrier();
-        self.commands = line;
+        self.stopped.set(false);
+        self.now = line;
         ok(unsafe { (self.c.end_command_buffer)(self.fronts[self.turn]) }, "the end of the copies")?;
         Ok(([one(self.fronts[self.turn]), one(line)], 2))
     }
     /// Notes when the card has done all before this; what follows is counted as `what` up to the next mark.
     pub fn mark(&mut self, what: impl FnOnce() -> String) {
         if self.clock.0 == 0 || !self.open || self.marks.len() >= MARKS as usize { return; }
-        unsafe { (self.c.cmd_write_timestamp2)(self.commands, PIPELINE_STAGE_2_ALL_COMMANDS_BIT, self.clock.0, self.marks.len() as u32) };
+        unsafe { (self.c.cmd_write_timestamp2)(self.now, PIPELINE_STAGE_2_ALL_COMMANDS_BIT, self.clock.0, self.marks.len() as u32) };
         self.marks.push(what());
     }
     /// After a wait: how long the card took for each piece.
@@ -434,14 +443,14 @@ impl Gfx {
         if !self.open || self.turn + 1 >= LINES { return Ok(()); }
         self.barrier();
         if !self.marks.is_empty() { self.mark(|| "nothing to do".into()); }
-        ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
+        ok((self.c.end_command_buffer)(self.now), "the end of the commands")?;
         self.open = false;
         let (b, many) = self.both()?;
         self.settle()?;
         let w = SemaphoreSubmitInfo { semaphore: self.given.0, value: self.given.1, stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ..Default::default() };
         let s = SubmitInfo2 { wait_semaphore_info_count: (self.given.1 > self.given.2) as u32, p_wait_semaphore_infos: at(&w), command_buffer_info_count: many, p_command_buffer_infos: at(&b), ..Default::default() };
         { let _q = QUEUE.lock().unwrap(); ok((self.c.queue_submit2)(self.queue, 1, &s, 0), "sending the commands")?; }
-        self.turn += 1; self.commands = self.lines[self.turn];
+        self.turn += 1; self.now = self.lines[self.turn];
         self.begin()?;
         if !self.marks.is_empty() { self.mark(|| "the start of a line".into()); }
         Ok(())
@@ -451,7 +460,7 @@ impl Gfx {
         if !self.open { return Ok(()); }
         self.barrier();
         if !self.marks.is_empty() { self.mark(|| "nothing to do".into()); }
-        ok((self.c.end_command_buffer)(self.commands), "the end of the commands")?;
+        ok((self.c.end_command_buffer)(self.now), "the end of the commands")?;
         self.open = false;
         let (b, many) = self.both()?;
         self.settle()?;
@@ -462,7 +471,7 @@ impl Gfx {
         let r = (self.c.wait_for_fences)(self.device, 1, &self.fence, 1, 20_000_000_000);
         if r != 0 { self.dead = true; return Err(format!("Vulkan: the card is not done after 20 seconds, or lost (answer {r})")); }
         ok((self.c.reset_fences)(self.device, 1, &self.fence), "the sign")?;
-        self.turn = 0; self.commands = self.lines[0]; self.given.2 = self.given.1;
+        self.turn = 0; self.now = self.lines[0]; self.given.2 = self.given.1;
         self.wait_sent()?;
         self.tell();
         Ok(())
@@ -470,10 +479,14 @@ impl Gfx {
     /// Time to send everything, before the next draw.
     pub fn full(&self) -> bool { self.used > OWN / 2 || self.used_near > NEAR_FULL }
     /// Everything before is finished and seen by everything after.
-    pub fn barrier(&self) { unsafe {
+    pub fn barrier(&self) {
+        self.owes.set(false);
+        if self.stopped.get() { crate::gpu::count("stops of the card that stood there already"); return; }
+        crate::gpu::count("stops of the card"); unsafe {
         let m = MemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: ACCESS_2_MEMORY_WRITE_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT | PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT | ACCESS_2_HOST_READ_BIT, ..Default::default() };
         let d = DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at(&m), ..Default::default() };
-        (self.c.cmd_pipeline_barrier2)(self.commands, &d);
+        (self.c.cmd_pipeline_barrier2)(self.now, &d);
+        self.stopped.set(true);
     } }
     /// Room for our own data until the card is done: its place in `own`, or nothing when the commands must be sent first.
     pub fn room(&mut self, size: u64) -> Option<u64> { let a = self.used.next_multiple_of(256); if a + size > OWN { return None; } self.used = a + size; Some(a) }
@@ -515,10 +528,10 @@ impl Gfx {
         let b = ImageMemoryBarrier2 { src_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_stage_mask: PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_access_mask: ACCESS_2_MEMORY_READ_BIT | ACCESS_2_MEMORY_WRITE_BIT, new_layout: IMAGE_LAYOUT_GENERAL, image, subresource_range: whole(aspect(i.format)), src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX, ..Default::default() };
         let d = DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: at(&b), ..Default::default() };
         self.begin()?;
-        (self.c.cmd_pipeline_barrier2)(self.commands, &d);
+        (self.c.cmd_pipeline_barrier2)(self.commands(), &d);
         // what lay in the block before must not show: some pictures are looked at before anything is put into them
         if share && !(FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&i.format) {
-            (self.c.cmd_clear_color_image)(self.commands, image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [0.0; 4] }, 1, &whole(IMAGE_ASPECT_COLOR_BIT));
+            (self.c.cmd_clear_color_image)(self.commands(), image, IMAGE_LAYOUT_GENERAL, &ClearColorValue { float32: [0.0; 4] }, 1, &whole(IMAGE_ASPECT_COLOR_BIT));
             self.barrier();
         }
         self.held += r.size;

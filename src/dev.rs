@@ -65,11 +65,12 @@ fn set(k: usize, on: bool) { let b = BASE.load(Relaxed); if b != 0 { for a in KE
 /// F5 to F8, as 0 to 3.
 pub fn key(k: usize) {
     if BASE.load(Relaxed) == 0 { return; }
+    if k == 0 && photographs() { return; } // the camera is photo mode's
     if k == 0 { CAMERA.store((CAMERA.load(Relaxed) + 1) % 3, Relaxed); } else { ON.fetch_xor(1 << k, Relaxed); }
     println!("DEV   F{}: camera {}, switches {:#x}", k + 5, CAMERA.load(Relaxed), ON.load(Relaxed));
 }
 /// The same for runs that follow a plan: "NAME+30:f5".
-pub fn planned(keys: u32) { static WAS: AtomicU32 = AtomicU32::new(0); let was = WAS.swap(keys, Relaxed); let new = keys & !was; for k in 0..4 { if new & 1 << k != 0 { key(k) } } if new & 16 != 0 { crate::launch::studio(); } }
+pub fn planned(keys: u32) { static WAS: AtomicU32 = AtomicU32::new(0); let was = WAS.swap(keys, Relaxed); let new = keys & !was; for k in 0..4 { if new & 1 << k != 0 { key(k) } } if new & 16 != 0 { crate::launch::studio(); } if new & 32 != 0 { photo(); } if new & 64 != 0 { crate::launch::toggle(); } }
 /// While the camera flies the controller is ours and the title sees nothing pressed. Where there is no camera to fly, as in the first
 /// menu, the title keeps it.
 pub fn takes(h: &(u32, [u8; 4], [u8; 2])) -> bool { HELD.store(h.0, Relaxed); let flies = CAMERA.load(Relaxed) == 1 && FLIGHT.lock().unwrap().as_ref().is_some_and(|f| f.at.elapsed().as_secs_f32() < 0.5); *HANDS.lock().unwrap() = if flies { *h } else { (0, [128; 4], [0; 2]) }; flies }
@@ -130,6 +131,7 @@ pub fn says() -> Option<[String; 2]> {
             else if WAY.lock().unwrap().is_some() { [at, "On the way".into()] }
             else { [at, "F5 fly".into()] });
     }
+    if photographs() { return says_photo(); }
     let (c, on) = (CAMERA.load(Relaxed), ON.load(Relaxed));
     if c == 0 && on == 0 { return None; }
     let camera = ["", "F5 Free camera: L2 R2 down and up, L1 slow, R1 fast", "F5 The camera stays here, you play on"][c as usize].to_string();
@@ -225,6 +227,10 @@ unsafe extern "sysv64" fn step(o: u64) { unsafe {
     for k in 1..4 { if (on | was) >> k & 1 != 0 { set(k, on >> k & 1 != 0) } }
     if VIEW.load(Relaxed) == 1 { view(); }
     if WHO.load(Relaxed) != 0 { ask(); }
+    let menu = title_menu(); IN_MENU.store(menu, Relaxed);
+    crate::hud::tick(has(), menu, stands());
+    if photographs() && WHO.load(Relaxed) == 0 { photo(); } // a loading screen: there is nothing to look at
+    stand();
     let want = CAMERA.load(Relaxed);
     let (seen, games, theirs) = ((o + SEEN_IS as u64) as *mut u32, *((o + GAMES as u64) as *const u64), *((o + THEIRS as u64) as *const u64));
     let mut flight = FLIGHT.lock().unwrap();
@@ -240,7 +246,8 @@ unsafe extern "sysv64" fn step(o: u64) { unsafe {
         let g = flight.as_mut().unwrap();
         let t = g.at.elapsed().as_secs_f32().min(0.1);
         g.at = Instant::now();
-        if want == 1 { fly(m, g.side, &HANDS.lock().unwrap(), t); }
+        if want == 1 && photographs() { frame(m, &mut *((theirs + 0x50) as *mut f32), g.side, t); }
+        else if want == 1 { fly(m, g.side, &HANDS.lock().unwrap(), t); }
         *seen = 2;
     }
     drop(flight);
@@ -410,11 +417,12 @@ unsafe fn happened(number: u32) -> bool { unsafe {
     }
     false
 } }
+/// The hunter, or 0 while there is none.
+unsafe fn hunter() -> u64 { unsafe { let people = *((BASE.load(Relaxed) + PEOPLE as u64) as *const u64); if people != 0 { *((people + 0x60) as *const u64) } else { 0 } } }
 unsafe fn travel(o: u64) { unsafe {
     let base = BASE.load(Relaxed);
-    let people = *((base + PEOPLE as u64) as *const u64);
-    let there = people != 0 && *((people + 0x60) as *const u64) != 0;
-    let who = if there { *((people + 0x60) as *const u64) } else { 0 };
+    let who = hunter();
+    let there = who != 0;
     let other = WHO.swap(who, Relaxed) != who;
     let mut way = WAY.lock().unwrap();
     if let Some((to, since, left, back)) = way.as_mut() {
@@ -456,8 +464,182 @@ unsafe fn travel(o: u64) { unsafe {
     if let Some(k) = row(place) { let f: unsafe extern "sysv64" fn(u32) = std::mem::transmute(base + RETURN as u64); f(k) }
     else { let f: unsafe extern "sysv64" fn(u64, u32) = std::mem::transmute(base + WARP as u64); f(0, place) }
 } }
+/// The makers' own setting `Game.FlipMode`: 4, a picture on every second tick, unless their file says otherwise, and that is not on the disc.
+/// 2 is one on every tick. But the main loop then still tells the game's world that a thirtieth has gone by, in two places, and all would
+/// run twice as fast. There it now reads how long the last picture stood. So when 60 is not reached the game does not slow down either.
+const FLIP_MODE: (usize, [u8; 5]) = (0x2034574, [0xba, 4, 0, 0, 0]);
+/// Where it is told, how long the instruction is that writes the step, and all that our jump covers.
+const TOLD: [(usize, usize, &[u8]); 2] = [
+    (0x2018e36, 7, &[0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d, 0x48, 0x8d, 0x05, 0xcc, 0x76, 0x52, 0x03, 0x48, 0x83, 0x38, 0]),
+    (0x2018f32, 10, &[0xc7, 0x85, 0x68, 0xff, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d, 0x48, 0x8d, 0x05, 0xcd, 0x75, 0x52, 0x03, 0x48, 0x83, 0x38, 0]),
+];
+const TASKS: u64 = 0x5540510;
+static PASSED: AtomicU32 = AtomicU32::new(0x3d08_8889);
+/// The last picture stood for so many ticks of the screen.
+pub fn passes(ticks: u32) { if crate::looks::looks().pace == 60 { PACE.store((ticks.max(1) as f32 / 60.0).to_bits(), Relaxed); } stand(); }
+/// What a step is while nothing stands still: the title's own thirtieth, or what `passes` measured.
+static PACE: AtomicU32 = AtomicU32::new(0x3d08_8889);
+/// So little goes by for the world while it stands still. Not nothing, as the title divides by it.
+const STILL_STEP: f32 = 1e-5;
+fn stand() {
+    let still = photographs() || crate::looks::looks().pause && crate::launch::open();
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAS.swap(still, Relaxed) != still { println!("DEV   the game {}", if still { "stands still" } else { "goes on" }); }
+    PASSED.store(if still { STILL_STEP.to_bits() } else { PACE.load(Relaxed) }, Relaxed);
+}
+/// The camera that follows the hunter works out where it looks from where it stands, adds what the stick asks for, and then notes whether the
+/// player had it in hand. That note we write instead, with what the mouse asks for added. The makers' own list of its numbers (their menu for it)
+/// names them: how far it opens, the angles up and down and round, how much the player has it in hand and for how long, and how far up and down it goes.
+const FOLLOWS_AT: usize = 0x143ce67;
+const FOLLOWS_IS: [u8; 48] = [0x8b, 0x85, 0x3c, 0xfc, 0xff, 0xff, 0x84, 0xc0, 0x74, 0x26, 0xc4, 0xc1, 0x7a, 0x11, 0x85, 0x50, 1, 0, 0, 0x41, 0xc7, 0x85, 0x30, 1, 0, 0, 0, 0, 0x80, 0x3f, 0xc4, 0xc1, 0x7a, 0x10, 0x85, 0xe0, 1, 0, 0, 0xc4, 0xc1, 0x7a, 0x11, 0x85, 0x34, 1, 0, 0];
+#[repr(C)]
+struct Follows { _0: [u8; 0x50], opens: f32, _1: [u8; 0xdc], in_hand: f32, stays: f32, _2: [u8; 8], up: f32, round: f32, _3: [u8; 8], up_to: f32, _4: [u8; 0x8c], how_long: f32, _5: [u8; 8], most: f32, least: f32 }
+unsafe extern "sysv64" fn follow(cam: *mut Follows, stick: u32) {
+    let cam = unsafe { &mut *cam };
+    // what the mouse did while this camera did not run, in a film for one, turns nothing afterwards
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let runs = LAST.lock().unwrap().replace(std::time::Instant::now()).is_some_and(|t| t.elapsed().as_secs_f32() < 0.25);
+    let by = Some(crate::mouse::moved()).filter(|_| runs).unwrap_or_default();
+    let ours = by != [0.0; 2] && !in_menu() && CAMERA.load(Relaxed) == 0 && !crate::launch::open();
+    if ours { (cam.up, cam.round) = turned((cam.up, cam.round), by.map(|b| b * crate::looks::looks().mouse as f32 * 0.00005), (cam.least, cam.most)); }
+    if ours || stick & 0xff != 0 { cam.up_to = cam.up; cam.in_hand = 1.0; cam.stays = cam.how_long; }
+}
+/// Then what it found is handed on, how far it opens among it. There it is made wider (`view`): the camera's own number goes on from itself.
+const HANDS_ON_AT: usize = 0x1436c05;
+const HANDS_ON_IS: [u8; 44] = [0x48, 0x8b, 0x43, 0x60, 0xc5, 0xfa, 0x10, 0x40, 0x50, 0xc5, 0xfa, 0x11, 0x43, 0x50, 0xc5, 0xfa, 0x10, 0x40, 0x54, 0xc5, 0xfa, 0x11, 0x43, 0x54, 0xc5, 0xfa, 0x10, 0x40, 0x58, 0xc5, 0xfa, 0x11, 0x43, 0x58, 0xc5, 0xfa, 0x10, 0x40, 0x5c, 0xc5, 0xfa, 0x11, 0x43, 0x5c];
+/// Gives back the camera, as the title goes on with it.
+unsafe extern "sysv64" fn hands_on(to: u64) -> u64 { unsafe {
+    let cam = *((to + 0x60) as *const u64);
+    let mut v = *((cam + 0x50) as *const [f32; 4]);
+    v[0] = wider(v[0], crate::looks::looks().view);
+    *((to + 0x50) as *mut [f32; 4]) = v;
+    cam
+} }
+/// Where it looks after the mouse went so far: round it goes on for ever, up and down it ends where the stick's way ends.
+fn turned(at: (f32, f32), by: [f32; 2], ends: (f32, f32)) -> (f32, f32) {
+    use std::f32::consts::{PI, TAU};
+    ((at.0 + by[1]).min(ends.1).max(ends.0), (at.1 + by[0] + PI).rem_euclid(TAU) - PI)
+}
+/// How far it opens when it shall see so many hundredths more.
+fn wider(opens: f32, more: u32) -> f32 { if more == 0 || !(0.05..2.5).contains(&opens) { opens } else { 2.0 * ((opens / 2.0).tan() * (1.0 + more as f32 / 100.0)).atan() } }
+fn follows(program: &mut [u8]) {
+    if program.get(FOLLOWS_AT..FOLLOWS_AT + 48) != Some(&FOLLOWS_IS[..]) { println!("NOTE  another version of the title: the mouse cannot turn its camera"); return; }
+    // mov rdi, r13 (the camera); mov esi, [rbp - 0x3c4] (the stick is pushed); call ours; jump behind it all
+    let mut c = vec![0x4c, 0x89, 0xef, 0x8b, 0xb5, 0x3c, 0xfc, 0xff, 0xff, 0x48, 0xb8]; c.extend((follow as *const () as u64).to_le_bytes()); c.extend([0xff, 0xd0, 0xeb]);
+    c.push((48 - c.len() - 1) as u8);
+    program[FOLLOWS_AT..FOLLOWS_AT + c.len()].copy_from_slice(&c);
+    if program.get(HANDS_ON_AT..HANDS_ON_AT + 44) != Some(&HANDS_ON_IS[..]) { println!("NOTE  another version of the title: its camera opens as far as it wants"); return; }
+    // mov rdi, rbx; call ours, which leaves the camera in rax; jump behind it all
+    let mut c = vec![0x48, 0x89, 0xdf, 0x48, 0xb8]; c.extend((hands_on as *const () as u64).to_le_bytes()); c.extend([0xff, 0xd0, 0xeb]);
+    c.push((44 - c.len() - 1) as u8);
+    program[HANDS_ON_AT..HANDS_ON_AT + c.len()].copy_from_slice(&c);
+}
+/// There is a hunter, so that the mouse has something to turn; and whether a menu of the title is open meanwhile.
+pub fn plays() -> bool { WHO.load(Relaxed) != 0 }
+static IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn in_menu() -> bool { IN_MENU.load(Relaxed) }
+/// The makers' own settings for how long each of the first pictures stands and from when on it can be pressed away (`MenuMan.LogoDisplayTime`,
+/// `LogoSkipEnableTime`), four seconds and one: where the title takes the numbers when no file of theirs says otherwise.
+const LOGOS: [(usize, [u8; 8]); 2] = [(0x1bc3a94, [0xc5, 0xfa, 0x10, 0x05, 0xa8, 0x4f, 0xd6, 0x02]), (0x1bc3b3c, [0xc5, 0xfa, 0x10, 0x05, 0x04, 0x4f, 0xd6, 0x02])];
+fn no_logos(program: &mut [u8]) {
+    if LOGOS.iter().any(|l| program.get(l.0..l.0 + 8) != Some(&l.1[..])) { println!("NOTE  another version of the title: its first pictures stay"); return; }
+    for l in LOGOS { program[l.0..l.0 + 8].copy_from_slice(&[0xc5, 0xf8, 0x57, 0xc0, 0x0f, 0x1f, 0x40, 0]); } // nothing in their place, and nothing done
+}
+/// A menu of the title is open.
+unsafe fn title_menu() -> bool { unsafe { let all = *((BASE.load(Relaxed) + MENUS as u64) as *const u64); all != 0 && *((all + 0xa88) as *const u64) != 0 } }
+/// Where the hunter is, and on which map: area, part of it, two that are 0.
+unsafe fn stands() -> Option<crate::hud::Place> { unsafe { let who = hunter(); (who != 0).then(|| (*((who + 0xc0) as *const [f32; 3]), *((who + 0x3f8) as *const u32))).filter(|p| p.0.iter().all(|v| v.is_finite())) } }
+/// The hunter's health and breath: a part of theirs that knows whom it belongs to.
+unsafe fn has() -> Option<crate::hud::Has> { unsafe {
+    // asked for anew: what `travel` keeps may be gone by now
+    let who = hunter();
+    if who == 0 { return None; }
+    let parts = *((who + 0x3b0) as *const u64);
+    if parts == 0 { return None; }
+    let own = *((parts + 0x20) as *const u64);
+    if own == 0 || *((own + 8) as *const u64) != who { return None; }
+    let n = |at: u64| *((own + at) as *const i32);
+    let h = crate::hud::Has { health: n(0xf8), most: n(0xfc), breath: n(0x134), deep: n(0x138) };
+    static WAS: Mutex<Option<crate::hud::Has>> = Mutex::new(None);
+    if std::env::var_os("BB_KEYS").is_some() { let mut w = WAS.lock().unwrap(); if w.is_none_or(|w| w.health != h.health || w.most != h.most) { println!("DEV   the hunter has {h:?}"); *w = Some(h); } }
+    Some(h)
+} }
+
+/// Photo mode (F3, or triangle in our menu): the world stands still, nothing lies over the scene, and the camera is the player's. Arrows up and
+/// down bring nearer and farther, left and right tilt, cross keeps the picture in the folder `photos`, circle ends it.
+static PHOTO: AtomicU32 = AtomicU32::new(0);
+struct Frame { since: Instant, was: u32, open: Option<f32>, wide: f32, tilt: f32 }
+static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
+/// Pictures that wait to be saved, and what was said last about it.
+pub static TAKES: AtomicU32 = AtomicU32::new(0);
+static KEPT: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+pub fn photographs() -> bool { PHOTO.load(Relaxed) != 0 }
+pub fn photo() {
+    if !photographs() && (BASE.load(Relaxed) == 0 || WHO.load(Relaxed) == 0) { return; } // only where there is a hunter
+    let on = PHOTO.fetch_xor(1, Relaxed) == 0;
+    println!("DEV   photo mode {}", if on { "begins" } else { "ends" });
+    *FRAME.lock().unwrap() = on.then(|| Frame { since: Instant::now(), was: HELD.load(Relaxed), open: None, wide: 1.0, tilt: 0.0 });
+    crate::hud::BARE.store(on as u32, Relaxed);
+    CAMERA.store(on as u32, Relaxed);
+}
+/// Where the next one goes, by its number; those that are there are never written over.
+pub fn next_photo() -> String { let _ = std::fs::create_dir_all("photos"); (1..).map(|n| format!("photos/{n:04}.png")).find(|f| !std::path::Path::new(f).exists()).unwrap() }
+pub fn kept(what: String) { println!("DEV   {what}"); *KEPT.lock().unwrap() = Some((Instant::now(), what)); }
+fn says_photo() -> Option<[String; 2]> {
+    if let Some((t, s)) = KEPT.lock().unwrap().as_ref() { if t.elapsed().as_secs() < 3 { return Some([s.clone(), String::new()]); } }
+    let f = FRAME.lock().unwrap();
+    (f.as_ref()?.since.elapsed().as_secs() < 8).then(|| ["Photo mode   Sticks and L2 R2 move, arrows zoom and tilt".into(), if crate::looks::looks().upscale > 0 { "Cross keeps the picture, circle ends" } else { "Cross keeps the picture, circle ends   The bars only go away with 4K upscaling" }.into()])
+}
+/// `fly`, slower, and then how far the camera opens and how it is tilted.
+unsafe fn frame(m: &mut [[f32; 4]; 4], opens: *mut f32, side: f32, t: f32) {
+    let mut h = *HANDS.lock().unwrap();
+    let mut held = FRAME.lock().unwrap();
+    let Some(f) = held.as_mut() else { return };
+    let new = h.0 & !std::mem::replace(&mut f.was, h.0);
+    if new & 0x4000 != 0 { TAKES.fetch_add(1, Relaxed); }
+    let was = unsafe { *f.open.get_or_insert(*opens) };
+    let way = |more: u32, less: u32| (h.0 & more != 0) as i32 as f32 - (h.0 & less != 0) as i32 as f32;
+    f.wide = (f.wide * (way(0x40, 0x10) * 0.8 * t).exp()).clamp(0.25, 1.6);
+    f.tilt = (f.tilt + way(0x20, 0x80) * 0.6 * t).clamp(-1.6, 1.6);
+    let (wide, tilt) = (f.wide, f.tilt);
+    drop(held);
+    if new & 0x2000 != 0 { photo(); return; }
+    // turning is slower when it is near; and the flight only knows level pictures
+    for s in &mut h.1[2..] { *s = (128.0 + (*s as f32 - 128.0) * (0.55 * wide.min(1.0)).max(0.2)) as u8; }
+    if h.0 & 0xc00 == 0 { h.1[0] = (128.0 + (h.1[0] as f32 - 128.0) * 0.4) as u8; h.1[1] = (128.0 + (h.1[1] as f32 - 128.0) * 0.4) as u8; h.2 = h.2.map(|v| (v as f32 * 0.4) as u8); }
+    fly(m, side, &h, t);
+    roll(m, tilt);
+    if was.is_finite() && was > 0.05 && was < 3.0 { unsafe { *opens = 2.0 * ((was / 2.0).tan() * wide).atan() }; }
+}
+/// Turns right and up round the way the camera looks.
+fn roll(m: &mut [[f32; 4]; 4], by: f32) {
+    let (s, c) = by.sin_cos();
+    let (r, u) = (m[0], m[1]);
+    for k in 0..3 { m[0][k] = r[k] * c + u[k] * s; m[1][k] = u[k] * c - r[k] * s; }
+}
+fn sixty(program: &mut [u8]) {
+    let base = program.as_ptr() as u64;
+    if program.get(FLIP_MODE.0..FLIP_MODE.0 + 5) != Some(&FLIP_MODE.1[..]) || TOLD.iter().any(|t| program.get(t.0..t.0 + t.2.len()) != Some(t.2)) { println!("NOTE  another version of the title: it stays at 30 and cannot stand still"); return; }
+    let own = unsafe { VirtualAlloc(0, 128, 0x3000, 0x40) };
+    if own.is_null() { println!("NOTE  no room for the change of pace: it stays at 30"); return; }
+    for (k, (at, write, was)) in TOLD.iter().enumerate() {
+        // mov rax, PASSED; mov eax, [rax]; the title's own write, but of eax; mov rax, TASKS; cmp qword [rax], 0; back. What follows needs only the outcome
+        let mut c = vec![0x48, 0xb8]; c.extend((&PASSED as *const AtomicU32 as u64).to_le_bytes()); c.extend([0x8b, 0]);
+        c.push(0x89); c.extend(&was[1..write - 4]);
+        c.extend([0x48, 0xb8]); c.extend((base + TASKS).to_le_bytes()); c.extend([0x48, 0x83, 0x38, 0]);
+        c.extend(jump(base + (at + was.len()) as u64));
+        assert!(c.len() <= 64);
+        let here = unsafe { own.add(64 * k) };
+        unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), here, c.len()) };
+        program[*at..at + 12].copy_from_slice(&jump(here as u64));
+    }
+    if crate::looks::looks().pace == 60 { PACE.store((1.0f32 / 60.0).to_bits(), Relaxed); stand(); program[FLIP_MODE.0 + 1] = 2; println!("      the game itself runs at 60"); }
+}
 pub fn begin(program: &mut [u8]) {
     let base = program.as_ptr() as u64;
+    sixty(program);
+    follows(program);
+    if !crate::looks::looks().logos { no_logos(program); }
     if program.get(ASK..ASK + 17) != Some(&BEGINS[..]) { println!("NOTE  another version of the title: its test switches are not known"); return; }
     if let Some(own) = before(program, STEP, &STEP_BEGINS, step as *const () as u64) { let _ = STEPS.set(unsafe { std::mem::transmute::<*mut u8, Step>(own) }); BASE.store(base, Relaxed); }
     if program.get(TITLE_AT..TITLE_AT + 14) == Some(&TITLE_BEGINS[..]) {
@@ -494,6 +676,14 @@ pub fn begin(program: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_camera_that_follows() {
+        use std::mem::offset_of;
+        assert_eq!([offset_of!(Follows, opens), offset_of!(Follows, in_hand), offset_of!(Follows, stays), offset_of!(Follows, up), offset_of!(Follows, round), offset_of!(Follows, up_to), offset_of!(Follows, how_long), offset_of!(Follows, most), offset_of!(Follows, least)], [0x50, 0x130, 0x134, 0x140, 0x144, 0x150, 0x1e0, 0x1ec, 0x1f0]);
+        let a = turned((0.0, 3.1), [0.1, -2.0], (-0.8, 1.0));
+        assert!(a.0 == -0.8 && (a.1 + 3.0832).abs() < 1e-3, "{a:?}");
+        assert!((wider(0.75, 20) - 0.8816).abs() < 2e-3 && wider(0.75, 0) == 0.75 && wider(3.0, 20) == 3.0, "{}", wider(0.75, 20));
+    }
     #[test]
     fn every_lantern_has_a_row() { assert_eq!([2100999, 2110950, 2800953, 3600952].map(row), [None, Some(2112950), Some(2802953), Some(3602952)]); }
     #[test]
@@ -533,3 +723,4 @@ mod tests {
         }
     }
 }
+// TEMPORARY: where the title keeps which way its camera looks

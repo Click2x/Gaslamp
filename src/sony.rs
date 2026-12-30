@@ -37,6 +37,13 @@ fn hands(m: &[u8], new: bool, cable: bool) -> Option<Hands> {
     let (keys, pulls) = if triggers_first { (&b[7..10], [b[4], b[5]]) } else { (&b[4..7], [b[7], b[8]]) };
     let mut o = [0x10, 0x30, 0x20, 0x60, 0x40, 0xc0, 0x80, 0x90].get((keys[0] & 15) as usize).copied().unwrap_or(0);
     for (k, bit, to) in [(0, 0x10, 0x8000), (0, 0x20, 0x4000), (0, 0x40, 0x2000), (0, 0x80, 0x1000), (1, 1, 0x400), (1, 2, 0x800), (1, 4, 0x100), (1, 8, 0x200), (1, 0x20, 8), (1, 0x40, 2), (1, 0x80, 4), (2, 2, 0x10_0000)] { if keys[k] & bit != 0 { o |= to; } }
+    // where the finger lies, in the long messages: 12 bits across, 12 down, and a bit that says there is none
+    // (short ones by Bluetooth are filled up with nothing, which would read as a finger at the left edge)
+    if o & crate::pad::PAD != 0 && (cable || m[0] != 1) {
+        if let Some(f) = m.get(from + if new { 32 } else { 34 }..).and_then(|f| f.get(..3)) {
+            if f[0] & 0x80 == 0 { o = o & !crate::pad::PAD | if (f[1] as u32 | (f[2] as u32 & 15) << 8) >= 960 { crate::pad::RIGHT } else { crate::pad::LEFT }; }
+        }
+    }
     Some((o, [b[0], b[1], b[2], b[3]], pulls))
 }
 /// Finds one and listens until it is gone.
@@ -83,7 +90,10 @@ mod tests {
         assert_eq!(hands(&long(&[0x31, 7, 1, 2, 3, 4, 5, 6, 99, 0x21, 0x28, 0], 78), true, false), want); // Bluetooth, full
         assert_eq!(hands(&long(&[1, 1, 2, 3, 4, 0x21, 0x28, 0, 5, 6], 64), false, true), want); // DualShock 4, cable
         assert_eq!(hands(&long(&[0x11, 0, 0, 1, 2, 3, 4, 0x21, 0x28, 0, 5, 6], 78), false, false), want); // Bluetooth, full
-        assert_eq!(hands(&long(&[1, 128, 128, 128, 128, 0, 0, 99, 8, 0, 2], 64), true, true), Some((0x10_0000, [128; 4], [0, 0]))); // nothing but the touch pad
+        // the touch pad: no finger known, then one at 500 and one at 1500
+        let pad = |f: [u8; 3]| { let mut m = long(&[1, 128, 128, 128, 128, 0, 0, 99, 8, 0, 2], 64); m[33..36].copy_from_slice(&f); hands(&m, true, true).unwrap().0 };
+        assert_eq!(hands(&long(&[1, 128, 128, 128, 128, 8, 0, 2], 78), true, false).unwrap().0, crate::pad::PAD, "a short message does not say where");
+        assert_eq!((pad([0x80, 0, 0]), pad([5, 0xf4, 0x31]), pad([5, 0xdc, 0x35])), (crate::pad::PAD, crate::pad::LEFT, crate::pad::RIGHT));
         assert_eq!((hands(&[], true, true), hands(&[1, 2], true, true), hands(&[9; 64], true, true)), (None, None, None));
         assert_eq!((size_of::<Found>(), size_of::<Who>()), (32, 12));
     }

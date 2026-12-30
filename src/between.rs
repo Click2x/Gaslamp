@@ -6,14 +6,103 @@ use crate::pen::{Pen, V};
 
 /// Numbers for `over`: the scene, the layer and its tint, and where to write.
 #[repr(C)]
-pub struct Over { pub now: u32, pub layer: u32, pub out: u32, pub tint: u32 }
+pub struct Over { pub now: u32, pub layer: u32, pub out: u32, pub tint: u32, pub hud: crate::hud::Hud }
 /// Numbers for `halfway`. `flow` is what the upscaling writes: where a point was one picture ago, how far away it is.
 #[repr(C)]
-pub struct Halfway { pub now: u32, pub layer: u32, pub out: u32, pub before: u32, pub flow: u32, pub flow_before: u32, pub sampler: u32, pub size: [f32; 2], pub tint: u32, pub around: u32 }
+pub struct Halfway { pub now: u32, pub layer: u32, pub out: u32, pub before: u32, pub flow: u32, pub flow_before: u32, pub sampler: u32, pub size: [f32; 2], pub tint: u32, pub around: u32, pub hud: crate::hud::Hud }
 
 /// The layer holds colour that is added, and in its fourth part how much of the scene still shows; the tint what each of the
 /// scene's colours is multiplied with.
-fn lay<'a>(p: &'a Pen, scene: V<'a>, layer: V<'a>, tint: V<'a>, at: V<'a>) -> V<'a> { let l = p.fetch(layer, at); (scene * three(p, p.fetch(tint, at)) * l.at(3) + three(p, l)).clamp(p.num(0.0), p.num(1.0)) }
+/// From word `hud` on stand the pieces that fade or move (`hud::Hud`).
+fn lay<'a>(p: &'a Pen, scene: V<'a>, layer: V<'a>, tint: V<'a>, at: V<'a>, hud: u32) -> V<'a> {
+    let (zero, one) = (p.num(0.0), p.num(1.0));
+    let (mut l, mut t, spot) = (p.fetch(layer, at), three(p, p.fetch(tint, at)), at.to_num() + 0.5);
+    let inside = |q: V<'a>, b: V<'a>| b.at(0).less(q.at(0)).and(q.at(0).less(b.at(2))).and(b.at(1).less(q.at(1))).and(q.at(1).less(b.at(3)));
+    // what lies just beside a piece: nothing, or the dark the title fades to. Where that covers the scene, as a loading picture does, all stays
+    let open = |v: V<'a>| (v.at(3) * 20.0).clamp(zero, one);
+    for k in 0..3 {
+        let o = hud + 8 * k;
+        let (from, by, show, moves) = (p.given_many(o, 4), p.given_many(o + 4, 2), p.given(o + 6), p.given(o + 7));
+        let beside = p.all(&[from.at(0), from.at(1)]).to_whole() - p.all(&[p.whole(4), p.whole(4)]);
+        let gone = p.num(0.5).less(moves).choose(one, one - show);
+        let (was, colour) = (l, t);
+        t = p.either(inside(spot, from), || colour.mix(three(p, p.fetch(tint, beside)), gone * open(p.fetch(layer, beside))), || colour, 3);
+        l = p.either(inside(spot, from), || { let b = p.fetch(layer, beside); was.mix(b, gone * open(b)) }, || was, 4);
+        let (was, there) = (l, spot - by);
+        l = p.either(p.num(0.5).less(moves).and(inside(there, from)), || {
+            let (b, m) = (p.fetch(layer, beside), p.fetch(layer, there.floor().to_whole()));
+            let show = show * open(b);
+            // laid over what is there; the dark of a fade is in both and counts once
+            let shows = (m.at(3) / b.at(3).max(p.num(1e-3))).clamp(zero, one);
+            p.all(&[three(p, m) * show + three(p, was) * one.mix(shows, show), was.at(3) * one.mix(shows, show)])
+        }, || was, 4);
+    }
+    let all = p.given(hud + 24);
+    compass(p, (scene * p.all(&[one, one, one]).mix(t, all) * one.mix(l.at(3), all) + three(p, l) * all).clamp(zero, one), layer, spot, hud + 25, all)
+}
+/// The strokes of N, E, S and W, each from one point to another, in the title's rows.
+const LETTERS: [&[[f32; 4]]; 4] = [
+    &[[-4.5, 7.0, -4.5, -7.0], [-4.5, -7.0, 4.5, 7.0], [4.5, 7.0, 4.5, -7.0]],
+    &[[-3.5, -7.0, -3.5, 7.0], [-3.5, -7.0, 4.0, -7.0], [-3.5, 0.0, 2.5, 0.0], [-3.5, 7.0, 4.0, 7.0]],
+    &[[4.0, -4.8, 1.6, -7.0], [1.6, -7.0, -1.6, -7.0], [-1.6, -7.0, -4.0, -4.6], [-4.0, -4.6, -3.2, -1.8], [-3.2, -1.8, 3.2, 1.8], [3.2, 1.8, 4.0, 4.6], [4.0, 4.6, 1.6, 7.0], [1.6, 7.0, -1.6, 7.0], [-1.6, 7.0, -4.0, 4.8]],
+    &[[-7.0, -7.0, -3.5, 7.0], [-3.5, 7.0, 0.0, -5.0], [0.0, -5.0, 3.5, 7.0], [3.5, 7.0, 7.0, -7.0]]];
+/// Half its width, how far below the upper edge its middle lies, and how far apart two degrees are, in the title's rows.
+const WIDE: f32 = 300.0;
+const BELOW: f32 = 44.0;
+const DEGREE: f32 = 4.0;
+/// The compass (`hud::Compass`, from word `o` on), drawn from distances to its strokes, so that it is sharp at any size. It shows only while the
+/// title shows the hunter's bars: not in films, not when they are switched off.
+fn compass<'a>(p: &'a Pen, under: V<'a>, layer: V<'a>, spot: V<'a>, o: u32, all: V<'a>) -> V<'a> {
+    let (zero, one, half) = (p.num(0.0), p.num(1.0), p.num(0.5));
+    let (middle, scale, show) = (p.given(o), p.given(o + 1), p.given(o + 3));
+    let (x, y) = ((spot.at(0) - middle) / scale, spot.at(1) / scale - BELOW);
+    let here = x.abs().less(p.num(WIDE + 12.0)).and(y.abs().less(p.num(26.0))).and(p.num(0.003).less(show * all));
+    p.either(here, || {
+        let title = |a: f32, b: f32| p.fetch(layer, p.all(&[middle + scale * (a - 960.0), scale * b]).floor().to_whole());
+        // the dark end of the bar of health, against what lies beside it: a film that comes out of the dark darkens both
+        let there = ((title(84.0, 44.0).at(3) * 0.8 - title(130.0, 75.0).at(3)) * 4.0).clamp(zero, one);
+        let long = |a: V<'a>, b: V<'a>| (a * a + b * b).sqrt();
+        // every 15 degrees something: a letter, a long stroke or a short one
+        let step = (p.given(o + 2) * (180.0 / std::f32::consts::PI) + x / DEGREE) / 15.0;
+        let k = (step + 0.5).floor();
+        let off = (step - k) * (15.0 * DEGREE);
+        let k = k - (k / 24.0).floor() * 24.0;
+        let third = k - (k / 3.0).floor() * 3.0;
+        let sixth = k - (k / 6.0).floor() * 6.0;
+        let letter = sixth.less(half);
+        let top = letter.choose(p.num(9.0), third.less(half).choose(p.num(3.0), p.num(7.5)));
+        let mut d = long(off, (top - y).max(y - 12.0).max(zero)).min(long((x.abs() - WIDE).max(zero), y - 12.0)) - 0.55;
+        let which = k / 6.0;
+        for (n, l) in LETTERS.iter().enumerate() {
+            let mut near = p.num(99.0);
+            for s in l.iter() {
+                let (ax, ay, bx, by) = (off - s[0], y + 3.0 - s[1], s[2] - s[0], s[3] - s[1]);
+                let t = ((ax * bx + ay * by) / (bx * bx + by * by)).clamp(zero, one);
+                near = near.min(long(ax - t * bx, ay - t * by));
+            }
+            d = letter.and((which - n as f32).abs().less(half)).choose(d.min(near - 0.85), d);
+        }
+        // where one looks: a small arrow from below
+        d = d.min(((x.abs() - (y - 14.5) * 0.75) * 0.8).max(y - 19.5));
+        let fade = ((p.num(WIDE) - x.abs()) / 80.0).clamp(zero, one);
+        let colour = |r: f32, g: f32, b: f32| half.less(p.given(o + 7)).choose(p.all(&[p.num(b), p.num(g), p.num(r)]), p.all(&[p.num(r), p.num(g), p.num(b)]));
+        let ink = |d: V<'a>| (half - d * scale).clamp(zero, one);
+        let soft = |d: V<'a>| { let s = (one - d / 5.0).clamp(zero, one); s * s * 0.6 };
+        let shows = show * all * there;
+        let c = under * (one - soft(d) * fade * shows);
+        let c = c.mix(colour(0.93, 0.89, 0.80), ink(d) * fade * shows);
+        // where the hunter fell: a red drop on the line, at its end when it lies farther round
+        let at = (p.given(o + 4) * (180.0 / std::f32::consts::PI * DEGREE)).clamp(p.num(-WIDE), p.num(WIDE));
+        let (mx, my) = (x - at, y - 13.0);
+        let round = long(mx, my) - 4.6;
+        let tip = ((mx.abs() - (my + 12.0) * 0.52) * 0.88).max(my).max(p.num(-12.0) - my);
+        let m = round.min(tip);
+        let shows = shows * p.given(o + 5);
+        let c = c * (one - soft(m) * shows);
+        let c = c.mix(colour(0.95, 0.80, 0.72), ink(m - 1.0) * shows);
+        c.mix(colour(0.72, 0.05, 0.05), ink(m) * shows)
+    }, || under, 3)
+}
 fn three<'a>(p: &'a Pen, v: V<'a>) -> V<'a> { p.all(&[v.at(0), v.at(1), v.at(2)]) }
 
 /// The scene with the layer over it, as the title would have drawn it.
@@ -22,7 +111,7 @@ pub fn over() -> Vec<u32> {
     { let p = &pen;
     let me = p.spot();
     let at = me.to_whole();
-    p.write(p.given(2), me, p.all(&[lay(p, three(p, p.fetch(p.given(0), at)), p.given(1), p.given(3), at), p.num(1.0)])); }
+    p.write(p.given(2), me, p.all(&[lay(p, three(p, p.fetch(p.given(0), at)), p.given(1), p.given(3), at, 4), p.num(1.0)])); }
     pen.done()
 }
 
@@ -259,7 +348,7 @@ pub fn halfway() -> Vec<u32> {
     gone.max(lit)
     }, || mixed, 3)
     }, 3);
-    p.write(out, me, p.all(&[lay(p, scene, layer, p.given(9), me.to_whole()), one]));
+    p.write(out, me, p.all(&[lay(p, scene, layer, p.given(9), me.to_whole(), 11), one]));
     }
     pen.done()
 }

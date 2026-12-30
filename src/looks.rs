@@ -20,6 +20,8 @@ pub struct Looks {
     pub rays: u32,
     /// how many pictures a second are shown: 30, the title's own, or 60 with ours in between. Needs `upscale`, which knows how things move
     pub frames: u32,
+    /// The game itself runs at 60 (`pace=60`), with nothing of ours in between
+    pub pace: u32,
     /// how thick the air is that lamps light up: 0 to 100, 0 is the title's own. Needs `rays=3`
     pub fog: u32,
     /// the game begins on the whole screen
@@ -30,15 +32,35 @@ pub struct Looks {
     pub fringe: bool,
     /// numbers over the running game: 1 the pictures per second, 2 much more (`meter`)
     pub numbers: u32,
+    /// health, items and echoes in the corners: 0 as the title has them, 1 they go away while nothing happens, 2 and items and echoes stand below, 3 and all goes out to the sides of a wide picture. Needs `upscale`
+    pub hud: u32,
+    /// a compass at the top, with a mark where the hunter fell last. Needs `upscale`
+    pub compass: bool,
+    /// the shoulder buttons and the triggers of a controller change places: the blows lie on the triggers
+    pub triggers: bool,
+    /// the game stands still while our menu is open
+    pub pause: bool,
+    /// the mouse turns the camera (`mouse`)
+    pub mouse: u32,
+    /// the camera sees so many hundredths more to all sides (`view`)
+    pub view: u32,
+    /// the makers' names are shown before the title
+    pub logos: bool,
+    /// the buttons in the hints: 0 the title's own, 1 those but sharp, 2 an Xbox controller's, 3 keyboard and mouse
+    pub icons: u32,
 }
-const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, fog: 0, full: false, smear: true, fringe: true, numbers: 0 };
+const ORIGINAL: Looks = Looks { height: 1080, width: 1920, filter: 0, stretch: false, upscale: 0, rays: 0, frames: 30, pace: 30, fog: 0, full: false, smear: true, fringe: true, numbers: 0, hud: 0, compass: false, triggers: false, pause: false, mouse: 0, view: 0, logos: true, icons: 0 };
 /// The title's programs for that, and for soft edges in the finished scene (as `upscale::MOVES`).
 pub const SMEAR: u64 = 0xf36e_5b34_d991_e017;
+/// Its sister, which reads the same number at the same place: Yahar'gul, the woods, the nightmare and others have this one.
+pub const SMEAR_TOO: u64 = 0x0959_9fa0_25c5_7a47;
 pub const SOFTEN: u64 = 0x71f0_24b3_9a37_a0a0;
 /// The one for corners that lays the picture over itself three times, once for each colour, each a little narrower.
 pub const FRINGE: u64 = 0x88be_cc84_16c9_ee8e;
-/// Where its three places stand among its numbers, in words: four rows of four each.
-pub const FRINGES: [u32; 3] = [0x380, 0x390, 0x3a0];
+/// The same for the cathedral and what lies above it, in five smaller steps from red to blue: two more places after the three.
+pub const FRINGE_TOO: u64 = 0x2504_3b47_5b70_4a52;
+/// Where its places stand among its numbers, in words: four rows of four each. Red is the first.
+pub const FRINGES: [u32; 5] = [0x380, 0x390, 0x3a0, 0x3b0, 0x3c0];
 /// Gives green and blue the size of red. Only where the three differ in nothing but size: the same program could also serve for something else.
 pub fn together(red: [u32; 16], other: [u32; 16]) -> Option<[u32; 16]> {
     let wide = |m: &[u32; 16]| [f32::from_bits(m[0]), f32::from_bits(m[5])];
@@ -60,11 +82,20 @@ fn read(s: &str) -> (Looks, Vec<String>) {
             Some(("upscale", v)) if v == 0 || (1080..=2160).contains(&v) && v % 180 == 0 => l.upscale = v,
             Some(("rays", v)) if v < 4 => l.rays = v,
             Some(("frames", v)) if v == 30 || v == 60 => l.frames = v,
+            Some(("pace", v)) if v == 30 || v == 60 => l.pace = v,
             Some(("fog", v)) if v <= 100 => l.fog = v,
             Some(("full", v)) if v < 2 => l.full = v == 1,
             Some(("smear", v)) if v < 2 => l.smear = v == 1,
             Some(("fringe", v)) if v < 2 => l.fringe = v == 1,
             Some(("numbers", v)) if v < 3 => l.numbers = v,
+            Some(("hud", v)) if v < 4 => l.hud = v,
+            Some(("compass", v)) if v < 2 => l.compass = v == 1,
+            Some(("triggers", v)) if v < 2 => l.triggers = v == 1,
+            Some(("pause", v)) if v < 2 => l.pause = v == 1,
+            Some(("view", v)) if v <= 40 => l.view = v,
+            Some(("mouse", v)) if v <= 100 => l.mouse = v,
+            Some(("icons", v)) if v < 4 => l.icons = v,
+            Some(("logos", v)) if v < 2 => l.logos = v == 1,
             _ => odd.push(w.to_string()),
         }
     }
@@ -73,7 +104,10 @@ fn read(s: &str) -> (Looks, Vec<String>) {
     // up to twice as wide as 16 to 9
     if !(plain..=2 * plain).contains(&l.width) { odd.push(format!("width={} beside height={}", l.width, l.height)); l.width = plain; }
     if l.upscale > 0 && l.upscale < l.height { odd.push(format!("upscale={} below height={}", l.upscale, l.height)); l.upscale = 0; }
+    if l.hud > 0 && l.upscale == 0 { odd.push(format!("hud={} without upscale", l.hud)); l.hud = 0; }
+    if l.compass && l.upscale == 0 { odd.push("compass=1 without upscale".into()); l.compass = false; }
     if l.frames > 30 && l.upscale == 0 { odd.push(format!("frames={} without upscale", l.frames)); l.frames = 30; }
+    if l.pace > 30 && l.frames > 30 { odd.push(format!("frames={} beside pace={}", l.frames, l.pace)); l.frames = 30; }
     if l.fog > 0 && l.rays < 3 { odd.push(format!("fog={} without rays=3", l.fog)); l.fog = 0; }
     (l, odd)
 }
@@ -96,7 +130,7 @@ pub fn change(text: &str) -> bool {
     let (was, l) = (*looks(), read(text).0);
     // without rays at the start the card was not made ready for them; and the shade in corners cannot be handed back to the title
     let rays = was.rays > 0 && l.rays > 0;
-    let now = Looks { numbers: l.numbers, smear: l.smear, fringe: l.fringe, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
+    let now = Looks { numbers: l.numbers, hud: if was.upscale > 0 { l.hud } else { 0 }, compass: l.compass && was.upscale > 0, triggers: l.triggers, pause: l.pause, mouse: l.mouse, view: l.view, icons: l.icons, smear: l.smear, fringe: l.fringe, full: l.full, rays: if rays { l.rays } else { was.rays }, fog: if rays { l.fog } else { was.fog }, ..was };
     NEXT.store(Box::into_raw(Box::new(now)), Ordering::Release); // a few bytes for each press, never given back: others may still read the old ones
     now == l
 }
@@ -156,6 +190,9 @@ mod tests {
         assert_eq!(read("height=1440 upscale=2160").0, Looks { height: 1440, width: 2560, filter: 0, stretch: false, upscale: 2160, ..ORIGINAL });
         assert_eq!(read("height=1440 upscale=1080").1, vec!["upscale=1080 below height=1440".to_string()]);
         assert_eq!(read("height=1440 upscale=2160 frames=60").0.frames, 60);
+        assert_eq!((read("pace=60").0.pace, read("upscale=2160 pace=60 frames=60").0.frames), (60, 30));
+        assert_eq!((read("upscale=2160 hud=2 pause=1").0.hud, read("hud=1").0.hud, read("pause=1").0.pause), (2, 0, true));
+        assert_eq!((read("mouse=25 logos=0").0.mouse, read("mouse=25 logos=0").0.logos, read("mouse=101").1.len()), (25, false, 1));
         assert_eq!(read("frames=60"), (ORIGINAL, vec!["frames=60 without upscale".to_string()]));
         assert_eq!(read("width=1280"), (ORIGINAL, vec!["width=1280 beside height=1080".into()]));
         assert_eq!(read(" height=720 colour=9 filter"), (ORIGINAL, vec!["height=720".into(), "colour=9".into(), "filter".into()]));

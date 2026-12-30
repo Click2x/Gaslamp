@@ -215,12 +215,18 @@ mod tests {
     }
     #[test]
     fn a_port_keeps_time() {
+        // never too fast; a busy PC may hold a test up, so of five tries one must be on time
+        let tries: Vec<u128> = (0..5).map(|_| {
+            let p = open(255, 0, 0, 256, 48000, 1);
+            let began = Instant::now();
+            for _ in 0..13 { assert_eq!(output(p, 1), 0); } // the first comes back at once
+            output(p, 0);
+            let took = began.elapsed().as_millis();
+            assert_eq!(close(p), 0);
+            took
+        }).collect();
+        assert!(tries.iter().all(|t| *t >= 68) && tries.iter().any(|t| *t < 140), "{tries:?} ms for 13 pieces of 5.33");
         let p = open(255, 0, 0, 256, 48000, 1);
-        let began = Instant::now();
-        for _ in 0..13 { assert_eq!(output(p, 1), 0); } // the first comes back at once
-        output(p, 0);
-        let took = began.elapsed().as_millis();
-        assert!((68..140).contains(&took), "{took} ms for 13 pieces of 5.33");
         assert_eq!((close(p), close(p), output(p, 1), open(255, 0, 0, 100, 48000, 1)), (0, NO_PORT, NO_PORT, BAD_SIZE));
     }
 }

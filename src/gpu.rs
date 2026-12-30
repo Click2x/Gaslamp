@@ -35,25 +35,35 @@ pub static COUNTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 pub fn count(what: impl Into<std::borrow::Cow<'static, str>>) {
     match what.into() {
         // fixed texts are known by their place: nothing is copied or compared
-        std::borrow::Cow::Borrowed(s) => { let mut q = QUICK.lock().unwrap(); match q.iter_mut().find(|x| std::ptr::eq(x.0, s)) { Some(x) => x.1 += 1, None => q.push((s, 1)) } }
+        // and lie in a table that nobody has to be let into
+        std::borrow::Cow::Borrowed(s) => {
+            let (p, n) = (s.as_ptr() as usize, s.len());
+            let first = (p ^ n << 20).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
+            for k in 0..QUICK.len() {
+                let x = &QUICK[(first + k) % QUICK.len()];
+                let is = x.get_or_init(|| (s, AtomicU64::new(0)));
+                if is.0.as_ptr() as usize == p && is.0.len() == n { is.1.fetch_add(1, Ordering::Relaxed); return; }
+            }
+        }
         std::borrow::Cow::Owned(s) => *COUNTS.lock().unwrap().entry(s).or_insert(0) += 1,
     }
 }
-static QUICK: Mutex<Vec<(&'static str, u64)>> = Mutex::new(vec![]);
-fn counted() -> BTreeMap<String, u64> { let mut o = COUNTS.lock().unwrap().clone(); for (k, v) in QUICK.lock().unwrap().iter() { *o.entry(k.to_string()).or_insert(0) += v; } o }
+static QUICK: [std::sync::OnceLock<(&'static str, AtomicU64)>; 4096] = [const { std::sync::OnceLock::new() }; 4096];
+fn quick() -> impl Iterator<Item = (&'static str, u64)> { QUICK.iter().filter_map(|x| x.get()).map(|x| (x.0, x.1.load(Ordering::Relaxed))) }
+fn counted() -> BTreeMap<String, u64> { let mut o = COUNTS.lock().unwrap().clone(); for (k, v) in quick() { *o.entry(k.to_string()).or_insert(0) += v; } o }
 pub fn add(what: &'static str, n: u64) { *COUNTS.lock().unwrap().entry(what.into()).or_insert(0) += n; }
 /// The largest a number has been, for the same report.
 pub fn most(what: &'static str, n: u64) { let mut c = COUNTS.lock().unwrap(); let x = c.entry(what.into()).or_insert(0); *x = (*x).max(n as _); }
 /// Time in thousandths of a second, for the same report: it runs until it is dropped. What runs inside is counted twice.
 pub struct Took(&'static str, std::time::Instant);
-pub fn took(what: &'static str) -> Took { OPEN.lock().unwrap().push((what, Instant::now())); Took(what, Instant::now()) }
+pub fn took(what: &'static str) -> Took { let now = Instant::now(); OPEN.lock().unwrap().push((what, now)); Took(what, now) }
 /// What runs at this moment, for the report: a step that hangs shows itself here.
 static OPEN: Mutex<Vec<(&str, Instant)>> = Mutex::new(vec![]);
 static TIMES: Mutex<BTreeMap<&str, (u64, u64)>> = Mutex::new(BTreeMap::new());
 impl Drop for Took { fn drop(&mut self) { let mut o = OPEN.lock().unwrap(); if let Some(i) = o.iter().rposition(|x| x.0 == self.0) { o.remove(i); } drop(o); let mut t = TIMES.lock().unwrap(); let e = t.entry(self.0).or_insert((0, 0)); e.0 += self.1.elapsed().as_micros() as u64; e.1 += 1; } }
 /// One of the times below in microseconds, and one of the counters, up to now.
 pub fn time_of(what: &str) -> u64 { TIMES.lock().unwrap().get(what).map_or(0, |v| v.0) }
-pub fn count_of(what: &str) -> u64 { QUICK.lock().unwrap().iter().filter(|x| x.0 == what).map(|x| x.1).sum::<u64>() + COUNTS.lock().unwrap().get(what).copied().unwrap_or(0) }
+pub fn count_of(what: &str) -> u64 { quick().filter(|x| x.0 == what).map(|x| x.1).sum::<u64>() + COUNTS.lock().unwrap().get(what).copied().unwrap_or(0) }
 /// Counters and microseconds up to now, for BB_PACE.
 pub fn so_far() -> BTreeMap<String, u64> { let mut o = counted(); for (k, v) in TIMES.lock().unwrap().iter() { o.insert(format!("us {k}"), v.0); } o }
 /// BB_PACE: what a picture was made of that was ready later than 36 ms after the one before (`LATE`), by the longest parts.
@@ -295,8 +305,8 @@ impl Queue {
         let from_kind = if from_kind == 1 { 0 } else { from_kind };
         if (from.min(to) & 0xffff) + n as u64 > 0x1_0000 && (b[0] >> 20 & 3 == 1 || b[0] >> 29 & 3 == 1) { return note("a copy over the end of the shared small memory"); }
         if b[5] >> 26 & 3 != 0 || to == 0 { return; }
-        crate::draw::wanted(to, n as u64); if from_kind != 2 { crate::draw::wanted(from, n as u64); }
         if from_kind == 2 { if crate::draw::blank(to, n as u64, b[1]) { return; } } else if (from_kind == 0 || from_kind == 3) && crate::draw::carry(from, to, n as u64) { return; }
+        crate::draw::wanted(to, n as u64); if from_kind != 2 { crate::draw::wanted(from, n as u64); }
         crate::draw::finish_for("waits: a copy that is not in one piece");
         if from_kind == 2 { for i in 0..n / 4 { put32(to + 4 * i as u64, b[1]); } } else if from_kind == 0 || from_kind == 3 { unsafe { std::ptr::copy(from as *const u8, to as *mut u8, n) } }
         crate::draw::written(to, n as u64);
@@ -330,9 +340,11 @@ fn thread(number: u32, jobs: std::sync::mpsc::Receiver<Job>) {
         q.say("has nothing to do".into());
     }
 }
+extern "system" { fn GetCurrentThread() -> isize; fn SetThreadPriority(thread: isize, how: i32) -> i32; }
+/// The thread that draws goes before the work of other programs: at 60 pictures a second it is busy nearly all the time, and all else waits for it.
 fn queue(number: u32) -> Sender<Job> {
     static ALL: Mutex<Option<HashMap<u32, Sender<Job>>>> = Mutex::new(None);
-    ALL.lock().unwrap().get_or_insert_default().entry(number).or_insert_with(|| { let (s, r) = channel(); std::thread::spawn(move || thread(number, r)); s }).clone()
+    ALL.lock().unwrap().get_or_insert_default().entry(number).or_insert_with(|| { let (s, r) = channel(); std::thread::spawn(move || { unsafe { SetThreadPriority(GetCurrentThread(), 2) }; thread(number, r) }); s }).clone()
 }
 
 // ---- what the title calls

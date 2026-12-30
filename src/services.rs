@@ -62,13 +62,12 @@ extern "sysv64" fn dialog_status() -> i32 { DIALOG.load(SeqCst) }
 extern "sysv64" fn dialog_end() -> i32 { DIALOG.store(1, SeqCst); 0 }
 /// Asking for words: the answer is always the same name.
 extern "sysv64" fn words_open(with: *const u8, _more: u64) -> i32 {
-    let (most, to) = unsafe { ((with.add(0x24) as *const u32).read(), (with.add(0x28) as *const *mut u16).read()) };
-    note("the title asked for words to be typed; it gets \"Hunter\"");
-    for (i, c) in "Hunter\0".encode_utf16().enumerate().take(most as usize + 1) { unsafe { *to.add(i) = c } }
+    unsafe { crate::typed::open(with) };
     0
 }
-extern "sysv64" fn words_status() -> i32 { 2 }
-extern "sysv64" fn words_result(out: *mut [u32; 4]) -> i32 { unsafe { *out = [0; 4] }; 0 }
+extern "sysv64" fn words_status() -> i32 { crate::typed::status() }
+extern "sysv64" fn words_close() -> i32 { crate::typed::close(); 0 }
+extern "sysv64" fn words_result(out: *mut [u32; 4]) -> i32 { unsafe { *out = [crate::typed::result(), 0, 0, 0] }; 0 }
 
 // ---- trophies: noted, not kept
 extern "sysv64" fn trophy_thing(out: *mut i32) -> i32 { unsafe { *out = 1 }; 0 }
@@ -98,7 +97,7 @@ pub fn list(out: &mut HashMap<&'static str, u64>) {
         sceRtcGetCurrentClockLocalTime local_now, sceRtcGetTick get_tick, sceRtcSetTick set_tick, sceRtcConvertUtcToLocalTime to_local, sceRtcConvertLocalTimeToUtc from_local, sceRtcGetCurrentNetworkTick now_tick,
         sceRtcGetTickResolution ticks_a_second, sceRtcSetTime_t set_seconds, sceRtcGetDayOfWeek day_of_week,
         sceMsgDialogOpen dialog_open, sceMsgDialogUpdateStatus dialog_status, sceMsgDialogTerminate dialog_end, sceSaveDataDialogOpen dialog_open, sceSaveDataDialogUpdateStatus dialog_status, sceSaveDataDialogTerminate dialog_end,
-        sceImeDialogInit words_open, sceImeDialogGetStatus words_status, sceImeDialogGetResult words_result, sceImeDialogTerm done, sceImeDialogAbort done,
+        sceImeDialogInit words_open, sceImeDialogGetStatus words_status, sceImeDialogGetResult words_result, sceImeDialogTerm words_close, sceImeDialogAbort words_close,
         sceNpTrophyCreateContext trophy_thing, sceNpTrophyCreateHandle trophy_thing, sceNpTrophyRegisterContext done, sceNpTrophyUnlockTrophy trophy, sceNpTrophyGetGameInfo trophy_unknown, sceNpTrophyGetTrophyInfo trophy_unknown,
         sceAvPlayerInit crate::film::player, sceAvPlayerPostInit done, sceAvPlayerAddSource crate::film::open, sceAvPlayerIsActive crate::film::active, sceAvPlayerGetVideoDataEx crate::film::picture, sceAvPlayerGetAudioData crate::film::sound, sceAvPlayerCurrentTime crate::film::time, sceAvPlayerStreamCount crate::film::streams, sceAvPlayerGetStreamInfo crate::film::stream, sceAvPlayerStart crate::film::start, sceAvPlayerStop crate::film::stop,
         sceNetErrnoLoc net_error, sceNetCtlGetState net_state, sceNetEpollWait net_wait, sceNetHtons swap16, sceNetNtohs swap16, sceNetHtonl swap32, sceNetNtohl swap32, sceNpCmpNpId compare_ids, sceNpCmpOnlineId compare_ids,];
