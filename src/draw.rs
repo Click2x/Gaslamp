@@ -519,7 +519,7 @@ fn plain_copy(width: u32, height: u32) -> BufferImageCopy { BufferImageCopy { im
 /// BB_SURE=1: answers about still memory are compared with all of it at that moment, and counted.
 fn test_sure() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_SURE").is_some()) }
 /// BB_PACE: whether a picture took long enough on its way to the card to be named.
-fn slow_picture(started: std::time::Instant) -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_PACE").is_some()) && started.elapsed().as_micros() > 2000 }
+fn slow_picture(started: std::time::Instant) -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("BB_PACE").is_some()) && started.elapsed().as_micros() > { static LEAST: std::sync::OnceLock<u128> = std::sync::OnceLock::new(); *LEAST.get_or_init(|| std::env::var("BB_TEX").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)) } }
 fn pressed(f: u32) -> bool { (FORMAT_BC1_RGB_UNORM_BLOCK..=FORMAT_BC7_SRGB_BLOCK).contains(&f) }
 fn kind_of(number: u32) -> u32 { match number { 4 => 1, 5 => 2, _ => 0 } }
 fn fl(v: u32) -> f32 { f32::from_bits(v) }
@@ -1709,7 +1709,7 @@ impl State {
         self.g.begin()?;
         if gfx::aspect(self.pics[p].format) != IMAGE_ASPECT_COLOR_BIT { return Ok(()); }
         let f = self.pics[p].format;
-        let color = match filled {
+        let as_color = |value: Option<[u32; 2]>| match value {
             Some([0, 0]) if !pressed(f) => Some([0.0; 4]),
             Some([v, _]) if f == FORMAT_R16G16_SFLOAT => Some([from_half(v as u16), from_half((v >> 16) as u16), 0.0, 0.0]),
             Some([v, w]) if f == FORMAT_R16G16B16A16_SFLOAT => Some([from_half(v as u16), from_half((v >> 16) as u16), from_half(w as u16), from_half((w >> 16) as u16)]),
@@ -1720,8 +1720,9 @@ impl State {
             }
             _ => None,
         };
-        if let Some(c) = color {
+        if let Some(c) = as_color(filled) {
             self.clear(p, c); count("pictures cleared");
+            if slow_picture(started) { let x = &self.pics[p]; println!("TEX   {:.1} ms: cleared {}x{}x{} form {f} levels {} layers {}", started.elapsed().as_secs_f64() * 1e3, x.width, x.height, x.depth, x.levels, x.layers); }
             self.pics[p].used = self.frame;
             // the title often wipes a surface and only reads it in the next picture: ours is as good as its memory, until that is written again.
             // Without this the wipe had to be written there first, waited for, and read back: 20 ms
@@ -1730,10 +1731,22 @@ impl State {
         }
         // the same value everywhere: any order of tiles gives the same
         let first = match &value { Some(v) => &v[..], None => &m[..16.min(m.len())] };
-        let one = value.is_some() || m.len() >= 4096 && m.chunks(16).all(|c| c == &first[..c.len()]);
+        // (all of it against itself, 16 bytes on: that is one comparison and not one for each piece)
+        let one = value.is_some() || m.len() >= 4096 && m[16..] == m[..m.len() - 16];
+        // then the card wipes it by itself. Coming into a place, large surfaces nobody drew into yet were copied to it: 5 ms each
+        let word = |k: usize| u32::from_le_bytes(first[k..k + 4].try_into().unwrap());
+        let wiped = if !one || pressed(f) || first.len() < 16 || first[..8] != first[8..16] { None } else if first.iter().all(|b| *b == 0) { Some([0.0; 4]) }
+            else if size_of_form(f) == 8 || word(0) == word(4) { as_color(Some([word(0), word(4)])) } else { None };
+        if let Some(c) = wiped {
+            self.clear(p, c); count("pictures of one value wiped");
+            if slow_picture(started) { println!("TEX   {:.1} ms: wiped, KB {}", started.elapsed().as_secs_f64() * 1e3, m.len() >> 10); }
+            return Ok(());
+        }
         let x = &self.pics[p];
         let (size, side) = (size_of_form(x.format), if pressed(x.format) { 4 } else { 1 });
         let order = if one { Order::Rows } else { x.order.ok_or("a picture in an order that is not known")? };
+        // (known before anything is prepared for it: a hundred such surfaces, which the card fills by itself, cost 30 ms in one picture)
+        if matches!(order, Order::Large { .. }) { return Err(format!("a picture at {:x}, {}x{}, whose order of tiles is not written yet ({order:?})", x.at, x.width, x.height)); }
         let (levels, _) = tile::levels(order, (x.width, x.height, if one { x.width } else { x.pitch.max(x.width) }), side, x.levels, size, (x.layers, x.depth));
         let (depth, mut image, width, height, big) = (x.depth, x.image, x.width, x.height, x.big);
         let at_ = x.at;
@@ -1741,8 +1754,18 @@ impl State {
         let over = if big > 0 { let q = match self.find(1, |q| (q.width, q.height, q.format) == (width, height, f) && !q.targeted && q.bytes == 0) { Some(q) => q, None => self.new_pic(1, width, height, 1, 1, 1, f, None, width, 0, 0)? }; self.g.begin()?; self.g.barrier(); image = self.pics[q].image; Some(q) } else { None };
         // one piece of memory for all of them: new memory is only given page by page as it is written, which took as long as the work
         let mut table = std::mem::take(&mut self.in_rows);
+        let copy = |s: &Self, place: u64, n: u32, k: u32| {
+            let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, mip_level: n, base_array_layer: if depth > 1 { 0 } else { k }, layer_count: 1 }, image_offset: Offset3D { x: 0, y: 0, z: if depth > 1 { k as i32 } else { 0 } }, image_extent: Extent3D { width: (width >> n).max(1), height: (height >> n).max(1), depth: 1 }, ..Default::default() };
+            unsafe { (s.g.c.cmd_copy_buffer_to_image)(s.g.commands(), s.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+        };
         for (n, l) in levels.iter().enumerate() { for k in 0..l.slices {
             let len = (l.width * l.height * size) as usize;
+            if !one && brought.is_none() && len >= crate::crew::FEW && crate::finer::out().is_none() {
+                let a = (l.at + l.slice * k as u64) as usize;
+                let place = match self.g.room(len as u64) { Some(p) => p, None => return Err("a picture is too large".into()) };
+                // SAFETY: the title's memory stays, as does our own, and this room is only for this picture; `Gfx::both` waits for them
+                if unsafe { self.g.crew.add(&m[a.min(m.len())..], order, l, size, (self.g.own.seen + place) as *mut u8) }.is_some() { copy(self, place, n as u32, k); continue; }
+            }
             if table.len() < len { table.resize(len, 0); }
             let data = &mut table[..len];
             if one { for c in data.chunks_mut(first.len().max(1)) { c.copy_from_slice(&first[..c.len()]); } } else {
@@ -1755,8 +1778,7 @@ impl State {
             } }
             let place = match self.g.room(data.len() as u64) { Some(p) => p, None => return Err("a picture is too large".into()) };
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.g.own.seen + place) as *mut u8, data.len()) };
-            let c = BufferImageCopy { buffer_offset: place, image_subresource: ImageSubresourceLayers { aspect_mask: IMAGE_ASPECT_COLOR_BIT, mip_level: n as u32, base_array_layer: if depth > 1 { 0 } else { k }, layer_count: 1 }, image_offset: Offset3D { x: 0, y: 0, z: if depth > 1 { k as i32 } else { 0 } }, image_extent: Extent3D { width: (width >> n).max(1), height: (height >> n).max(1), depth: 1 }, ..Default::default() };
-            unsafe { (self.g.c.cmd_copy_buffer_to_image)(self.g.commands(), self.g.own.buffer, image, IMAGE_LAYOUT_GENERAL, 1, &c) };
+            copy(self, place, n as u32, k);
         } }
         self.in_rows = table;
         self.g.barrier();

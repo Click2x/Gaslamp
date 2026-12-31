@@ -166,7 +166,9 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
         env |= {'VK_LOADER_LAYERS_ENABLE': '*validation', 'VK_LAYER_PATH': str(checker()),
                 'VK_LOADER_DEBUG': 'layer'}  # the loader then says what it put in between
     wrong = []
-    with open(out / 'log.txt', 'wb') as f:
+    # beside us while it runs: `logs/tour` may lie on a slow disk, and a line that waits for it holds up the game for as long
+    near = HOME / 'logs' / f'tour-{os.getpid()}.txt'
+    with open(near, 'wb') as f:
         run = subprocess.Popen([*command, str(stop['seconds'])], cwd=HOME, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
         try:
             code = run.wait(stop['seconds'] + spare)
@@ -177,6 +179,7 @@ def visit(stop, out, command, window=False, spare=15, looks='', check=False, bar
             if run.poll() is None:
                 run.kill()
                 run.wait()
+    shutil.move(near, out / 'log.txt')
     log = (out / 'log.txt').read_text(encoding='utf-8', errors='replace')
     if code not in (4, None):  # 4: its time was over, as it should be
         wrong.append(ENDS.get(code, f'ended with {code}'))

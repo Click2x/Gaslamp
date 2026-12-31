@@ -106,7 +106,7 @@ class Tour(unittest.TestCase):
         log = 'FILE  opened: /a/one.x after 1.0 s, picture 100\nFILE  opened: /a/two.x after 2.0 s, picture 150\nFILE  opened: /a/one.x after 3.0 s, picture 200\n'
         self.assertEqual([tour.picture_of(log, m) for m in ('one.x', 'one.x#2+30', 'one.x#3', 'no')], [100, 230, None, None])
         self.assertEqual(tour.speed('PACE  1.0 s: picture 130, 30 in a second\nPACE  2.0 s: picture 155, 25 in a second\n', 120), [25])
-        self.assertEqual(len(tour.stops()), 20)
+        self.assertEqual(sum(s in tour.stops() for s in tour.json.loads((tour.HOME / 'tools/tour.json').read_text(encoding='utf-8'))['stops']), 20)  # and one's own
 
 
 if __name__ == '__main__':

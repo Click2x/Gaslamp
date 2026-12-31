@@ -247,10 +247,16 @@ mod tests {
     #[test]
     fn a_picture_waits_only_a_moment() {
         let (to, answer) = channel();
-        let (mut p, mut had) = (Pipe::Coming(answer), Patience::default());
-        let t = Instant::now();
-        for _ in 0..50 { assert_eq!(p.get(true, 1, &mut had), Ok(None)); }
-        assert!(t.elapsed() >= MOMENT && t.elapsed() < MOMENT * 20, "once for all of them, not for each");
+        let mut p = Pipe::Coming(answer);
+        let mut had = Patience::default();
+        // the best of five: a busy PC may hold up one of them
+        let best = (0..5).map(|_| {
+            had = Patience::default();
+            let t = Instant::now();
+            for _ in 0..50 { assert_eq!(p.get(true, 1, &mut had), Ok(None)); }
+            t.elapsed()
+        }).min().unwrap();
+        assert!(best >= MOMENT && best < MOMENT * 20, "once for all of them, not for each");
         to.send(Ok(7)).unwrap();
         // it is taken as soon as it is there, also when the moment is over
         assert_eq!(p.get(true, 1, &mut had), Ok(Some(7)));

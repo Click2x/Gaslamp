@@ -98,6 +98,7 @@ fn pieces_of_a_block_never_overlap_and_come_back() {
 }
 
 pub struct Gfx {
+    /** puts textures in rows meanwhile */ pub crew: crate::crew::Crew,
     pub c: Calls, pub device: u64, #[allow(dead_code)] pub instance: u64, #[allow(dead_code)] pub physical: u64, pub queue: u64, /** for showing; the same one if the card has no other */ pub window: u64, #[allow(dead_code)] pub family: u32, kinds: PhysicalDeviceMemoryProperties,
     /// the card can send rays, and is set up for it
     pub rays: bool,
@@ -212,7 +213,7 @@ impl Gfx {
             ok((c.create_query_pool)(device, &QueryPoolCreateInfo { query_type: QUERY_TYPE_TIMESTAMP, query_count: MARKS, ..Default::default() }, std::ptr::null(), &mut clock), "the card's clock")?;
             (c.reset_query_pool)(device, clock, 0, MARKS);
         }
-        let mut g = Gfx { owes: Default::default(), bounds: can.depth_bounds == 1, rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, now: lines[0], stopped: Default::default(), lines, fronts, front: false, other, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), mirror: None, given: (0, 0, 0), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES, short: false };
+        let mut g = Gfx { crew: Default::default(), owes: Default::default(), bounds: can.depth_bounds == 1, rays: wanted, clock: (clock, p.limits.timestamp_period), marks: vec![], last: 0, c, device, instance, physical, queue, window, family, kinds, set, layout, cache, now: lines[0], stopped: Default::default(), lines, fronts, front: false, other, turn: 0, line: 0, fence, open: false, dead: false, own: Piece::default(), used: 0, near: Piece::default(), used_near: 0, still: Piece::default(), mirror: None, given: (0, 0, 0), title: Piece::default(), table: Piece::default(), next: [0; 3], free: Default::default(), blocks: vec![], held: 0, many: PICTURES, short: false };
         g.own = g.buffer(OWN, true)?;
         g.near = g.buffer_of(NEAR, MEMORY_PROPERTY_DEVICE_LOCAL_BIT | MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT).or_else(|_| g.buffer(NEAR, true))?;
         let card = (0..g.kinds.memory_heap_count as usize).filter(|k| g.kinds.memory_heaps[*k].flags & MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|k| g.kinds.memory_heaps[k].size).max().unwrap_or(0);
@@ -407,6 +408,7 @@ impl Gfx {
     } }
     /// What is handed over: the line, and before it the copies it needs.
     fn both(&mut self) -> Res<([CommandBufferSubmitInfo; 2], u32)> {
+        self.crew.finish();
         let one = |b: u64| CommandBufferSubmitInfo { command_buffer: b, ..Default::default() };
         if !std::mem::take(&mut self.front) { return Ok(([one(self.now), one(0)], 1)); }
         let line = std::mem::replace(&mut self.now, self.fronts[self.turn]);
