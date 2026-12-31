@@ -10,7 +10,7 @@ type Res<T> = Result<T, String>;
 /// Threads that make them.
 const HANDS: usize = 4;
 /// How long one picture waits for all its objects' programs together.
-const MOMENT: Duration = Duration::from_millis(8);
+const MOMENT: Duration = Duration::from_millis(3);
 
 /// All that a drawing program is made of, held by itself so that another thread can take it.
 pub struct Job {

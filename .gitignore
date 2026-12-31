@@ -18,3 +18,4 @@ play/
 *.dll
 __pycache__/
 photos/
+dist/

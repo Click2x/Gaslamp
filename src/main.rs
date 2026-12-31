@@ -12,6 +12,7 @@ mod english; mod events;
 mod files; mod film;
 mod gnm;
 mod gcn;
+mod find; mod bring;
 mod gfx;
 mod gpu;
 mod hud; mod icons;
@@ -115,9 +116,12 @@ fn main() {
         ["shaders", folder] => shade::offline(folder),
         ["film", from, ref more @ ..] => film::file(from, more),
         ["at9", settings, from, to] => at9::file(settings, from, to),
+        // the search of the launcher, on all disks or below the folders named
+        ["find", ref below @ ..] => find::search(if below.is_empty() { find::disks() } else { below.iter().map(Into::into).collect() }, std::time::Duration::from_secs(180), |_| {}).map(|(p, note)| println!("PASS  {} {note}", p.display())),
+        ["copy", from, to] => bring::copy(Path::new(from), Path::new(to), &Default::default()).map(|p| println!("PASS  {}", p.display())),
         [] | ["launch"] => launch::go_on(None),
         ["launch", picture] => launch::go_on(Some(picture)),
-        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; shaders <folder with kept programs>; at9 <settings> <in> <out>; film <file> [stream out]".into()),
+        _ => Err("usage: bb-port (the launcher) or bb-port check | gaps | run | play <folder with eboot.bin>; find [folders]; copy <folder> <new folder>; shaders <folder with kept programs>; at9 <settings> <in> <out>; film <file> [stream out]".into()),
     };
     if let Err(e) = r { eprintln!("STOP  {e}"); std::process::exit(1); }
 }

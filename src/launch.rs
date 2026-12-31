@@ -209,15 +209,26 @@ const PLAY: usize = FOLDER + 1;
 const UPDATE: usize = PLAY + 1;
 /// The button that opens the developer page (`studio`), and what can be seen of that page: so many lines, from there on.
 const STUDIO: usize = UPDATE + 1;
+/// The button that looks for the game on this PC (`find`).
+const FIND: usize = STUDIO + 1;
+/// The button that opens the page where the game is copied into a folder of ours (`bring`).
+const COPY: usize = FIND + 1;
+/// That page: the game's folder, its size, where it could go, the line chosen (the last one: play from where it is), and a copy under way.
+struct Bring { from: PathBuf, size: u64, places: Vec<crate::bring::Place>, row: usize, goes: Option<std::sync::Arc<crate::bring::Progress>> }
+/// A folder as it is shown: without the way through the user's own folder, whose name is nobody's business on a stream.
+fn shown(p: &Path) -> String {
+    match std::env::var_os("USERPROFILE").and_then(|u| p.strip_prefix(u).ok()) { Some(r) => format!("{}\\\u{2026}\\{}", p.components().next().map_or(String::new(), |c| c.as_os_str().to_string_lossy().into_owned()), r.display()), None => p.display().to_string() }
+}
+fn gb(n: u64) -> String { format!("{:.1} GB", n as f64 / (1u64 << 30) as f64) }
 const LINES: usize = 13;
 fn line(k: usize) -> Box4 { [400.0, 96.0 + 30.0 * k as f32, 560.0, 27.0] }
 const TOLD: u32 = 0x8002;
 /// How far an update is: nothing asked yet, it looks, something is there to install, it builds.
 #[derive(Clone, Copy, PartialEq)]
 enum Up { Idle, Looks, Ready, Builds }
-fn place(part: usize) -> Box4 { match part { FOLDER => [840.0, 508.0, 120.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], UPDATE => [850.0, 34.0, 110.0, 30.0], STUDIO => [728.0, 34.0, 114.0, 30.0], WHOLE => [620.0, 80.0, 340.0, 20.4], r => [620.0, 104.0 + 20.0 * r as f32, 340.0, 18.6] } }
+fn place(part: usize) -> Box4 { match part { FIND => [696.0, 508.0, 82.0, 34.0], COPY => [787.0, 508.0, 82.0, 34.0], FOLDER => [878.0, 508.0, 82.0, 34.0], PLAY => [760.0, 566.0, 200.0, 50.0], UPDATE => [850.0, 34.0, 110.0, 30.0], STUDIO => [728.0, 34.0, 114.0, 30.0], WHOLE => [620.0, 80.0, 340.0, 20.4], r => [620.0, 104.0 + 20.0 * r as f32, 340.0, 18.6] } }
 
-struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, up: Up, /** the first lines of what is new */ news: String, /** the developer page: whether it is open, the line chosen, the first one seen */ dev: bool, row: usize, top: usize, /** the menu in the running game */ inside: bool }
+struct Launch { page: Page, dc: u64, back: Vec<u32>, fonts: [u64; 5], looks: String, folder: String, at: usize, says: (String, bool), playing: bool, /** it looks for the game */ finds: bool, bring: Option<Bring>, up: Up, /** the first lines of what is new */ news: String, /** the developer page: whether it is open, the line chosen, the first one seen */ dev: bool, row: usize, top: usize, /** the menu in the running game */ inside: bool }
 unsafe impl Send for Launch {}
 static IT: Mutex<Option<Launch>> = Mutex::new(None);
 
@@ -236,7 +247,7 @@ impl Launch {
         let back = std::slice::from_raw_parts(dots, w * h).to_vec();
         let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim_start_matches('\u{feff}').to_string();
         let folder = read("folder.txt").trim().to_string();
-        Launch { page, dc, back, fonts, looks: read("looks.txt"), at: if folder.is_empty() { FOLDER } else { PLAY }, folder, says: (String::new(), false), playing: false, up: Up::Idle, news: String::new(), inside: false, dev: false, row: 1, top: 0 }
+        Launch { page, dc, back, fonts, looks: read("looks.txt"), at: if folder.is_empty() { FIND } else { PLAY }, folder, says: (String::new(), false), playing: false, finds: false, bring: None, up: Up::Idle, news: String::new(), inside: false, dev: false, row: 1, top: 0 }
     } }
     fn text(&self, t: &str, font: usize, b: Box4, c: Rgb, how: u32) { unsafe {
         let v = b.map(|v| (v * self.page.s) as i32);
@@ -248,7 +259,8 @@ impl Launch {
         const LINE: u32 = 0x8924; // one line, in the middle of its height and a little over it where it must, the end of what is too long as dots; & is a plain letter
         unsafe { GdiFlush(); std::ptr::copy_nonoverlapping(self.back.as_ptr(), self.page.dots, self.back.len()); }
         if self.dev { return self.draw_dev(); }
-        for p in 0..=STUDIO {
+        if self.bring.is_some() { return self.draw_bring(); }
+        for p in 0..=COPY {
             let (b, here) = (place(p), p == self.at);
             if self.inside && (p == FOLDER || p >= UPDATE) { continue; }
             if here { self.page.round([b[0] - 1.5, b[1] - 1.5, b[2] + 3.0, b[3] + 3.0], 9.5, AMBER, if p == PLAY { 0.45 } else { 0.9 }); }
@@ -266,11 +278,14 @@ impl Launch {
             self.text("\u{203a}", 4, [b[0] + b[2] - 40.0, b[1] - 3.0, 40.0, b[3]], if now == Some(last) { dim } else { AMBER }, LINE | 1);
         }
         let help = ROWS.get(self.at).map_or("", |r| r.help);
-        let help = if self.news.is_empty() || self.at < FOLDER { if self.at == UPDATE { "Looks for a newer Gaslamp, only when you press it. Nothing is installed without a second press." } else if self.at == STUDIO { "What the studio left in the game: other starts, test switches, every place. It plays with a copy of your saves." } else { help } } else { &self.news };
+        let help = if self.news.is_empty() || self.at < FOLDER { if self.at == UPDATE { "Looks for a newer Gaslamp, only when you press it. Nothing is installed without a second press." } else if self.at == FIND { "Looks through the disks of this PC for your unpacked copy and checks that it is whole. It only reads." } else if self.at == COPY { "Copies the game into a folder of Gaslamp\u{2019}s own and plays from there. Your own copy is only read." } else if self.at == STUDIO { "What the studio left in the game: other starts, test switches, every place. It plays with a copy of your saves." } else { help } } else { &self.news };
         self.text(help, 3, [400.0, 446.0, 560.0, 48.0], QUIET, 0x810);
         if self.inside { self.text("F1, or both sticks pressed: the menu. F3, or triangle here: photo mode.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE); } else {
-        self.text("Game folder", 2, [400.0, 496.0, 200.0, 24.0], if self.at == FOLDER { AMBER } else { PALE }, LINE);
-        self.text(if self.folder.is_empty() { "Your own copy, version 1.00: the folder with eboot.bin in it" } else { &self.folder }, 3, [400.0, 520.0, 425.0, 24.0], QUIET, LINE);
+        let folder = shown(Path::new(&self.folder));
+        self.text("Game folder", 2, [400.0, 496.0, 200.0, 24.0], if matches!(self.at, FOLDER | FIND | COPY) { AMBER } else { PALE }, LINE);
+        self.text(if self.folder.is_empty() { "Your own unpacked copy, version 1.00" } else { &folder }, 3, [400.0, 520.0, 288.0, 24.0], QUIET, LINE);
+        self.text(if self.finds { "Looking \u{2026}" } else { "Find it" }, 1, place(FIND), if self.finds { QUIET } else { PALE }, LINE | 1);
+        self.text("Copy", 1, place(COPY), PALE, LINE | 1);
         self.text("Choose", 1, place(FOLDER), PALE, LINE | 1);
         self.text(match self.up { Up::Idle => "Update", Up::Looks => "Looking \u{2026}", Up::Ready => "Install", Up::Builds => "Building \u{2026}" }, 1, place(UPDATE), match self.up { Up::Ready => AMBER, Up::Idle => PALE, _ => QUIET }, LINE | 1);
         self.text("Developer", 1, place(STUDIO), PALE, LINE | 1);
@@ -281,6 +296,39 @@ impl Launch {
         self.text(if self.inside && says.is_empty() { if crate::looks::looks().pause { "The game stands still." } else { "The game goes on behind this." } } else if says.is_empty() { hint } else { says }, 3, [400.0, 566.0, 340.0, 56.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
         unsafe { GdiFlush(); }
     }
+    fn draw_bring(&mut self) {
+        const LINE: u32 = 0x8924;
+        let Some(it) = &self.bring else { return };
+        use std::sync::atomic::Ordering::Relaxed;
+        self.text("Copy the game", 0, [398.0, 40.0, 560.0, 60.0], PALE, LINE);
+        self.text("Gaslamp can keep a copy of its own, so that you can put yours away. Yours is only read, never moved or changed.", 1, [400.0, 108.0, 560.0, 48.0], QUIET, 0x810);
+        self.text(&format!("{}  \u{2022}  {}", gb(it.size), shown(&it.from)), 3, [400.0, 160.0, 560.0, 24.0], QUIET, LINE);
+        if let Some(p) = &it.goes {
+            let (all, copied, checked) = (p.all.load(Relaxed).max(1), p.copied.load(Relaxed), p.checked.load(Relaxed));
+            let (what, n) = if checked == 0 && copied < all { ("Copying", copied) } else { ("Checking the copy", checked) };
+            self.text(&format!("{what}: {} of {}", gb(n), gb(it.size)), 1, [400.0, 220.0, 560.0, 26.0], PALE, LINE);
+            self.page.round([400.0, 252.0, 560.0, 14.0], 7.0, [26.0, 30.0, 42.0], 1.0);
+            self.page.round([400.0, 252.0, (560.0 * n as f32 / all as f32).max(14.0), 14.0], 7.0, AMBER, 0.9);
+            self.text("Esc stops it. What is there already stays, and the next time it goes on from there.", 3, [400.0, 280.0, 560.0, 24.0], QUIET, LINE);
+        } else {
+            for k in 0..=it.places.len() {
+                let (b, here) = (Self::spot(k), k == it.row);
+                if here { self.page.round([b[0] - 1.5, b[1] - 1.5, b[2] + 3.0, b[3] + 3.0], 9.5, AMBER, 0.9); }
+                self.page.round(b, 8.0, [26.0, 30.0, 42.0], if here { 1.0 } else { 0.85 });
+            }
+            for k in 0..=it.places.len() {
+                let b = Self::spot(k);
+                let (words, right, good) = match it.places.get(k) { Some(p) => (format!("Copy to {}", shown(&p.at)), if p.fits(it.size) { format!("{} free", gb(p.free)) } else { format!("only {} free", gb(p.free)) }, p.fits(it.size)), None => ("Copy nothing, play from where it is".into(), String::new(), true) };
+                self.text(&words, 1, [b[0] + 14.0, b[1], 400.0, b[3]], if good { PALE } else { QUIET }, LINE);
+                self.text(&right, 1, [b[0] + 420.0, b[1], 126.0, b[3]], if good { AMBER } else { QUIET }, LINE | 2);
+            }
+            self.text("Up and down choose, Enter takes it, Esc goes back.", 3, [400.0, 520.0, 560.0, 24.0], QUIET, LINE);
+        }
+        let (says, bad) = &self.says;
+        self.text(says, 3, [400.0, 556.0, 560.0, 60.0], if *bad { [255.0, 140.0, 110.0] } else { QUIET }, 0x8810);
+        unsafe { GdiFlush(); }
+    }
+    fn spot(k: usize) -> Box4 { [400.0, 200.0 + 38.0 * k as f32, 560.0, 32.0] }
     /// A box to type in (`typed`).
     fn draw_words(&mut self, t: &[String; 2]) {
         const LINE: u32 = 0x8824;
@@ -345,7 +393,12 @@ impl Launch {
         if self.inside && std::env::var_os("BB_LOOKS").is_some() { return; } // a run with settings of its own does not write them down
         self.says = match std::fs::write("looks.txt", &self.looks) { Ok(()) if !now => ("Some of this counts from the next start.".into(), false), Ok(()) => Default::default(), Err(e) => (format!("looks.txt cannot be written: {e}"), true) };
     }
-    fn part(&self, x: f32, y: f32) -> Option<usize> { (0..=if self.inside { PLAY } else { STUDIO }).find(|p| { let b = place(*p); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }) }
+    /// This folder is the game from now on; the note says what is unusual about it.
+    fn takes(&mut self, (p, note): (PathBuf, String)) {
+        let p = p.to_string_lossy().into_owned();
+        self.says = match std::fs::write("folder.txt", &p) { Ok(()) => { self.folder = p; self.at = PLAY; (if note.is_empty() { "Found and checked. Press Play.".into() } else { note }, false) } Err(e) => (format!("folder.txt cannot be written: {e}"), true) };
+    }
+    fn part(&self, x: f32, y: f32) -> Option<usize> { (0..=if self.inside { PLAY } else { COPY }).find(|p| { let b = place(*p); x >= b[0] && y >= b[1] && x < b[0] + b[2] && y < b[1] + b[3] }) }
 }
 
 // ---- the menu in the game
@@ -443,9 +496,69 @@ fn folder(w: u64) {
     let some = unsafe { OleInitialize(0); let i = SHBrowseForFolderW(&Browse { owner: w, root: 0, name: path.as_mut_ptr(), title: title.as_ptr(), flags: 0x241, call: 0, with: 0, image: 0 }); let r = i != 0 && SHGetPathFromIDListW(i, path.as_mut_ptr()) != 0; if i != 0 { CoTaskMemFree(i); } r };
     if !some { return; }
     let p = String::from_utf16_lossy(&path[..path.iter().position(|c| *c == 0).unwrap_or(0)]);
-    let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
-    if !Path::new(&p).join("eboot.bin").is_file() { it.says = ("There is no eboot.bin in that folder.".into(), true); return; }
-    it.says = match std::fs::write("folder.txt", &p) { Ok(()) => { it.folder = p; it.at = PLAY; Default::default() } Err(e) => (format!("folder.txt cannot be written: {e}"), true) };
+    let r = crate::find::near(Path::new(&p));
+    let good = r.is_ok();
+    { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); match r { Ok(f) => it.takes(f), Err(e) => it.says = (e, true) } }
+    if good { ask(w); }
+}
+/// Opens the page for copying: how large the game is and where it would fit is found out beside the window.
+fn ask(w: u64) {
+    let (from, note) = { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+        if it.playing || it.finds { return; }
+        if it.folder.is_empty() { it.at = FIND; it.says = ("First press Find it, or choose the folder of your own copy.".into(), true); return; }
+        // what is unusual about the copy is still to be read there
+        let note = std::mem::replace(&mut it.says, ("Looking how large it is \u{2026}".into(), false));
+        it.finds = true;
+        (PathBuf::from(it.folder.trim()), if note.0.starts_with("Found, but") { note } else { Default::default() }) };
+    std::thread::spawn(move || {
+        let r = crate::bring::files(&from).map(|l| (l.iter().map(|f| f.1).sum::<u64>(), crate::bring::places()));
+        if let Some(it) = IT.lock().unwrap().as_mut() {
+            it.finds = false;
+            match r {
+                Ok((_, places)) if places.iter().any(|p| p.at == from) => it.says = ("This is Gaslamp\u{2019}s own copy already.".into(), false),
+                Ok((size, places)) => { it.says = note; it.bring = Some(Bring { row: places.iter().position(|p| p.fits(size)).unwrap_or(places.len()), from, size, places, goes: None }); }
+                Err(e) => it.says = (e, true),
+            }
+        }
+        unsafe { PostMessageW(w, TOLD, 0, 0); }
+    });
+}
+/// The line chosen on that page.
+fn bring(w: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (from, to, p) = { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
+        let Some(b) = &mut it.bring else { return };
+        if b.goes.is_some() { return; }
+        let Some(to) = b.places.get(b.row) else { it.bring = None; it.at = PLAY; return };
+        if !to.fits(b.size) { it.says = (format!("There is not enough room: it needs {} and a little more.", gb(b.size)), true); return; }
+        let p = std::sync::Arc::new(crate::bring::Progress::default());
+        b.goes = Some(p.clone()); it.says = Default::default();
+        (b.from.clone(), to.at.clone(), p) };
+    crate::early::stop();
+    let (done, seen) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), p.clone());
+    let end = done.clone();
+    std::thread::spawn(move || while !end.load(Relaxed) { std::thread::sleep(std::time::Duration::from_millis(200)); unsafe { PostMessageW(w, TOLD, 0, 0); } });
+    std::thread::spawn(move || {
+        let r = crate::bring::copy(&from, &to, &seen);
+        done.store(true, Relaxed);
+        if let Some(it) = IT.lock().unwrap().as_mut() { match r {
+            Ok(to) => { it.bring = None; it.takes((to, "Copied and checked. Press Play. Your own copy is where it was.".into())); }
+            Err(e) => { if let Some(b) = &mut it.bring { b.goes = None; } it.says = (e.clone(), !e.starts_with("Stopped")); }
+        } }
+        unsafe { PostMessageW(w, TOLD, 0, 0); }
+    });
+}
+/// Looks for the game on all disks, beside the window.
+fn find(w: u64) {
+    { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); if it.finds || it.playing || it.bring.is_some() { return; } (it.finds, it.says) = (true, ("Looking for your copy \u{2026}".into(), false)); }
+    std::thread::spawn(move || {
+        let tell = |n: usize| { if let Some(it) = IT.lock().unwrap().as_mut() { it.says = (format!("Looking for your copy \u{2026} {n} folders so far."), false); } unsafe { PostMessageW(w, TOLD, 0, 0); } };
+        let r = crate::find::search(crate::find::disks(), std::time::Duration::from_secs(180), tell);
+        let good = r.is_ok();
+        if let Some(it) = IT.lock().unwrap().as_mut() { it.finds = false; match r { Ok(f) => it.takes(f), Err(e) => it.says = (e, true) } }
+        if good { ask(w); }
+        unsafe { PostMessageW(w, TOLD, 0, 0); }
+    });
 }
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -479,7 +592,7 @@ fn play(w: u64, what: crate::studio::Does) {
     let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap();
     if it.playing { return; }
     if it.up == Up::Builds { it.says = ("The new version is being built. Play as soon as that is done.".into(), false); return; }
-    if !Path::new(it.folder.trim()).join("eboot.bin").is_file() { it.at = FOLDER; it.says = ("First choose the folder of your own copy, with eboot.bin in it.".into(), true); return; }
+    if !Path::new(it.folder.trim()).join("eboot.bin").is_file() { it.at = FIND; it.says = ("First press Find it, or choose the folder of your own copy.".into(), true); return; }
     crate::early::stop();
     match start(what) {
         Err(e) => it.says = (e, true),
@@ -532,7 +645,7 @@ fn does(w: u64) {
     let what = IT.lock().unwrap().as_ref().unwrap().does();
     match what { Does::Back => IT.lock().unwrap().as_mut().unwrap().dev = false, Does::Start(_) | Does::View | Does::Menus | Does::Place(_) => play(w, what), _ => {} }
 }
-fn go(w: u64, part: usize) { match part { STUDIO => { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); (it.dev, it.says) = (true, Default::default()); } FOLDER => folder(w), PLAY => play(w, crate::studio::Does::Nothing), UPDATE => update(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
+fn go(w: u64, part: usize) { match part { STUDIO => { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); (it.dev, it.says) = (true, Default::default()); } FOLDER => folder(w), FIND => find(w), COPY => ask(w), PLAY => play(w, crate::studio::Does::Nothing), UPDATE => update(w), _ => IT.lock().unwrap().as_mut().unwrap().step(1) } }
 
 extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
     let again = || unsafe { InvalidateRect(w, std::ptr::null(), 0); };
@@ -561,6 +674,26 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
             again();
             0
         }
+        0x200 | 0x201 | 0x100 if IT.lock().unwrap().as_ref().unwrap().bring.is_some() => {
+            let (_, x) = point();
+            let mut act = false;
+            { let mut it = IT.lock().unwrap(); let it = it.as_mut().unwrap(); let y = (b >> 16 & 0xffff) as i16 as f32 / it.page.s;
+              let b = it.bring.as_mut().unwrap();
+              let last = b.places.len();
+              let here = (0..=last).find(|k| { let p = Launch::spot(*k); b.goes.is_none() && x >= p[0] && y >= p[1] && x < p[0] + p[2] && y < p[1] + p[3] });
+              match (m, a) {
+                (0x200, _) => { unsafe { SetCursor(LoadCursorW(0, if here.is_some() { 32649 } else { 32512 })); } match here { Some(k) if k != b.row => b.row = k, _ => return 0 } }
+                (0x201, _) => if let Some(k) = here { b.row = k; act = true; },
+                (_, 0x26) => b.row = b.row.saturating_sub(1),
+                (_, 0x28) => b.row = (b.row + 1).min(last),
+                (_, 0x0d) => act = true,
+                (_, 0x1b) => match &b.goes { Some(p) => p.stop.store(true, std::sync::atomic::Ordering::Relaxed), None => { it.bring = None; it.says = Default::default(); } },
+                _ => {}
+              } }
+            if act { bring(w); }
+            again();
+            0
+        }
         0x200 => { // the mouse goes over a part
             let (p, _) = point();
             unsafe { SetCursor(LoadCursorW(0, if p.is_some() { 32649 } else { 32512 })); }
@@ -580,7 +713,7 @@ extern "system" fn message(w: u64, m: u32, a: u64, b: i64) -> i64 {
         0x100 => {
             let at = IT.lock().unwrap().as_ref().unwrap().at;
             let to = |p: usize| IT.lock().unwrap().as_mut().unwrap().at = p;
-            match a { 0x26 => to(below(at, -1, STUDIO)), 0x28 => to(below(at, 1, STUDIO)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
+            match a { 0x26 => to(below(at, -1, COPY)), 0x28 => to(below(at, 1, COPY)), 0x25 => IT.lock().unwrap().as_mut().unwrap().step(-1), 0x27 => IT.lock().unwrap().as_mut().unwrap().step(1), 0x0d => go(w, at), 0x1b => unsafe { PostQuitMessage(0) }, _ => {} }
             again();
             0
         }

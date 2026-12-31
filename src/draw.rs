@@ -220,6 +220,8 @@ pub struct State {
     reads: HashMap<(u64, u64, u64), u64>,
     /// fills of memory that were put off: from, how much, with which two words in turn
     owed: Vec<(u64, u64, [u32; 2])>,
+    /// large fills that were done and where nothing was written since: the same one again changes nothing
+    done: Vec<(u64, u64, [u32; 2])>,
     /// buffers that lie in `near` now
     copies: HashMap<(u64, u64), (u32, u64)>, /** how often waiting work was written down */ wrote: u64,
     /// the list `bind` builds a draw's numbers in
@@ -548,7 +550,7 @@ impl State {
         let screen = window != 0;
         if screen { crate::screen::begin(&g, window)?; }
         let blocks = vec![Block::default(); if g.still.card != 0 { (arena::WHOLE / BLOCK) as usize } else { 0 }];
-        Ok(Box::new(State { brought: vec![], in_rows: vec![], fullest: 0, late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: Signs::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], asked_before: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), airless: None, lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: Signs::default(), row: vec![], due: vec![], often: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
+        Ok(Box::new(State { brought: vec![], done: vec![], in_rows: vec![], fullest: 0, late: (0.0, 0, None, 0), sized: None, flat: false, covers: false, bare: false, pending_old: Waiting::default(), told: HashMap::default(), wrote_by: vec![], fresh: Default::default(), looked: vec![], signs_old: Signs::default(), reads: Default::default(), stand: None, eye: 0, laid: vec![], to_lay: vec![], laid_old: vec![], corners: 0, shape: None, reached: None, can_wait: false, not_yet: false, sums: HashMap::default(), waited: false, small: (None, Default::default(), 0), shadow: HashMap::default(), scout: crate::scout::Scout::new(blocks.len(), { let title = g.title.seen; move |b, all| { let m = unsafe { std::slice::from_raw_parts((title + b as u64 * BLOCK) as *const u8, BLOCK as usize) }; let few = spots(m); if all { Some(quick(m)) } else { std::hint::black_box(few); None } } }), asked_for: vec![], asked_before: vec![], kept: crate::kept::Kept::new(&g), first: 0, third: 0, screen, g, table, from, pics: vec![], codes: HashMap::default(), last: None, wrote: 0, room: vec![], key: vec![], good: [vec![(0, 0); blocks.len()], vec![(0, 0); blocks.len()]], stamp: (0, 0), blocks, still: HashMap::default(), turn: 0, by: HashMap::default(), samplers: HashMap::default(), pipes: HashMap::default(), patience: Default::default(), families: HashMap::default(), newest: None, frame: 0, gone: vec![], inside: None, said: HashSet::new(), asked: None, shot, pending: Waiting::default(), over: HashMap::default(), besides: vec![], later: Default::default(), up: Default::default(), rays: Default::default(), airless: None, lights: Default::default(), fog: None, camera: None, behind: None, counted: HashMap::default(), stretches: Default::default(), stretch: 1, signs: Signs::default(), row: vec![], due: vec![], often: HashMap::default(), since: 0, copies: HashMap::default(), owed: vec![], step: (0, vec![]) }))
     }
     fn say(&mut self, s: &str) { count("left out by the card's side"); if self.said.len() >= 400 { count("notes no longer printed"); } else if self.said.insert(s.to_string()) { println!("NOTE  picture: {s}"); } }
 
@@ -874,7 +876,8 @@ impl State {
                 self.stamp = (self.stamp.0 + 1, self.frame);
                 let (blocks, next) = (&self.blocks, self.frame + 1);
                 std::mem::swap(&mut self.asked_for, &mut self.asked_before); self.asked_for.clear();
-                let list = self.asked_before.iter().copied().filter(|b| { let x = &blocks[*b as usize]; x.there && x.calm > 16 }).map(|b| (b, (next + b as u64) % 8 == 0)).collect();
+                // (one whose turn was missed, as the threads were still busy then, is read now and not eight pictures later)
+                let list = self.asked_before.iter().copied().map(|b| { let x = &blocks[b as usize]; (b, !x.there || x.calm <= 16 || (next + b as u64) % 8 == 0 || self.scout.sum(b as u64).1 + 8 < next) }).collect();
                 self.scout.go(next, list);
             }
             let now = self.stamp.0;
@@ -946,16 +949,23 @@ impl State {
         // still for long: only a few places are looked at each time, all of it every 32nd time
         // (when a thread beside read all of it a moment ago, that is done)
         let (theirs, when) = self.scout.sum(b);
-        if !sure && x.there && x.calm > if x.sly { 250 } else { 16 } && x.few == few && if when + 9 >= frame { theirs == x.sum } else { (frame + b) % 32 != 0 } {
+        // one that is new here is looked at whole in each picture; a thread beside may do that, if it did in this very picture
+        let long = x.calm > if x.sly { 250 } else { 16 };
+        if !sure && x.there && x.few == few && if long && when + 9 < frame { (frame + b) % 32 != 0 } else { theirs == x.sum && (long || !x.sly && when == frame) } {
+            if !long { x.calm += 1; }
             if test_sure() { count("few places asked"); if quick(m) != x.sum { count("few places were not enough"); } }
             return Some(false);
         }
-        let sum = quick(m);
-        x.whole = frame;
+        // One the mirror does not have yet is only watched until it stays the same, and used from the title's memory till then. How old the sum is
+        // does not matter there, so the threads beside read it: on arrival the objects of a place bring hundreds of such blocks into each picture,
+        // and to read them all took this thread a quarter of its time. Copied is what stands there now; if that is newer, the next whole look tells
+        let sum = if x.there || !self.scout.any() { x.whole = frame; count(if sure { "blocks read whole, a list is new" } else { "blocks read whole" }); quick(m) } else if when > x.whole { x.whole = when; theirs } else { return None };
         if sum == x.sum {
             (x.calm, x.few) = (x.calm.saturating_add(1), few);
             if x.there { return Some(false); }
-            if x.calm < 2 { return None; }
+            if x.calm < if x.changed == 0 { 1 } else { 2 } { return None; }
+            // what is copied now is what the sum has to stand for from here on
+            if self.scout.any() { let now = quick(m); x.whole = frame; if now != sum { (x.sum, x.calm) = (now, 0); return None; } }
             if !self.g.want(b * BLOCK, self.frame) { count("blocks the mirror had no room for"); return None; }
             (x.there, x.changed) = (true, 0);
             return Some(true);
@@ -1060,6 +1070,7 @@ impl State {
     fn writes(&mut self, a: u64, n: u64) {
         if asks_late() || growing() { let l = std::panic::Location::caller().line(); self.wrote_by.push((a, n, l, self.frame)); let f = self.frame; if self.wrote_by.len() > 40000 { self.wrote_by.retain(|w| w.3 + 1 >= f); } }
         self.pending.add(a, n); self.wrote += 1;
+        self.done.retain(|d| a >= d.0 + d.1 || d.0 >= a + n);
         if !self.brought.is_empty() { self.brought.retain(|(to, m, b)| { let clear = |at: u64| a >= at + m || at >= a + n; clear(*to) && match b { Brings::From(f) => clear(*f), Brings::Words(_) => true } }); }
         if !self.told.is_empty() {
             if n > 1 << 20 { self.told.retain(|_, l| { l.retain(|t| t.0 + 4 * t.1.len() as u64 <= a || a + n <= t.0); !l.is_empty() }); }
@@ -1073,6 +1084,7 @@ impl State {
     }
     /// Memory was written: pictures that stand for it are taken from there again.
     fn touched(&mut self, a: u64, n: u64) {
+        self.done.retain(|d| a >= d.0 + d.1 || d.0 >= a + n);
         for k in self.pics_over(a, n) { let p = &mut self.pics[k]; p.stale = true; p.drawn = false; p.filled = None; }
         // what is laid aside is older than what was written now
         while let Some(k) = self.laid.iter().position(|l| l.at < a + n && a < l.at + l.bytes) { let l = self.laid.remove(k); self.laid_old.push((l.piece, self.frame)); count("pictures laid aside that were written over"); }
@@ -1684,7 +1696,7 @@ impl State {
         let few = if value.is_some() { 0 } else { glance(m) };
         // the title draws letters into plain pictures when it needs them: those are looked at in full each time
         let plain_ = x.levels == 1 && !pressed(x.format) && x.bytes <= 8 << 20;
-        let calm = value.is_none() && !plain_ && !x.stale && x.sum != 0 && x.few == few && x.calm > 1 && (frame + p as u64) % (1 << x.calm.min(5)) != 0;
+        let calm = value.is_none() && !plain_ && !x.stale && x.sum != 0 && x.few == few && (frame + p as u64) % (1 << x.calm.clamp(2, 5)) != 0;
         let sum = if value.is_some() { 0 } else if calm { x.sum } else { let _t = took("looking for changes"); look(m) };
         let x = &mut self.pics[p];
         x.few = few;
@@ -1856,6 +1868,7 @@ impl State {
         let n = n.min(m).min(groups[0] as u64 * 256);
         if !self.laid.is_empty() { self.back(from, None)?; }
         let Some(p) = self.find(from, |p| p.drawn && !p.stale) else { return Ok(false) };
+        // (a copy of the scene is what the glass of lanterns looks through, and that is drawn over the scene next. The lit air waits for it)
         let x = &self.pics[p];
         let (order, bytes, w, h, d, layers, levels, form, pitch, big) = (x.order, x.bytes, x.width, x.height, x.depth, x.layers, x.levels, x.format, x.pitch, x.big);
         if n + n / 8 < bytes { self.say("a part of a drawn picture is copied as memory"); return Ok(false); }
@@ -1905,6 +1918,12 @@ impl State {
         if n == 0 || to % 4 != 0 || n % if two.is_some() { 8 } else { 4 } != 0 { return Ok(false); }
         self.blank(to, n, [word, two.unwrap_or(word)])
     }
+    /// Whether a stretch of the title's memory is full of these two words in turn.
+    fn holds(&self, place: u64, n: u64, word: [u32; 2]) -> bool {
+        if place % 8 != 0 || n % 8 != 0 { return false; }
+        let (m, w) = (unsafe { std::slice::from_raw_parts((self.g.title.seen + place) as *const u64, (n / 8) as usize) }, word[0] as u64 | (word[1] as u64) << 32);
+        m.chunks(512).all(|c| c.iter().fold(0, |a, v| a | (v ^ w)) == 0)
+    }
     /// One word, or two in turn, written all over a stretch of memory.
     fn blank(&mut self, to: u64, n: u64, word: [u32; 2]) -> Res<bool> {
         let Some(place) = self.there(to, n) else { return Ok(false) };
@@ -1913,6 +1932,10 @@ impl State {
         let one = here.iter().copied().find(|k| { let p = &self.pics[*k]; (word == [0, 0] || p.format == FORMAT_R16G16_SFLOAT && word[0] == word[1] || p.format == FORMAT_R16G16B16A16_SFLOAT) && p.targeted && p.drawn && !p.stale && p.layers > 1 && p.levels == 1 && p.depth == 1 && p.at <= to && gfx::aspect(p.format) == IMAGE_ASPECT_COLOR_BIT
             && [8, 64].iter().any(|k| n == (p.pitch as u64 * p.height.next_multiple_of(*k) as u64 * size_of_form(p.format) as u64).next_multiple_of(256)) && (to - p.at) % n == 0 && (to - p.at) / n < p.layers as u64 });
         if stepping() { println!("FILL  {to:x}+{n:x} word {word:x?} one {one:?}: {:?}", self.pics.iter().filter(|p| p.at < to + n && to < p.at + p.bytes).map(|p| (format!("{:x}", p.at), p.width, p.height, p.pitch, p.layers, p.format, p.targeted, p.drawn, p.stale)).collect::<Vec<_>>()); }
+        // The title wipes 8 MB in each picture that nobody ever reads, and 192 KB several times: over the bus, 1.5 ms of the cathedral's 17. What
+        // still holds just that is not written again. The title's own threads write without telling us, so it is looked at each time; only while
+        // the card may still be busy with the fill before, that one counts
+        let again = here.is_empty() && self.done.contains(&(to, n, word)) && (self.busy(to, n) || self.holds(place, n, word));
         self.touched(to, n);
         self.owed.retain(|o| o.0 < to || o.0 + o.1 > to + n);
         self.due.retain(|(o, w)| *o < to || o + 4 * w.len() as u64 > to + n);
@@ -1928,15 +1951,22 @@ impl State {
             return Ok(true);
         }
         // memory that belongs to a picture on the card is seldom read by anyone: it is only filled when that happens
-        if here.iter().map(|k| &self.pics[*k]).any(|p| p.targeted && p.at >= to && p.at + p.bytes <= to + n && p.bytes + p.bytes / 4 >= n) { self.owed.push((to, n, word)); count("fills put off"); } else {
+        if again { self.done.push((to, n, word)); count("fills of what is filled already"); }
+        else if here.iter().map(|k| &self.pics[*k]).any(|p| p.targeted && p.at >= to && p.at + p.bytes <= to + n && p.bytes + p.bytes / 4 >= n) { self.owed.push((to, n, word)); count("fills put off"); } else {
             self.close();
             self.g.begin()?;
             self.pour(place, n, word)?;
             self.g.barrier();
             self.writes(to, n);
             self.brought.push((to, n, Brings::Words(word)));
+            if n >= 128 << 10 { if self.done.len() >= 16 { self.done.remove(0); } self.done.push((to, n, word)); }
         }
-        for k in here { let p = &mut self.pics[k]; if to <= p.at && p.at + p.bytes <= to + n { p.filled = Some(word); } }
+        for k in here {
+            let p = &mut self.pics[k];
+            // The screen begins grey, and a menu such as the one that makes a hunter lies over all of it. In a wide picture the grey stood at its sides
+            let grey = word == [0xff80_8080; 2] && p.format == FORMAT_R8G8B8A8_UNORM && crate::looks::of_screen(p.width, p.height) && crate::looks::shape() > 1.8;
+            if to <= p.at && p.at + p.bytes <= to + n { p.filled = Some(if grey { [0xff00_0000; 2] } else { word }); }
+        }
         count("fills");
         Ok(true)
     }
@@ -2293,10 +2323,9 @@ impl State {
         (self.covers, self.bare) = (false, false);
         if self.flat && menus_told() { println!("MENU  picture {}: {count_} from {first} by list {indexed}, pixel {:x} vertex {:x} blend {:x} view {:?}", crate::video::shown(), r.sh[8], r.sh[main], c[0x1e0], (0x10f..0x115).map(|k| fl(c[k])).collect::<Vec<_>>()); }
         if crate::looks::looks().upscale > 0 { self.level(&mut colors, &mut depth, (fl(c[0x113]), fl(c[0x114])) == (0.5, 0.5))?; }
-        // The title paints its sky and the clouds over the scene once that is put together. Lit air that went in before was painted over there, and a
-        // far tower before the sky stood out as a pale shape. So the air waits for them: they write how deep they are. Smoke and sparks do not, they
-        // go over it
-        if let Some(q) = self.airless.filter(|q| dc & 4 == 0 && c[0x1e0] >> 30 & 1 == 1 && colors[0].is_some_and(|x| x.0 == *q)) { self.air(q)?; }
+        // The title paints its sky, the clouds, the panes of lanterns and smoke over the scene once that is put together. What lies over lit air covers
+        // it: a far tower before the sky stood out as a pale shape, panes and puffs of smoke were black holes in a bright haze. So the air waits
+        // until something reads the finished scene (`bind`)
         // menus go onto a layer of their own, and the scene below stays free of them
         let mut mixed = None;
         if let Some(q) = self.open().filter(|q| colors.iter().flatten().any(|x| x.0 == *q)) {
@@ -2421,7 +2450,7 @@ impl State {
         let Some(pipe) = pipe else { self.key = key; left_out(); return Ok(()) };
         self.key = key;
 
-        let still_index = if indexed && prim != 0x13 && !discs { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.due_now(a & !3, count_ as u64 * w + 4)?; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
+        let still_index = if indexed && prim != 0x13 && !discs { let w = if r.index.kind & 3 == 1 { 4 } else { 2 }; let a = r.index.at + first as u64 * w; self.settle(a & !3, count_ as u64 * w + 4)?; self.still(a & !3, count_ as u64 * w + (a & 2)).map(|(p, m)| (p + (a & 2), m)) } else { None };
 
         let mut corners = (0u64, 0u32);
         // only lists that stay as they are: one that changes could name corners there is no room for

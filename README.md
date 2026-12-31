@@ -61,16 +61,22 @@ What is on is written on the picture. Everything is off again at the next start.
 ## What you need
 
 - Your **own copy of the game**, version 1.00, as an unencrypted folder with `eboot.bin` in it. We do not provide it, link to it, or help to get or decrypt one. Encrypted files are refused
-- Windows 11 (10 is untested) and a recent Rust toolchain
+- Windows 11 (10 is untested) and, to build it yourself, a recent Rust toolchain
 - A graphics card with Vulkan 1.3; for ray tracing one that can do ray queries. The game takes about 2 GB of its memory in the original look and about 4 GB with everything on. Tested on one PC: i7-12700K, RTX 3090
 
 ## Try it
 
+**Ready-made:** `Gaslamp.zip` from [Releases](https://github.com/Click2x/Gaslamp/releases). Unzip it, start `Gaslamp.exe`, press **Find it**, then Play. It is not signed, so Windows may ask first. It holds nothing of the game.
+
+**Built by yourself:**
+
 1. `cargo build --release --offline`
 2. Double-click `Play.cmd`: the launcher opens
-3. Choose your game folder there, once. It is only read, never changed. Then press Play
+3. Press **Find it**: it looks through your disks for your own unpacked copy and checks that it is whole. Or show the folder with **Choose**. Then it offers to copy the game into a folder of Gaslamp's own, on the disk you pick, and to play from there; or play from where it is. Yours is only read, never changed or moved. Then press Play
 
-**Update** in the launcher looks for a newer version when you press it, and only then; a second press fetches and builds it. It needs Git and a folder that was fetched with `git clone`. Your saves and settings stay, and if the new version cannot be built, the old one does.
+`python tools/pack.py` puts the built program into a folder of its own, `dist/Gaslamp`. `Gaslamp.exe` there needs nothing else beside it, except your copy of the game.
+
+**Update** in the launcher looks for a newer version when you press it, and only then; a second press fetches and builds it. It needs Git, Rust and a folder that was fetched with `git clone`; with the ready-made one, download the newer one instead. Your saves and settings stay, and if the new version cannot be built, the old one does.
 
 Saves go into `play-saves`, and are copied before each start. The first minutes stutter while the graphics driver prepares. Keys and controllers: [working notes](docs/notes.md).
 

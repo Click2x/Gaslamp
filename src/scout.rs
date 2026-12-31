@@ -32,6 +32,7 @@ impl Scout {
     }
     /// What all of this block came to when one of them last read it whole, and for which picture that was; zeros when none has.
     pub fn sum(&self, b: u64) -> (u64, u64) { self.sums.get(b as usize).map_or((0, 0), |s| { let when = s[1].load(Acquire); (s[0].load(Relaxed), when) }) }
+    pub fn any(&self) -> bool { !self.threads.is_empty() }
     /// A new picture: these blocks will likely be asked for. A thread that is still busy with the last one is left alone.
     pub fn go(&self, when: u64, list: Vec<(u32, bool)>) {
         if list.is_empty() || self.threads.is_empty() { return; }

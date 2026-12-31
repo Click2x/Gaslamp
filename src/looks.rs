@@ -71,7 +71,7 @@ pub fn together(red: [u32; 16], other: [u32; 16]) -> Option<[u32; 16]> {
     (near && round).then_some(red)
 }
 
-fn read(s: &str) -> (Looks, Vec<String>) {
+pub fn read(s: &str) -> (Looks, Vec<String>) {
     let (mut l, mut odd, mut width) = (ORIGINAL, vec![], None);
     for w in s.lines().map(|x| x.split('#').next().unwrap()).flat_map(str::split_whitespace) {
         match w.split_once('=').and_then(|(k, v)| Some((k, v.parse::<u32>().ok()?))) {
